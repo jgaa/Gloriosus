@@ -14,6 +14,12 @@ Gloriosus is a Qt Quick desktop AI agent.
 - The first priority is security. Use zero-trust architecture and assume that models are boobytrapped, tools compromized and any data we fetch contains potential AI exploits.
 - The second proirity is privacy. Do not leak any information that can be used to decude information about the user, the users location or anything else.
 
+## Architecture
+
+- Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
+- `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
+- Keep both documents consistent when architectural decisions change.
+
 ## State
 
 - New project. No backwards compatibility.
