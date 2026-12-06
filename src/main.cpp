@@ -1,0 +1,160 @@
+#include <QCommandLineParser>
+#include <QDir>
+#include <QFile>
+#include <QFontInfo>
+#include <QGuiApplication>
+#include <QQmlApplicationEngine>
+#include <QQuickStyle>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTemporaryFile>
+#include <QUrl>
+
+#include <logfault/logfault.h>
+
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <optional>
+
+namespace {
+
+using logfault::LogLevel;
+
+std::optional<LogLevel> parse_log_level(const QString &name)
+{
+    if (name == "off") return LogLevel::DISABLED;
+    if (name == "error") return LogLevel::ERROR;
+    if (name == "warn") return LogLevel::WARN;
+    if (name == "info") return LogLevel::INFO;
+    if (name == "debug") return LogLevel::DEBUGGING;
+    if (name == "trace") return LogLevel::TRACE;
+    return std::nullopt;
+}
+
+int fail(const QString &message)
+{
+    std::cerr << "gloriosus: " << message.toStdString() << '\n';
+    return 2;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    QCoreApplication::setOrganizationName("Gloriosus");
+    QCoreApplication::setApplicationName("Gloriosus");
+    QCoreApplication::setApplicationVersion(GLORIOSUS_VERSION);
+
+    QCommandLineParser cli;
+    cli.setApplicationDescription("Gloriosus AI agent desktop application");
+    const auto help = cli.addHelpOption();
+    const auto version = cli.addVersionOption();
+    const QCommandLineOption profile({"p", "profile"}, "Use an isolated profile.", "directory");
+    const QCommandLineOption log_file("log-file", "Enable file logging. Relative paths resolve under the profile log directory.", "path");
+    const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, info, debug, trace).", "level");
+    cli.addOptions({profile, log_file, log_level});
+
+    QStringList arguments;
+    for (int i = 0; i < argc; ++i)
+        arguments.append(QString::fromLocal8Bit(argv[i]));
+    if (!cli.parse(arguments))
+        return fail(cli.errorText());
+    if (!cli.positionalArguments().isEmpty())
+        return fail("Unexpected positional arguments.");
+
+    for (const auto &option : {profile, log_file, log_level}) {
+        if (cli.isSet(option) &&
+            (cli.values(option).size() != 1 || cli.value(option).trimmed().isEmpty() ||
+             cli.value(option).startsWith('-'))) {
+            return fail("Expected one value for --" + option.names().constLast());
+        }
+    }
+
+    const auto level_override = parse_log_level(cli.value(log_level));
+    if (cli.isSet(log_level) && (!level_override || *level_override == LogLevel::DISABLED))
+        return fail("Invalid --log-level. Use error, warn, info, debug, or trace.");
+
+    if (cli.isSet(help)) {
+        std::cout << cli.helpText().toStdString();
+        return 0;
+    }
+    if (cli.isSet(version)) {
+        std::cout << "Gloriosus " << GLORIOSUS_VERSION << '\n';
+        return 0;
+    }
+
+    const bool isolated = cli.isSet(profile);
+    const QDir root(isolated ? QDir(cli.value(profile)).absolutePath() : QString());
+    const QString cache = isolated ? root.filePath("cache") : QString();
+#ifdef Q_OS_LINUX
+    if (isolated)
+        qputenv("XDG_CACHE_HOME", QFile::encodeName(cache));
+#endif
+
+    // The application CLI was parsed before Qt could initialize the platform or cache.
+    int qt_argc = 1;
+    char *qt_argv[] = {argv[0], nullptr};
+    QGuiApplication app(qt_argc, qt_argv);
+    app.setApplicationDisplayName("Gloriosus");
+    app.setDesktopFileName("io.github.jgaa.Gloriosus");
+    QQuickStyle::setStyle("Fusion");
+
+    const QString config = isolated ? root.filePath("config")
+        : QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
+    const QString data = isolated ? root.filePath("data")
+        : QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const QString logs = QDir(data).filePath("logs");
+
+    QStringList directories{config, data, logs};
+    if (isolated)
+        directories.append(cache);
+    for (const auto &directory : directories) {
+        if (directory.isEmpty() || !QDir().mkpath(directory))
+            return fail("Cannot create profile directory " + directory);
+        QTemporaryFile probe(QDir(directory).filePath(".write-check-XXXXXX"));
+        if (!probe.open())
+            return fail("Cannot write to " + directory + ": " + probe.errorString());
+    }
+
+    QSettings settings(QDir(config).filePath("preferences.ini"), QSettings::IniFormat);
+    settings.setFallbacksEnabled(false);
+    const auto console_level = parse_log_level(settings.value("logging/consoleLevel", "info").toString())
+                                   .value_or(LogLevel::INFO);
+    const auto saved_file_level = parse_log_level(settings.value("logging/fileLevel", "off").toString())
+                                      .value_or(LogLevel::DISABLED);
+
+    // Keep the stream alive until after the logfault manager is destroyed.
+    static std::ofstream output;
+    auto &logger = logfault::LogManager::Instance();
+    if (console_level != LogLevel::DISABLED)
+        logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::clog, console_level));
+    if (cli.isSet(log_file) || saved_file_level != LogLevel::DISABLED) {
+        QString path = cli.isSet(log_file) ? cli.value(log_file)
+            : settings.value("logging/filePath", "run.log").toString();
+        if (path.trimmed().isEmpty())
+            path = "run.log";
+        const QString destination = QDir(logs).absoluteFilePath(path);
+        output.open(QFile::encodeName(destination).constData(), std::ios::app);
+        if (!output)
+            return fail("Cannot open log file " + destination);
+        const auto threshold = level_override.value_or(
+            saved_file_level == LogLevel::DISABLED ? LogLevel::INFO : saved_file_level);
+        logger.AddHandler(std::make_unique<logfault::StreamHandler>(output, threshold));
+    }
+
+    LFLOG_INFO << "Gloriosus " << GLORIOSUS_VERSION << " started";
+    LFLOG_DEBUG << "Using " << (isolated ? "an isolated" : "the default") << " profile";
+
+    QQmlApplicationEngine engine;
+    engine.setInitialProperties({
+        {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
+        {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
+        {"qtVersion", QString::fromLatin1(qVersion())}
+    });
+    engine.loadFromModule("Gloriosus", "Main");
+    if (engine.rootObjects().isEmpty())
+        return fail("Cannot load the application window.");
+    LFLOG_DEBUG << "Application window loaded";
+    return app.exec();
+}

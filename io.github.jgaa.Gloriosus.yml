@@ -1,0 +1,22 @@
+app-id: io.github.jgaa.Gloriosus
+runtime: org.kde.Platform
+runtime-version: '6.10'
+sdk: org.kde.Sdk
+command: gloriosus
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+modules:
+  - name: gloriosus
+    buildsystem: cmake-ninja
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .git
+          - build
+          - externals/agents
+          - externals/yahat-cpp
+          - .agents

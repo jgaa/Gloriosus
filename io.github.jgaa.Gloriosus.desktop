@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Gloriosus
+Comment=AI agent desktop application
+Exec=gloriosus
+Icon=applications-utilities
+Terminal=false
+Categories=Utility;

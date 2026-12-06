@@ -1,0 +1,9 @@
+[submodule "externals/agents"]
+	path = externals/agents
+	url = https://github.com/jgaa/agents
+[submodule "externals/logfault"]
+	path = externals/logfault
+	url = https://github.com/jgaa/logfault.git
+[submodule "externals/yahat-cpp"]
+	path = externals/yahat-cpp
+	url = https://github.com/jgaa/yahat-cpp
