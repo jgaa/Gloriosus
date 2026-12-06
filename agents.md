@@ -13,6 +13,12 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Prioritize security. Use a zero-trust architecture and assume that models, tools, and fetched data may be compromised or adversarial.
 - Protect privacy. Do not disclose information that could reveal the user's identity, location, or other private details.
 
+## Architecture
+
+- Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
+- `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
+- Keep both documents consistent when architectural decisions change.
+
 ## State
 
 - New project. No backwards compatibility.
