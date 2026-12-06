@@ -1,0 +1,160 @@
+# Gloriosus architecture — agent specification
+# Status: agreed architecture, incremental implementation
+# Human rationale and diagrams: ../doc/Architecture.md
+# Also obey ../agents.md and referenced shared development rules.
+# MUST = requirement; SHOULD = default unless justified; DEFER = do not implement speculatively.
+# Names and signatures in documentation are illustrative, not frozen APIs.
+
+[priorities]
+MUST security > privacy > convenience.
+MUST keep Qt Quick UI responsive; native C++20/QCoro.
+MUST prefer simple readable code and minimal dependencies.
+MUST implement only needed components; no placeholder framework or empty class hierarchy.
+MUST preserve existing build, profile, logging and test conventions.
+MUST support offline operation; no telemetry.
+
+[architecture]
+MUST modular monolith initially, single application process except workers/subprocesses as needed.
+MUST separate frontend, shared API and backend implementations; executable is composition root.
+MUST frontend depend on API only, not backend implementation headers.
+MUST backend not depend on QML, views or frontend models.
+SHOULD use logical CMake targets gloriosus-api and gloriosus-backend, linked into existing desktop executable.
+MUST use direct in-process calls initially; no mandatory serialization, IPC, socket, backend thread or process hop.
+MUST keep API request/result/event payloads representable across process boundaries.
+MUST not expose live backend objects, process-local handles or implementation callbacks in payloads.
+SHOULD use native C++ value types, typed IDs, variants, moves and shared immutable buffers.
+MAY use Qt Protobuf types when independently useful; no blanket protobuf dependency.
+DEFER remote proxy, RPC wrappers, gRPC transport, mTLS and distributed consistency.
+FUTURE remote proxy implements same service contracts; wrapper converts native values to/from wire types.
+
+[async]
+MUST use QCoro::Task<T> for operations that may wait; cheap deterministic functions remain synchronous.
+MUST express workflows using co_await, ordinary loops, conditions, local state, RAII and normal error handling.
+MUST NOT replace readable coroutines with callback/signal state machines or unnecessary stateful classes.
+MUST use Qt signals for observation and notifications, not primary workflow orchestration.
+MUST not block UI thread; use async Qt I/O and process APIs.
+MUST move expensive inference, blocking storage and heavy media/CPU work off UI thread.
+MUST respect QObject affinity; marshal frontend updates to UI thread.
+MUST propagate cancellation/deadlines to children and underlying operations; stop token alone is insufficient.
+MUST explicitly own tasks; cancel/join children before destroying dependencies.
+MUST NOT hold conventional mutex across suspension; avoid unowned detached tasks.
+MUST bound streaming queues and implement backpressure where needed.
+SHOULD use main event loop for cheap orchestration; storage worker for SQLite; dedicated Whisper worker.
+SHOULD verify Qt/QCoro APIs before adding custom concurrency primitives.
+MAY explicit state machines for long-lived independently meaningful state.
+FUTURE durable workflows persist logical checkpoints, not coroutine frames.
+
+[services_and_events]
+MUST small cohesive async service interfaces; initially conversation, models, media and event source as needed.
+MUST backend owns authoritative conversation, model and execution state.
+MUST frontend issues commands, queries snapshots, receives typed backend events.
+MUST accepted long-running commands return stable execution IDs; backend owns execution independently of view lifetime.
+MUST events carry relevant conversation/message/execution/model IDs and typed payloads.
+MUST support completion, failure and cancellation outcomes.
+MUST distinguish durable changes from transient deltas/progress.
+MUST ensure subscription/initial snapshot ordering does not lose required state.
+SHOULD batch high-frequency UI updates without losing content; allow switching chats during inference.
+SHOULD local event source use ordinary Qt signals and direct delivery where safe.
+DEFER event sourcing, replay logs, revision synchronization and reconnect protocols.
+
+[models]
+MUST own native inference and content representation; isolate wire formats in adapters.
+MUST model identity = provider instance ID + provider-specific model ID.
+MUST allow multiple configured instances of same protocol.
+MUST separate modality, operation, feature, protocol and deployment.
+MUST describe supported operations with input/output modalities, combinations, features, constraints and typed parameters.
+MUST capabilities reflect actual deployment; unknown != supported.
+MUST preserve validated provider-specific options, continuation data and usage/performance metadata.
+MUST not silently drop requested capabilities or substitute a different model.
+SHOULD canonical reasoning controls support effort, budget, toggle as appropriate.
+PHASE1 adapters: OpenAI native; Anthropic native; generic OpenAI-compatible including llama.cpp; local whisper.cpp library.
+MUST generic adapter support configurable single-model and multi-model endpoints, discovery and explicit model selection per request.
+MUST support llama-server router mode; distinguish available/loaded models when exposed.
+MUST isolate llama-specific extensions from generic protocol handling.
+SHOULD initially use external user-configured llama-server; managed local server later in phase 1.
+MUST leave GPU resource scheduling to llama-server; no independent scheduler.
+MAY add model leases when managed lifecycle requires them.
+DEFER other providers, automatic node scheduling, model repository browsing/downloads.
+
+[content_and_inference]
+MUST native ordered typed message content, not text-only or vendor-specific JSON.
+MUST represent text, image, audio, video, document, transcript, vector, structured result, tool call/result and reasoning.
+MUST accommodate input AND output of audio/images/video even if individual adapters implement subsets.
+MUST preserve roles, ordering, tool correlation IDs and opaque provider continuation data where required.
+MUST not treat reasoning as ordinary answer text.
+MUST use stable asset references for large binary content; preserve MIME/format, metadata, source and time range.
+MUST transcripts support language, timestamped segments, optional word timing/confidence/speaker labels and source reference.
+MUST inference async, with typed streaming events as applicable: text/reasoning delta, tool-call fragments/completed call, transcript, audio chunk, media preview, completed asset, progress, usage, error, finish.
+MUST validate complete tool calls before execution; bounded buffering and cancellation.
+MUST keep inference layer independent of conversation, frontend and actual tool execution.
+SHOULD design for later bidirectional media sessions without building unused session protocol now.
+DEFER real-time duplex voice, image/video generation adapters; preserve ability to add speech synthesis and native audio output.
+
+[whisper_and_media]
+MUST private transcription via locally loaded/linked whisper.cpp library and dedicated wrapper, not HTTP/cloud.
+MUST perform Whisper inference on worker, expose async API.
+MUST no cloud fallback for private transcription.
+MUST pin compatible dependencies; keep GGML internals private; avoid loading incompatible GGML versions into process.
+MUST support dictation and audio/video file transcription; dictation editable before submission.
+SHOULD use Qt Multimedia for capture/playback and bounded buffers.
+MUST keep media adaptation separate from orchestration and transport.
+SHOULD use FFmpeg on demand for extraction, resampling, codec/container changes, low-resolution/low-FPS video, frame extraction and segmentation.
+MUST respect target model media constraints; preserve source/derived relationships and timestamps.
+MUST surface lossy modality substitutions; do not silently pretend extracted frames are native video input.
+MUST apply original privacy policy to derived data and subprocess outputs.
+DEFER general native plugin infrastructure.
+
+[agent_runtime]
+MUST separate conversation (history) from execution (finite task, independent lifetime).
+MUST allow future non-chat helper/workflow executions.
+MUST coroutine loop: build context -> authorize actual inference payload -> infer -> publish output -> validate/authorize tool requests -> obtain approval if required -> execute -> append result -> repeat or finalize.
+MUST bound execution steps, tokens, time, tool calls and resources.
+MUST use normalized model results; no provider-specific control flow in agent loop.
+MUST treat tool outputs and model requests as untrusted.
+PHASE1 MCP tools with explicit policy and approval enforcement.
+DEFER advanced knowledge bases, workflow DSL, persistent autonomous agents.
+
+[security_privacy]
+MUST enforce deterministic authorization at actual inference, tool, storage and asset boundaries, not only in orchestrator.
+MUST validate external data structurally, even for models configured as trusted; trust flags do not grant authority.
+MUST execution context carry identity, permissions, cancellation, deadline and budgets as needed.
+MUST child execution authority <= parent authority.
+MUST private local mode deny external transfer/network tools by default; cloud mode requires authorized endpoints and payloads.
+MUST check attachments, provider-native tools and final transmitted payload; retries/fallback must not bypass policy.
+MUST no model-generated approval; verify actual approval independently.
+MUST no secrets in logs; private-data TRACE only with explicit configured opt-in and existing logging restrictions.
+MUST verify TLS normally; keep credentials out of exports and normal content.
+MUST not claim same-process interface is sandbox/security isolation.
+MUST isolate hostile native extensions/high-risk tools before supporting them.
+FUTURE security helper models may classify/recommend; never grant authority.
+
+[storage]
+MUST SQLite for structured state, separate asset store for larger media.
+MUST respect existing profile layout.
+MUST asset IDs not backend-local file paths at service boundary; use bounded access/streaming.
+MUST support persistent, temporary and memory-only policies as implemented.
+MUST memory-only data not intentionally enter persistent DB, caches, logs or temp files.
+MUST account for subprocesses, swap, crash dumps; document actual guarantees.
+DEFER distributed filesystem, event store, vector DB, deduplication subsystem.
+
+[implementation_order]
+1. QCoro; shared content types; direct service contracts; typed events.
+2. Provider configuration, model registry and discovery.
+3. Generic OpenAI-compatible multi-model llama-server inference.
+4. Streaming chat, reasoning display, cancellation.
+5. SQLite conversation history, temporary/private conversations.
+6. Local Whisper dictation and timestamped transcription.
+7. Native OpenAI and Anthropic adapters.
+8. Image/audio/attachment input and necessary media adaptation.
+9. MCP, agent loop and approvals.
+10. Managed llama-server lifecycle.
+MUST security/privacy, validation and applicable tests accompany every milestone.
+SHOULD adapt sequence to concrete dependencies; no speculative implementation.
+MUST obey agents.md build and test-entry-point maintenance requirements.
+
+[source_layout]
+SHOULD introduce incrementally: src/api, src/backend, src/frontend, src/common.
+SHOULD backend subcomponents as needed: conversation, agent, inference, media, security, storage, tools.
+SHOULD inference adapters separate: openai, anthropic, openai-compatible, whisper.
+MUST not generate empty scaffolding.
+MUST update both architecture documents when architectural decisions change.
