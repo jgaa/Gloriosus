@@ -2,17 +2,16 @@
 
 Gloriosus is a Qt Quick desktop AI agent.
 
+If `.agents-local.md` exists in the repository root, read it and follow its instructions for the local checkout.
+
 # Rules and guidelines
 
-**General rules for all our C++ projects**
+**Shared C++ guidelines**
 - `externals/agents/rules/tlv-agents.md`
 - `externals/agents/rules/tlv-agents-cpp.md`
 
-- You run as a seperate user than me. You don't have access to `/home/jgaa`
-- If you lack write access to files or directory, ask me to update the permissions
-- Do not compile (except for new tests you need to run). I will deal with that.
-- The first priority is security. Use zero-trust architecture and assume that models are boobytrapped, tools compromized and any data we fetch contains potential AI exploits.
-- The second proirity is privacy. Do not leak any information that can be used to decude information about the user, the users location or anything else.
+- Prioritize security. Use a zero-trust architecture and assume that models, tools, and fetched data may be compromised or adversarial.
+- Protect privacy. Do not disclose information that could reveal the user's identity, location, or other private details.
 
 ## State
 
