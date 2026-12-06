@@ -1,0 +1,329 @@
+# Gloriosus architecture
+
+Status: agreed initial architecture; implementation is incremental.
+
+Gloriosus is a native Qt Quick AI agent for local and cloud inference, with security and privacy as its first priorities. It is designed to work offline and eventually support shared conversations, remote backends, distributed inference, helper agents and workflows. Phase 1 is a useful desktop application, not a distributed system.
+
+The companion [architecture specification for coding agents](../specs/architecture.ai) states the implementation constraints. Project-wide development rules are in [agents.md](../agents.md).
+
+## 1. Modular monolith
+
+Initially the frontend and backend are linked into one executable. The separation is a C++ interface boundary, not a process boundary. Neither serialization nor IPC is required.
+
+```mermaid
+graph TD
+    subgraph Frontend
+        UI[QML views] <--> VM[C++ view models]
+    end
+    subgraph API[Shared C++ API]
+        SVC[Async service interfaces]
+        EVT[Typed backend events]
+    end
+    subgraph Backend
+        CHAT[Conversation service] --> AGENT[Agent runtime]
+        AGENT --> CTX[Context builder]
+        AGENT --> INF[Inference service]
+        AGENT --> TOOL[Tool service]
+        AGENT --> MEDIA[Media service]
+        CHAT --> STORE[Storage service]
+        POLICY[Security and privacy policy]
+        POLICY --> INF
+        POLICY --> TOOL
+        POLICY --> MEDIA
+        POLICY --> STORE
+        INF --> REG[Model registry and manager]
+    end
+    VM --> SVC
+    EVT --> VM
+    SVC --> CHAT
+    SVC --> REG
+    SVC --> MEDIA
+    CHAT --> EVT
+    AGENT --> EVT
+    REG --> EVT
+    MEDIA --> EVT
+    INF --> OA[OpenAI]
+    INF --> AN[Anthropic]
+    INF --> LL[OpenAI-compatible llama-server]
+    INF --> WH[Local whisper.cpp]
+```
+
+These boxes identify responsibilities, not a mandatory class for each box. Implement only components needed by the current milestone.
+
+### Dependency direction
+
+| Component | Responsibility |
+|---|---|
+| Shared API | Native value types, service contracts and events |
+| Frontend | QML, view models, user input, presentation and local media devices |
+| Backend | Authoritative application state, orchestration, policy, inference, tools and storage |
+| Composition root | Constructs services and connects them to the frontend |
+
+Use logical CMake targets such as `gloriosus-api`, `gloriosus-backend` and the existing desktop executable. The frontend and backend depend on the API, not on each other's implementation. The executable constructs the local backend and supplies its interfaces to frontend controllers. Preserve existing build and QML conventions while moving code incrementally.
+
+## 2. Service boundary and events
+
+Expose small cohesive asynchronous interfaces for commands and queries. A conversation service might offer list/get/create, submit a message and cancel an execution. A model service exposes available models, configuration and status. Media services provide asset access and transcription. Add other interfaces when there is a consumer.
+
+Illustrative interface (not a frozen signature):
+
+```cpp
+class IConversationService {
+public:
+    virtual ~IConversationService() = default;
+    virtual QCoro::Task<Conversation> getConversation(ConversationId id) = 0;
+    virtual QCoro::Task<ExecutionId> submitMessage(
+        ConversationId id, Message message) = 0;
+    virtual QCoro::Task<void> cancelExecution(ExecutionId id) = 0;
+};
+```
+
+Use ordinary C++ value types, typed identifiers and variants. Public request/result data must be representable across a process boundary; do not expose live backend objects, process-local handles or implementation callbacks in those payloads. Local interface references, internal callbacks and RAII handles are fine inside the implementation. Prefer moves and shared immutable buffers where useful.
+
+The backend is authoritative for conversations and execution state. The frontend sends commands, queries snapshots and subscribes to typed events. A command starting a long-running operation returns an execution ID after acceptance; the backend owns that execution independently of the view that initiated it. A simple Qt signal is sufficient for local event delivery. Establish subscriptions before starting operations or use snapshots to recover from missed notifications.
+
+```mermaid
+sequenceDiagram
+    participant UI as Frontend
+    participant BE as Backend
+    participant AI as Inference adapter
+    UI->>BE: Submit message
+    BE-->>UI: Execution ID
+    BE->>AI: Infer
+    loop Streaming
+        AI-->>BE: Typed inference event
+        BE-->>UI: Message delta or progress
+    end
+    AI-->>BE: Final result
+    BE-->>UI: Message finalized
+    BE-->>UI: Execution completed
+```
+
+Events carry relevant conversation, message, execution or model identifiers. Distinguish durable changes (message finalized, configuration changed) from transient deltas and progress. Batch frequent UI updates without losing content. Terminal outcomes include completion, failure and cancellation. The frontend can switch conversations without stopping their executions.
+
+Phase 1 needs neither event sourcing nor a replay protocol. Queries return current authoritative state.
+
+### Future remote implementation
+
+```mermaid
+graph LR
+    UI[Frontend] -->|Direct calls| LOCAL[Local backend]
+    UI2[Future remote frontend] --> PROXY[Remote service proxy]
+    PROXY <-->|gRPC and event stream| RPC[RPC service wrapper]
+    RPC --> BACK[Same backend implementation]
+```
+
+The future proxy implements the same frontend-facing service contracts. RPC wrappers convert native types into wire types and back. Introduce Qt Protobuf only when there is an actual benefit; do not require protobuf-generated types, serialization, sockets, a backend thread or a remote implementation for local calls. Remote authentication, mTLS, authorization, reconnect and synchronization semantics will be designed when distribution is implemented.
+
+## 3. Asynchronous execution
+
+QCoro and C++20 coroutines are the standard for operations that wait. Keep inexpensive synchronous functions synchronous. Express workflows with ordinary loops, conditions, local variables, RAII and `co_await`. Signals report observable state; they should not replace readable coroutine control flow.
+
+Most orchestration can run on the main Qt event loop. Coroutines do not move computation to another thread. Blocking or expensive work belongs on workers or in separate processes.
+
+| Work | Initial execution |
+|---|---|
+| QML and view models | Main Qt thread |
+| Agent and service orchestration | Main event loop |
+| HTTP/SSE and process I/O | Asynchronous Qt APIs |
+| SQLite | Storage worker |
+| Whisper inference | Dedicated worker |
+| Heavy media processing and parsing | Worker or subprocess |
+| Local LLM inference | llama-server process |
+
+Propagate cancellation and deadlines to child operations and underlying I/O. Own tasks explicitly; join or cancel children before their dependencies disappear. Do not hold conventional mutexes across suspension points. Streaming queues must be bounded and support backpressure. Use existing Qt/QCoro mechanisms before adding reusable primitives. Persist logical checkpoints, not coroutine frames, for future durable workflows.
+
+## 4. Model abstraction
+
+The application owns its multimodal content and inference representation. Provider wire formats are adapter details. Separate:
+
+| Concept | Meaning |
+|---|---|
+| Modality | Text, image, audio, video, document, vector |
+| Operation | Generate, analyze, transcribe, translate, edit, embed, rerank, classify |
+| Feature | Tools, reasoning, structured output, streaming, caching, timestamps |
+| Protocol | How a particular endpoint is invoked |
+| Deployment | Local library, local server, LAN or cloud |
+
+Model identity combines provider instance ID and provider-specific model ID. A provider instance has configuration, endpoint and credential references; multiple instances of the same protocol are allowed. A model descriptor exposes operations with input/output modalities, supported combinations, features, constraints and typed parameters with defaults/ranges. Capabilities are those available through the selected deployment, not merely those advertised by the model family. Unknown capabilities are not assumed supported.
+
+Keep provider-specific options and metadata available through validated extensions. Normalize reasoning controls (effort, budget or toggle) where appropriate without assuming all providers implement identical controls. Do not silently drop requested capabilities or substitute a different model.
+
+### Phase 1 inference backends
+
+| Backend | Scope |
+|---|---|
+| OpenAI | Native cloud adapter |
+| Anthropic | Native cloud adapter |
+| Generic OpenAI-compatible / llama.cpp | Configurable local or remote endpoints; single-model and multi-model router support |
+| whisper.cpp | Private transcription in the application via a library |
+
+```mermaid
+graph TD
+    INF[Inference service] --> OPENAI[OpenAI adapter]
+    INF --> ANTHROPIC[Anthropic adapter]
+    INF --> COMPAT[OpenAI-compatible adapter]
+    INF --> WHISPER[Whisper wrapper]
+    COMPAT --> R1[Workstation llama-server]
+    COMPAT --> R2[LAN llama-server]
+    R1 --> M1[Model A]
+    R1 --> M2[Model B]
+    R2 --> M3[Model C]
+```
+
+The generic adapter discovers available model IDs and selects one per request. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
+
+A model lease can be added when needed for managed model lifetimes; cloud and external endpoints must not pay for unnecessary resource-management machinery.
+
+### Multimodal requests and results
+
+A message has an identity, role, ordered typed content parts and metadata. The content model must accommodate text, images, audio, video, documents, transcripts, vectors, structured results, tool calls/results and reasoning content (including opaque continuation data when required by a provider). Reasoning is not ordinary user-visible text. Preserve tool correlation IDs and content ordering.
+
+Use asset references for large media. Keep media metadata, source relationships and time ranges. A transcript contains language, timestamped segments, optional word timestamps, confidence and speaker labels when available, and a reference to its source asset when applicable.
+
+Inference should be asynchronous and streaming-oriented. Typed events accommodate text/reasoning deltas, tool-call fragments and completed calls, transcript updates, audio chunks, media previews, completed assets, progress, usage, errors and completion. Validate complete tool calls before execution. Use cancellation and bounded buffering. Preserve provider-specific usage and performance metadata without leaking it into the general interface.
+
+Design for both request/response inference and eventual bidirectional sessions, without implementing unused interfaces or a real-time session protocol in phase 1. The representation must support both input and output of audio, images and video, even where an adapter only implements a subset.
+
+## 5. Private speech and media
+
+```mermaid
+graph LR
+    MIC[Microphone] --> CAP[Qt audio capture]
+    CAP --> BUF[Bounded audio buffer]
+    BUF --> WH[whisper.cpp worker]
+    WH --> TR[Transcript with timestamps]
+    TR --> EDIT[Message editor]
+    TR --> ASSET[Transcript asset]
+```
+
+Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Local LLM inference uses an external llama-server, avoiding the need to link incompatible llama.cpp and Whisper GGML versions into the same process. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
+
+Media adaptation is separate from model orchestration and transport. Adapters describe accepted formats, sizes, resolution, duration and other constraints. Use FFmpeg as needed for audio extraction/resampling, video transcoding, reduced resolution or frame rate, timestamped frame extraction and segmentation.
+
+```mermaid
+graph TD
+    V[Original video] --> A[Media adaptation]
+    A --> N[Native or reduced-resolution video]
+    A --> F[Timestamped frames]
+    A --> S[Extracted audio]
+    S --> T[Local transcription]
+    N --> M[Selected multimodal model]
+    F --> M
+    T --> M
+```
+
+A model with image-only vision may receive selected frames plus transcript; a native video-capable model may receive a low-resolution video. Preserve provenance and timestamps. Do not silently replace native video input with a lossy substitute without surfacing the adaptation. Ensure all derived data follows the original privacy policy. Future speech synthesis, native audio output, image generation, video generation and real-time duplex sessions use the same content and event foundations.
+
+## 6. Agent runtime and tools
+
+The agent runtime is independent of the UI, persistence and individual model adapters. A conversation is message history; an execution is a finite operation with its own lifetime, permissions and resource budget. Not every execution needs a visible conversation.
+
+```mermaid
+graph TD
+    START[Execution request] --> CTX[Build context]
+    CTX --> AUTH[Authorize inference payload]
+    AUTH --> INF[Run inference]
+    INF --> CHECK{Tool calls?}
+    CHECK -->|No| DONE[Finalize output]
+    CHECK -->|Yes| VALID[Validate and authorize calls]
+    VALID --> APPROVE[Approval when required]
+    APPROVE --> TOOL[Execute authorized tool]
+    TOOL --> CTX
+```
+
+Implement the agent loop as a readable coroutine. Bound steps, tokens, time, tool calls and other resources. Stream output into the authoritative conversation state and publish events. Tool results are untrusted data. A tool request from a model is not authorization. MCP tools and explicit approval are part of phase 1; provider-native tools require their own policy checks before the provider receives permission to use them.
+
+Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
+
+## 7. Security and privacy
+
+Security takes precedence over convenience, followed by privacy. Treat model output, tools, external content and media as potentially hostile. Validate inputs and enforce deterministic authorization at actual execution boundaries, including outbound inference requests, tool execution, storage and asset access. Model trust configuration must not bypass structural validation or authorization.
+
+```mermaid
+graph TD
+    A[Untrusted model decisions] --> I[Inference gateway]
+    A --> T[Tool gateway]
+    A --> S[Storage gateway]
+    A --> M[Media gateway]
+    P[Execution policy] --> I
+    P --> T
+    P --> S
+    P --> M
+```
+
+Execution contexts carry identity, cancellation, deadlines, permissions and resource budgets. Child executions may only narrow authority. Private local mode denies external data transfer and network tools by default; cloud-enabled mode permits explicitly authorized endpoints and payloads. Local transcription must not fall back to a cloud service. Check the actual transmitted payload, including attachments and provider-native tools. Do not let retries, fallback, logging or media transformations bypass policy.
+
+No telemetry. Follow existing logging rules; never log secrets. Private-data trace logging is explicitly opt-in. Use normal TLS verification for network services. In-process interfaces are not a sandbox: hostile native code can access process memory. Isolate untrusted native extensions and high-risk tools before supporting them. Security helper models may recommend or classify, but cannot grant authority.
+
+## 8. Persistence and assets
+
+Use SQLite for structured application data and an asset store for larger media. The backend owns conversation history, model configuration and asset metadata. Use the existing profile layout and keep credentials out of ordinary exported content.
+
+Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
+
+No distributed filesystem, event store, vector database or deduplication subsystem is required initially.
+
+## 9. Source organization
+
+Proposed layout, introduced incrementally rather than generated as empty scaffolding:
+
+```text
+src/
+  api/                 # Shared native types, interfaces and events
+  backend/
+    conversation/
+    agent/
+    inference/
+      openai/
+      anthropic/
+      openai-compatible/
+      whisper/
+    media/
+    security/
+    storage/
+    tools/
+  frontend/            # QML and C++ view models/controllers
+  common/              # Small shared utilities when justified
+tests/
+doc/
+specs/
+```
+
+Respect current source/build conventions during migration. The existing `agents.md` governs coding, testing and build behavior.
+
+## 10. Implementation sequence
+
+| Milestone | Deliverable |
+|---|---|
+| 1 | QCoro integration, shared content types, direct service interfaces and events |
+| 2 | Provider configuration and model discovery |
+| 3 | Generic OpenAI-compatible adapter with multi-model llama-server |
+| 4 | Streaming chat, reasoning display and cancellation |
+| 5 | SQLite history and temporary/private conversations |
+| 6 | Local Whisper dictation and timestamped transcription |
+| 7 | OpenAI and Anthropic native adapters |
+| 8 | Image, audio and attachment inputs; media adaptation where needed |
+| 9 | MCP tools, agent loop and approval controls |
+| 10 | Managed llama-server lifecycle |
+
+Security, privacy, validation and tests are part of every milestone, not a final phase. The order is a working plan, not a requirement to build unused infrastructure first.
+
+Defer gRPC transport, distributed synchronization, automatic node scheduling, general plugin infrastructure, workflow languages, persistent autonomous agents, advanced knowledge bases, image/video generation adapters and real-time duplex voice sessions until there is a concrete implementation need. The initial data representation must not preclude these capabilities.
+
+## 11. Distributed evolution
+
+```mermaid
+graph TD
+    D[Desktop] --> B[Gloriosus backend]
+    L[Laptop] --> B
+    M[Future mobile client] --> B
+    B --> DB[Conversation and asset storage]
+    B --> AG[Agent runtime and scheduler]
+    AG --> N1[Inference node A]
+    AG --> N2[Inference node B]
+```
+
+Frontend/backend distribution and backend/inference distribution are independent. Remote llama-server endpoints already provide the latter in phase 1. A later backend service can share conversations and workflows across clients over gRPC and mTLS, with explicit synchronization and security design. No remote transport is needed to establish the service boundary today.
+
+The guiding principle is to make the boundaries real and their local implementations as simple and inexpensive as possible.
