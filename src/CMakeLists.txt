@@ -27,6 +27,7 @@ qt_add_qml_module(gloriosus
         qml/icons/tools.svg
         qml/icons/models.svg
         qml/icons/menu.svg
+        qml/icons/settings.svg
 )
 set_target_properties(gloriosus PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 install(TARGETS gloriosus RUNTIME DESTINATION bin)

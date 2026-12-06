@@ -117,19 +117,6 @@ ApplicationWindow {
         }
     }
 
-    header: ToolBar {
-        implicitHeight: 42 * window.uiScale
-
-        RowLayout {
-            anchors.fill: parent
-            anchors.leftMargin: 6 * window.uiScale
-            anchors.rightMargin: 6 * window.uiScale
-
-            ToolButton { action: settingsAction; Layout.fillHeight: true }
-            Item { Layout.fillWidth: true }
-        }
-    }
-
     footer: ToolBar {
         objectName: "statusBar"
         implicitHeight: 34 * window.uiScale
@@ -178,7 +165,7 @@ ApplicationWindow {
     }
 
     Item {
-        // Cover the header and footer as well as the scrollable content.
+        // Cover the status bar as well as the scrollable content.
         parent: window.contentItem.parent
         anchors.fill: parent
         z: 1
@@ -275,6 +262,21 @@ ApplicationWindow {
                                             rail.contentY = Math.max(y + height - rail.height,
                                                 Math.min(rail.contentY, y), 0)
                                     }
+                                }
+                            }
+
+                            NavigationButton {
+                                objectName: "nav-settings"
+                                width: railItems.width
+                                label: settingsAction.text
+                                icon.source: "icons/settings.svg"
+                                compact: window.compact
+                                uiScale: window.uiScale
+                                action: settingsAction
+                                onActiveFocusChanged: {
+                                    if (activeFocus)
+                                        rail.contentY = Math.max(y + height - rail.height,
+                                            Math.min(rail.contentY, y), 0)
                                 }
                             }
                         }
