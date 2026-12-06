@@ -37,6 +37,19 @@ Use the qt-qml-desktop skill under `.agents/skills` when changing the desktop UI
   binaries and run the complete catalog without a fixed test-name filter.
 
 
+## Asynchronous execution and concurrency
+
+- Use C++20 coroutines and QCoro (`QCoro::Task<T>`) as the standard mechanism for asynchronous C++ APIs and workflows. Make operations that may wait for I/O, inference, tools, user approval or other services asynchronous by default. Keep cheap, deterministic operations synchronous.
+- Express sequential asynchronous workflows as straightforward functions using `co_await`, ordinary loops, conditionals, RAII and normal error handling. Prefer coroutine-local variables to mutable object state. Do not split a coherent workflow into multiple stateful classes, callbacks or signal-driven state machines when a coroutine can express it clearly.
+- Use Qt signals for notifications, property changes and UI observation, not as the primary mechanism for internal workflow orchestration. Observable execution state should describe progress, not duplicate the coroutine's control flow.
+- Never block the UI thread. Coroutines do not automatically move work to another thread. Use asynchronous I/O and process APIs; move blocking I/O, expensive computation, inference and media processing to suitable workers or separate processes. Respect Qt object thread affinity and marshal UI updates to the UI thread.
+- Propagate cancellation and deadlines through nested operations and to the underlying I/O, processes and inference requests where supported. Do not assume that a stop token automatically interrupts a suspended coroutine.
+- Make task ownership and lifetimes explicit. Prefer structured concurrency: child tasks must be cancelled or joined before their owning scope and dependencies are destroyed. Avoid unowned detached tasks and dangling references across suspension points.
+- Never hold a conventional mutex across a suspension point. Use bounded asynchronous queues with backpressure for streaming data; do not allow unbounded buffering of text, audio, images or video.
+- Explicit state machines are appropriate for independently meaningful long-lived state (such as connections, model server lifecycles and durable workflows). Persist logical checkpoints for restartable workflows rather than attempting to persist coroutine frames.
+- Keep asynchronous interfaces independent of QML and provider-specific transport details. Test cancellation, error propagation, task lifetime and backpressure where applicable.
+- Prefer existing QCoro and Qt facilities. Verify the available APIs before introducing custom concurrency primitives; keep additional abstractions small and justified by concrete needs.
+
 ## Safety and protocol invariants
 
 - All data received from any external sources is untrusted. Everything must be carefully parsed and validated. This includes data from the LLM, unless it's specifically marked as "Trusted" in it's configuration.
