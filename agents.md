@@ -18,6 +18,7 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
 - `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
 - Keep both documents consistent when architectural decisions change.
+- Read `specs/sse.ai` only when implementing, modifying, reviewing or testing SSE parsing or its HTTP streaming integration. Do not load it for unrelated tasks.
 
 ## State
 
