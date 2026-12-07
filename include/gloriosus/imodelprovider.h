@@ -15,9 +15,10 @@ public:
     virtual ~IModelProvider() = default;
 
     /** @brief Discover models available through this instance, including unloaded models.
-     *  Discovery must not implicitly load every model.
+     *  Discovery must not implicitly load every model. nullopt means unsupported;
+     *  an empty vector means successful discovery with no available models.
      */
-    virtual QCoro::Task<std::vector<ModelDescriptor>> discover(
+    virtual QCoro::Task<std::optional<std::vector<ModelDescriptor>>> discover(
         ExecutionContext context) = 0;
 
     /** @brief Execute one authorized invocation.
@@ -26,7 +27,9 @@ public:
      *  @param context Backend-owned cancellation/deadline and execution identity.
      *  @return Final output, including any tool calls; never execute tools here.
      *  @note Await the sink for backpressure. No implicit model/cloud fallback.
-     *  Enforce policy on the actual outbound payload before transmitting it.
+     *  Use controlled transport to authorize the final encoded payload.
+     *  Publish available statistics even if inference later fails or is cancelled.
+     *  Do not retain the sink or publish after completion.
      */
     virtual QCoro::Task<InferenceResult> infer(InferenceRequest request,
         IInferenceEventSink& events, ExecutionContext context) = 0;

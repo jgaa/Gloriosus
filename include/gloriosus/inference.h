@@ -2,6 +2,7 @@
 
 #include "content.h"
 #include "model.h"
+#include "inferencestatistics.h"
 
 namespace gloriosus {
 
@@ -19,15 +20,8 @@ struct InferenceRequest {
     std::vector<Message> messages;
     std::vector<Modality> output;
     std::vector<ToolDefinition> tools;
-    QJsonObject parameters;
-};
-
-/** @brief Usage information; unavailable measurements remain absent. */
-struct InferenceUsage {
-    std::optional<quint64> inputTokens;
-    std::optional<quint64> outputTokens;
-    std::optional<quint64> cachedTokens;
-    QJsonObject metadata;
+    InferenceOptions options;
+    std::vector<ProviderState> continuation; ///< Only compatible, authorized state.
 };
 
 /** @brief Incremental output for a single invocation.
@@ -42,7 +36,7 @@ struct InferenceEvent {
     struct Preview { AssetRef asset; };
     struct Progress { QString stage; std::optional<double> fraction; };
     using Payload = std::variant<TextDelta, ReasoningDelta, ToolDelta,
-        AudioChunk, Preview, Content, Progress, InferenceUsage>;
+        AudioChunk, Preview, Content, Progress, InferenceStatistics>;
     quint64 part = 0;
     Payload payload;
 };
@@ -50,8 +44,11 @@ struct InferenceEvent {
 /** @brief Final authoritative result; errors/cancellation propagate via task. */
 struct InferenceResult {
     std::vector<Content> content;
-    InferenceUsage usage;
-    QString finishReason;
+    enum class FinishReason { Unknown, Completed, ToolCalls, OutputLimit, ContentFiltered, Other };
+    InferenceStatistics statistics;
+    FinishReason finish_reason = FinishReason::Unknown;
+    QString native_finish_reason;
+    std::vector<ProviderState> continuation;
 };
 
 } // namespace gloriosus

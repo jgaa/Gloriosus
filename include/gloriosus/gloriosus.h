@@ -17,6 +17,7 @@ using ProviderId = Id<struct ProviderTag>;
 using ConversationId = Id<struct ConversationTag>;
 using MessageId = Id<struct MessageTag>;
 using ExecutionId = Id<struct ExecutionTag>;
+using InferenceId = Id<struct InferenceTag>;
 using AssetId = Id<struct AssetTag>;
 
 /** @brief Model identity scoped to a configured provider instance. */
@@ -34,6 +35,9 @@ enum class Operation { Generate, Analyze, Transcribe, Translate, Edit, Embed, Re
 
 /** @brief Storage policy; derived data must not weaken its source policy. */
 enum class StoragePolicy { Persistent, Temporary, MemoryOnly };
+
+/** @brief Explicit capability state; unknown is not supported. */
+enum class Support { Unknown, Supported, Unsupported };
 
 /** @brief Terminal execution outcome. */
 enum class Outcome { Completed, Cancelled, Failed };

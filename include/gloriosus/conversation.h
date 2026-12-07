@@ -1,6 +1,7 @@
 #pragma once
 
 #include "content.h"
+#include "inferenceoptions.h"
 
 namespace gloriosus {
 
@@ -10,6 +11,7 @@ struct ConversationOptions {
     std::optional<ModelId> model;
     StoragePolicy storage = StoragePolicy::Persistent;
     bool allowExternalTransfer = false; ///< A request, not an authorization grant.
+    InferenceOptions defaults;
 };
 
 struct ConversationSummary {
@@ -26,6 +28,7 @@ struct Conversation {
 struct SubmitMessage {
     std::vector<Content> content;
     std::optional<ModelId> model;
+    InferenceOptions options;
 };
 
 } // namespace gloriosus

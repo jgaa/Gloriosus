@@ -12,6 +12,8 @@ public:
 
     /** @brief Await consumption or bounded enqueueing of an event.
      *  Implementations must propagate failures/cancellation and not buffer without limit.
+     *  Statistics updates are cumulative snapshots scoped to this invocation.
+     *  The provider must not retain this sink after its task completes.
      */
     virtual QCoro::Task<void> publish(InferenceEvent event) = 0;
 };

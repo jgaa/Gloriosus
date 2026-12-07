@@ -38,6 +38,20 @@ public:
      */
     virtual QCoro::Task<std::vector<ModelDescriptor>> models() = 0;
 
+    /** @brief All records for advanced settings, including disabled/manual models. */
+    virtual QCoro::Task<std::vector<ModelRecord>> modelRecords(ProviderId provider) = 0;
+
+    /** @brief Add or replace model settings without overwriting discovered metadata.
+     *  A new record may be manually configured even without discovery.
+     *  Validate options, capability overrides and protected request fields.
+     */
+    virtual QCoro::Task<void> configureModel(ModelConfig config) = 0;
+
+    /** @brief Remove a manual record or reset user configuration of a discovered model.
+     *  Preserve history and statistics; resolve active invocations safely.
+     */
+    virtual QCoro::Task<void> removeModelConfig(ModelId id) = 0;
+
     /** @brief Start discovery for one configured instance.
      *  Publish catalog/status events and a terminal execution outcome.
      */

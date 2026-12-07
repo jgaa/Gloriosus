@@ -66,7 +66,17 @@ MUST model identity = provider instance ID + provider-specific model ID.
 MUST allow multiple configured instances of same protocol.
 MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
 MUST first implementation type Generic OpenAI (OpenAI-compatible); allow multiple named instances with distinct IDs, endpoints and credentials.
-MUST main model picker only show models from enabled configured instances; never advertise unconfigured provider types there.
+MUST main model picker only show enabled selectable models from enabled configured instances; never advertise unconfigured provider types there.
+MUST implement protocols in native C++; provider instance endpoints, paths, options, model metadata and defaults are data editable in UI.
+MUST allow optional discovery and manually configured arbitrary native model IDs; distinguish unsupported discovery from empty result.
+MUST retain discovered metadata separately from user overrides; refresh must preserve overrides and manual entries.
+MUST distinguish capabilities, deployment limits and user preferences; unknown != supported != unsupported.
+MUST use typed C++ InferenceOptions with optional common values, and validated arbitrary provider-specific arguments in extensions.
+MUST expose parameter support, canonical identity, allowed values/ranges and defaults; normal chat UI shows only supported controls; advanced settings permit overriding incomplete metadata.
+MUST resolve defaults from provider/model, instance, user model, task, conversation and request, in that order; constraints and policy cannot be overridden by preferences.
+MUST protect model identity, messages, tools, credentials, destination and streaming semantics from raw extension collisions.
+SHOULD reuse shared native protocol/HTTP/SSE code; specialize in C++ only for real behavioral differences.
+DEFER scripting, transformation DSL, external provider profiles, generic REST protocol engine and plugin ABI.
 MUST credentials write-only through configuration API; no plaintext in queries/events.
 FUTURE embedded llama.cpp is another provider adapter, potentially implemented in a dedicated library; no stable plugin ABI or general plugin framework required now.
 MUST separate modality, operation, feature, protocol and deployment.
@@ -75,7 +85,7 @@ MUST capabilities reflect actual deployment; unknown != supported.
 MUST preserve validated provider-specific options, continuation data and usage/performance metadata.
 MUST not silently drop requested capabilities or substitute a different model.
 SHOULD canonical reasoning controls support effort, budget, toggle as appropriate.
-PHASE1 adapters: OpenAI native; Anthropic native; generic OpenAI-compatible including llama.cpp; local whisper.cpp library.
+PHASE1 adapters: Generic OpenAI Chat Completions including llama.cpp; Anthropic Messages; OpenAI Responses; local whisper.cpp library.
 MUST generic adapter support configurable single-model and multi-model endpoints, discovery and explicit model selection per request.
 MUST support llama-server router mode; distinguish available/loaded models when exposed.
 MUST isolate llama-specific extensions from generic protocol handling.
@@ -95,6 +105,11 @@ MUST transcripts support language, timestamped segments, optional word timing/co
 MUST inference async, with typed streaming events as applicable: text/reasoning delta, tool-call fragments/completed call, transcript, audio chunk, media preview, completed asset, progress, usage, error, finish.
 MUST validate complete tool calls before execution; bounded buffering and cancellation.
 MUST keep inference layer independent of conversation, frontend and actual tool execution.
+MUST use one backend-local inference service for chat and non-chat model calls; resolve explicit model, defaults, policy, cancellation and accounting before dispatch.
+MUST distinguish invocation ID from execution ID; normalize finish reasons and preserve native reason; never execute partial tool calls.
+MUST scope opaque provider state to originating provider instance/model/session, enforce privacy and preserve required active continuation; never replay to another model automatically.
+MUST use backpressured event sink; no events after invocation completion. Statistics snapshots merge, not sum.
+SHOULD support optional provider token counting later; context estimates include instructions, tools, continuation, media and reserved output.
 SHOULD design for later bidirectional media sessions without building unused session protocol now.
 DEFER real-time duplex voice, image/video generation adapters; preserve ability to add speech synthesis and native audio output.
 
@@ -114,7 +129,8 @@ DEFER general native plugin infrastructure.
 
 [agent_runtime]
 MUST separate conversation (history) from execution (finite task, independent lifetime).
-MUST allow future non-chat helper/workflow executions.
+MUST allow non-chat inference for helper/workflow executions from the beginning; no separate agent loop for stateless helpers.
+SHOULD use explicit task-to-model assignments when helpers are implemented; defer automatic routing and multi-agent framework.
 MUST coroutine loop: build context -> authorize actual inference payload -> infer -> publish output -> validate/authorize tool requests -> obtain approval if required -> execute -> append result -> repeat or finalize.
 MUST bound execution steps, tokens, time, tool calls and resources.
 MUST use normalized model results; no provider-specific control flow in agent loop.
@@ -129,6 +145,9 @@ MUST execution context carry identity, permissions, cancellation, deadline and b
 MUST child execution authority <= parent authority.
 MUST private local mode deny external transfer/network tools by default; cloud mode requires authorized endpoints and payloads.
 MUST check attachments, provider-native tools and final transmitted payload; retries/fallback must not bypass policy.
+MUST authorize canonical request and final encoded HTTP request through common controlled transport; validate destination, headers, redirects and credential scope before sending.
+MUST inject credentials only after validation; no provider extension may bypass protected fields.
+MUST distinguish deployment from trusted authorization boundary; LAN/loopback is not proof of trust.
 MUST no model-generated approval; verify actual approval independently.
 MUST no secrets in logs; private-data TRACE only with explicit configured opt-in and existing logging restrictions.
 MUST verify TLS normally; keep credentials out of exports and normal content.
@@ -148,18 +167,29 @@ MUST support persistent, temporary and memory-only policies as implemented.
 MUST memory-only data not intentionally enter persistent DB, caches, logs or temp files.
 MUST account for subprocesses, swap, crash dumps; document actual guarantees.
 DEFER distributed filesystem, event store, vector DB, deduplication subsystem.
+MUST follow database.ai for provider/model configuration and inference statistics.
+
+[inference_statistics]
+MUST collect available provider-reported token usage, cost and performance plus separately measured client timings per invocation, including failed/cancelled attempts.
+MUST centralize accounting in inference service; adapters normalize and emit statistics, not SQL.
+MUST persist eligible records in SQLite indexed by provider ID, native model ID and timestamp, independent of conversation history.
+MUST preserve unknown vs zero, exact reported decimal costs and currency; never calculate monetary cost from token usage.
+MUST expose incomplete cost coverage and aggregate by currency only.
+MUST keep temporary and memory-only statistics in RAM; no private content or raw provider payload in accounting.
+DEFER pricing catalogs, dashboards and billing reconciliation.
 
 [implementation_order]
 1. QCoro; shared content types; direct service contracts; typed events.
-2. Provider configuration, model registry and discovery.
-3. Generic OpenAI-compatible multi-model llama-server inference.
+2. Provider configuration, model registry, manual overrides and optional discovery.
+3. Common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence.
 4. Streaming chat, reasoning display, cancellation.
 5. SQLite conversation history, temporary/private conversations.
 6. Local Whisper dictation and timestamped transcription.
-7. Native OpenAI and Anthropic adapters.
-8. Image/audio/attachment input and necessary media adaptation.
-9. MCP, agent loop and approvals.
-10. Managed llama-server lifecycle.
+7. Anthropic Messages and OpenAI Responses adapters.
+8. MCP, agent loop and approvals.
+9. Simple helper model assignments and structured inference.
+10. Image/audio/attachment input and necessary media adaptation.
+11. Managed llama-server lifecycle.
 MUST security/privacy, validation and applicable tests accompany every milestone.
 SHOULD adapt sequence to concrete dependencies; no speculative implementation.
 MUST obey agents.md build and test-entry-point maintenance requirements.

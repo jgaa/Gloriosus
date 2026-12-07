@@ -157,13 +157,40 @@ A future embedded llama.cpp implementation is another provider type implementing
 
 The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`. Each interface has its own header. Shared values are separate from implementation-local execution controls. The event source is a Qt signal emitter; its implementation target must arrange MOC processing when it is first used.
 
+### Configurable providers and models
+
+Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional: manually configured model IDs work even when a provider has no discovery API. Refreshing discovery never overwrites user settings.
+
+Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
+
+Defaults resolve from provider/model defaults through instance preferences, user model preferences, task, conversation and individual request. Constraints and security policy are independent of preference precedence. Context window, input/output limits and the user's context budget are distinct. Optional token counting can be added when needed; estimates must account for tool definitions, instructions, continuation, media and reserved output.
+
+```mermaid
+graph TD
+    TYPE[Native provider type] --> INST[Configured instance]
+    INST --> DISC[Optional discovery]
+    INST --> MAN[Manual models and overrides]
+    DISC --> RES[Resolve effective model]
+    MAN --> RES
+    RES --> UI[Supported chat controls]
+    RES --> INF[Inference service]
+```
+
+Use shared HTTP/SSE facilities and native C++ specialization for actual protocol differences. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
+
+### Common inference service
+
+Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
+
+Adapters encode and decode their wire protocol and never execute application tools. Use controlled HTTP transport to authorize the encoded destination, headers, redirects and final payload before injecting scoped credentials. Deployment (embedded, loopback, LAN or cloud) does not establish trust. Native code is still trusted process code; this interface is not a sandbox.
+
 ### Phase 1 inference backends
 
 | Backend | Scope |
 |---|---|
-| OpenAI | Native cloud adapter |
-| Anthropic | Native cloud adapter |
-| Generic OpenAI-compatible / llama.cpp | Configurable local or remote endpoints; single-model and multi-model router support |
+| OpenAI Responses | Native cloud adapter |
+| Anthropic Messages | Native cloud adapter |
+| Generic OpenAI Chat Completions / llama.cpp | Configurable local or remote endpoints; single-model and multi-model router support |
 | whisper.cpp | Private transcription in the application via a library |
 
 ```mermaid
@@ -179,17 +206,17 @@ graph TD
     R2 --> M3[Model C]
 ```
 
-The generic adapter discovers available model IDs and selects one per request. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
+The generic adapter discovers available model IDs where supported, permits manually configured IDs, and selects one explicitly per request. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
 
 A model lease can be added when needed for managed model lifetimes; cloud and external endpoints must not pay for unnecessary resource-management machinery.
 
 ### Multimodal requests and results
 
-A message has an identity, role, ordered typed content parts and metadata. The content model must accommodate text, images, audio, video, documents, transcripts, vectors, structured results, tool calls/results and reasoning content (including opaque continuation data when required by a provider). Reasoning is not ordinary user-visible text. Preserve tool correlation IDs and content ordering.
+A message has an identity, role, ordered typed content parts and metadata. The content model must accommodate text, images, audio, video, documents, transcripts, vectors, structured results, tool calls/results and reasoning content (including opaque continuation data when required by a provider). Reasoning is not ordinary user-visible text. Preserve tool correlation IDs and content ordering. Keep opaque continuation state separate from readable reasoning, scoped to its originating provider instance, model and applicable session. Do not automatically replay it to other models or allow context optimization to discard state required for an active execution. Apply the same privacy and storage policy as its source.
 
 Use asset references for large media. Keep media metadata, source relationships and time ranges. A transcript contains language, timestamped segments, optional word timestamps, confidence and speaker labels when available, and a reference to its source asset when applicable.
 
-Inference should be asynchronous and streaming-oriented. Typed events accommodate text/reasoning deltas, tool-call fragments and completed calls, transcript updates, audio chunks, media previews, completed assets, progress, usage, errors and completion. Validate complete tool calls before execution. Use cancellation and bounded buffering. Preserve provider-specific usage and performance metadata without leaking it into the general interface.
+Inference should be asynchronous and streaming-oriented. Typed events accommodate text/reasoning deltas, tool-call fragments and completed calls, transcript updates, audio chunks, media previews, completed assets, progress, usage, errors and completion. Validate complete tool calls before execution. Use cancellation and bounded buffering. Preserve validated provider-specific usage and performance metadata. Normalize completion reasons so truncated tool calls cannot be mistaken for completed calls. Await the event sink for backpressure and never publish after the invocation completes.
 
 Design for both request/response inference and eventual bidirectional sessions, without implementing unused interfaces or a real-time session protocol in phase 1. The representation must support both input and output of audio, images and video, even where an adapter only implements a subset.
 
@@ -274,6 +301,14 @@ Startup opens and migrates the database on a worker before loading the frontend.
 
 Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
+### Inference accounting
+
+Collect available provider-reported input/output/cache/reasoning token counts, costs and performance metrics for every inference attempt, including failed and cancelled attempts and helper invocations. Measure elapsed time and time to first token locally; keep these separate from provider-reported timings. Streaming statistics are cumulative snapshots, not additive updates.
+
+The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Temporary and memory-only statistics stay in RAM. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
+
+Costs are recorded only when explicitly reported by the provider, using exact decimal amounts and currency. No local price catalogs or estimated monetary costs. Summaries aggregate separately by currency and show incomplete coverage; reported cost is not necessarily the final invoice. See [database specification](../specs/database.ai) for the schema, migration and validation requirements. No analytics service or dashboard is required yet.
+
 No distributed filesystem, event store, vector database or deduplication subsystem is required initially.
 
 ## 9. Source organization
@@ -311,15 +346,16 @@ Respect current source/build conventions during migration. The existing `agents.
 | Milestone | Deliverable |
 |---|---|
 | 1 | QCoro integration, shared content types, direct service interfaces and events |
-| 2 | Provider configuration and model discovery |
-| 3 | Generic OpenAI-compatible adapter with multi-model llama-server |
+| 2 | Provider configuration, manual overrides and optional discovery |
+| 3 | Common inference service, Generic OpenAI adapter and inference statistics |
 | 4 | Streaming chat, reasoning display and cancellation |
 | 5 | SQLite history and temporary/private conversations |
 | 6 | Local Whisper dictation and timestamped transcription |
-| 7 | OpenAI and Anthropic native adapters |
-| 8 | Image, audio and attachment inputs; media adaptation where needed |
-| 9 | MCP tools, agent loop and approval controls |
-| 10 | Managed llama-server lifecycle |
+| 7 | Anthropic Messages and OpenAI Responses adapters |
+| 8 | MCP tools, agent loop and approval controls |
+| 9 | Simple helper model assignments and structured inference |
+| 10 | Image, audio and attachment inputs; media adaptation where needed |
+| 11 | Managed llama-server lifecycle |
 
 Security, privacy, validation and tests are part of every milestone, not a final phase. The order is a working plan, not a requirement to build unused infrastructure first.
 

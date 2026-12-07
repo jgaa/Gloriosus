@@ -55,13 +55,22 @@ struct TranscriptContent {
     std::vector<TranscriptSegment> segments;
 };
 
-/** @brief Provider continuation data; only replay to its originating model.
- *  Never display opaque data as text or interpret it as instructions.
+/** @brief Opaque provider state, scoped to model and originating execution/session.
+ *  Backend checks scope, compatibility and privacy before replay. Never display
+ *  or forward to another model. Preserve ordering/association where required.
  */
+struct ProviderState {
+    ModelId origin;
+    ExecutionId execution;
+    QString format;
+    QByteArray data;
+    std::optional<MessageId> message;
+    std::optional<quint64> part;
+};
+
+/** @brief Readable reasoning, separate from ordinary answer text. */
 struct ReasoningContent {
     QString text;
-    QByteArray continuation;
-    std::optional<ModelId> origin;
 };
 
 struct ToolCallContent {

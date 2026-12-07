@@ -1,6 +1,8 @@
 #pragma once
 
 #include "gloriosus.h"
+#include "parameter.h"
+#include "inferenceoptions.h"
 
 #include <QJsonObject>
 #include <QJsonValue>
@@ -9,17 +11,6 @@
 #include <vector>
 
 namespace gloriosus {
-
-/** @brief Metadata for a configurable parameter, not a provider wire field.
- *  Schema describes the allowed JSON value (type, enum, range, etc.).
- */
-struct ParameterDescriptor {
-    QString key;
-    QString label;
-    QString description;
-    QJsonObject schema;
-    std::optional<QJsonValue> defaultValue;
-};
 
 /** @brief One supported combination of modalities.
  *  All required inputs must be present; optional inputs may be supplied.
@@ -40,7 +31,11 @@ struct OperationDescriptor {
     };
     Operation operation = Operation::Generate;
     std::vector<ModalityCombination> combinations;
-    std::vector<Feature> features;
+    struct FeatureSupport {
+        Feature feature;
+        Support support = Support::Unknown;
+    };
+    std::vector<FeatureSupport> features;
     std::vector<ParameterDescriptor> parameters;
     QJsonObject limits; ///< Validated operation-specific constraints.
 };
@@ -56,7 +51,41 @@ struct ModelDescriptor {
     LoadState loadState = LoadState::Unknown;
     std::vector<OperationDescriptor> operations;
     std::optional<quint64> contextTokens;
+    std::optional<quint64> context_budget; ///< User's effective context budget.
+    std::optional<quint64> max_input_tokens;
+    std::optional<quint64> max_output_tokens;
     QJsonObject metadata;
+};
+
+/** @brief Explicit user overrides; absent fields inherit discovered/default values.
+ *  An operations override replaces the capability description as a whole.
+ *  The UI may edit individual entries by copying the effective description first.
+ *  A context budget can narrow but never enlarge a known deployment limit.
+ */
+struct ModelOverrides {
+    std::optional<QString> name;
+    std::optional<QString> description;
+    std::optional<std::vector<OperationDescriptor>> operations;
+    std::optional<quint64> context_tokens;
+    std::optional<quint64> max_input_tokens;
+    std::optional<quint64> max_output_tokens;
+    std::optional<quint64> context_budget;
+};
+
+/** @brief Persistent model configuration, independent of discovery refreshes. */
+struct ModelConfig {
+    ModelId id;
+    bool enabled = true;
+    bool manual = false; ///< Retain as selectable when discovery omits it.
+    ModelOverrides overrides;
+    InferenceOptions defaults;
+};
+
+/** @brief Catalog record for advanced settings; effective values are resolved by backend. */
+struct ModelRecord {
+    ModelConfig config;
+    std::optional<ModelDescriptor> discovered;
+    ModelDescriptor effective;
 };
 
 } // namespace gloriosus

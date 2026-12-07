@@ -15,6 +15,7 @@ struct ProviderType {
     QString name;
     QString description;
     std::vector<ParameterDescriptor> parameters;
+    bool supports_discovery = false;
 };
 
 /** @brief A user-configured provider instance.
@@ -29,7 +30,9 @@ struct ProviderConfig {
     bool enabled = true;
     Deployment deployment = Deployment::RemoteServer;
     QUrl endpoint;
-    QJsonObject options; ///< Non-secret, validated type-specific settings.
+    QJsonObject options; ///< Non-secret, validated type-specific settings (including endpoint paths).
+    bool discovery_enabled = true;
+    InferenceOptions defaults;
 };
 
 /** @brief Credential update; write-only, never included in events or queries. */

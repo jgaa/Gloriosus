@@ -20,6 +20,8 @@ struct BackendEvent {
         std::optional<ConversationId> conversation;
         std::optional<MessageId> message;
         InferenceEvent event;
+        InferenceId invocation; ///< Distinguishes calls within one execution.
+        ModelId model;
     };
     struct ExecutionFinished {
         ExecutionId id;
