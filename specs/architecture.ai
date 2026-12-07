@@ -65,7 +65,9 @@ MUST own native inference and content representation; isolate wire formats in ad
 MUST model identity = provider instance ID + provider-specific model ID.
 MUST allow multiple configured instances of same protocol.
 MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
-MUST first implementation type Generic OpenAI (OpenAI-compatible); allow multiple named instances with distinct IDs, endpoints and credentials.
+MUST first implementation type OpenAI Compatible; allow multiple named instances with distinct IDs, endpoints and credentials.
+MUST Models settings list configured models; + Add model offers supported types and configured instances.
+MUST allow manual native model IDs while discovery transport is unavailable.
 MUST main model picker only show enabled selectable models from enabled configured instances; never advertise unconfigured provider types there.
 MUST implement protocols in native C++; provider instance endpoints, paths, options, model metadata and defaults are data editable in UI.
 MUST allow optional discovery and manually configured arbitrary native model IDs; distinguish unsupported discovery from empty result.

@@ -11,8 +11,11 @@ namespace gloriosus {
 struct BackendEvent {
     struct ConversationChanged { ConversationId id; };
     struct ConversationRemoved { ConversationId id; };
-    struct ProvidersChanged {};
-    struct ModelsChanged { ProviderId provider; };
+    struct ProvidersChanged { ProviderId provider; };
+    struct ModelsChanged {
+        ProviderId provider;
+        std::optional<ModelId> model; ///< Absent when the provider's catalog was invalidated.
+    };
     struct ExecutionStarted { ExecutionId id; std::optional<ConversationId> conversation; };
     struct MessageChanged { ConversationId conversation; MessageId message; };
     struct Output {

@@ -21,6 +21,10 @@ qt_add_qml_module(gloriosus-ui
         qml/AboutDialog.qml
         qml/SettingsPane.qml
         qml/LogPane.qml
+        qml/ModelsPane.qml
+        qml/ProviderFields.qml
+        qml/ModelFields.qml
+        qml/ModelDefaultsFields.qml
     RESOURCES
         qml/icons/chat.svg
         qml/icons/translate.svg

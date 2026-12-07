@@ -1,0 +1,185 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+ColumnLayout {
+    id: fields
+
+    required property real uiScale
+    required property bool existing
+    required property bool discoveryAvailable
+
+    signal removeRequested()
+
+    function reset(values: var) {
+        nameField.text = values.name ?? ""
+        endpoint.text = values.endpoint ?? ""
+        chatPath.text = values.chat_path ?? ""
+        modelPath.text = values.models_path ?? ""
+        active.checked = values.enabled ?? true
+        deployment.currentIndex = (values.deployment ?? 2) - 1
+        discover.checked = values.discovery ?? false
+        clearSecret()
+        advanced.checked = false
+        defaults.reset(values)
+    }
+
+    function clearSecret() {
+        secret.text = ""
+        removeKey.checked = false
+    }
+
+    function settings(id: string, type: string): var {
+        return {
+            id: id,
+            type: type,
+            name: nameField.text,
+            endpoint: endpoint.text,
+            enabled: active.checked,
+            deployment: deployment.currentIndex + 1,
+            discovery: discover.checked,
+            chat_path: chatPath.text,
+            models_path: modelPath.text,
+            secret: secret.text,
+            clearSecret: removeKey.checked,
+            temperature: defaults.temperature,
+            topP: defaults.topP,
+            outputDefault: defaults.outputDefault
+        }
+    }
+
+    spacing: 6 * uiScale
+
+    Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Provider name")
+    }
+
+    TextField {
+        id: nameField
+        Layout.fillWidth: true
+        Accessible.name: qsTr("Provider name")
+        placeholderText: qsTr("For example, llama.cpp on LAN")
+        selectByMouse: true
+    }
+
+    Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Server base URL")
+    }
+
+    TextField {
+        id: endpoint
+        Layout.fillWidth: true
+        Accessible.name: qsTr("Server base URL")
+        placeholderText: "http://llama-server:8080"
+        inputMethodHints: Qt.ImhUrlCharactersOnly
+        selectByMouse: true
+    }
+
+    CheckBox {
+        id: advanced
+        text: qsTr("Provider options")
+    }
+
+    ColumnLayout {
+        visible: advanced.checked
+        Layout.fillWidth: true
+        spacing: 6 * fields.uiScale
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Deployment")
+        }
+
+        ComboBox {
+            id: deployment
+            Layout.fillWidth: true
+            Accessible.name: qsTr("Deployment")
+            model: [qsTr("Local server"), qsTr("Remote or LAN server"), qsTr("Cloud server")]
+        }
+
+        CheckBox {
+            id: active
+            text: qsTr("Provider enabled")
+        }
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Chat completions path")
+        }
+
+        TextField {
+            id: chatPath
+            Layout.fillWidth: true
+            Accessible.name: qsTr("Chat completions path")
+            placeholderText: "/v1/chat/completions"
+            selectByMouse: true
+        }
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Model listing path")
+        }
+
+        TextField {
+            id: modelPath
+            Layout.fillWidth: true
+            Accessible.name: qsTr("Model listing path")
+            placeholderText: "/v1/models"
+            selectByMouse: true
+        }
+
+        CheckBox {
+            id: discover
+            visible: fields.discoveryAvailable
+            text: qsTr("Enable model discovery")
+        }
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: fields.existing ? qsTr("Replace API key") : qsTr("API key (optional)")
+        }
+
+        TextField {
+            id: secret
+            Layout.fillWidth: true
+            Accessible.name: fields.existing ? qsTr("Replace API key") : qsTr("API key")
+            echoMode: TextInput.Password
+        }
+
+        CheckBox {
+            id: removeKey
+            visible: fields.existing
+            enabled: secret.text.length === 0
+            text: qsTr("Clear saved API key")
+        }
+
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Provider defaults")
+            font.bold: true
+        }
+
+        ModelDefaultsFields {
+            id: defaults
+            Layout.fillWidth: true
+            uiScale: fields.uiScale
+        }
+    }
+
+    Button {
+        visible: fields.existing
+        text: qsTr("Remove provider")
+        onClicked: fields.removeRequested()
+    }
+}

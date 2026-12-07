@@ -1,0 +1,382 @@
+#include "catalog_values.h"
+
+#include <gloriosus/logging.h>
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSet>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
+
+namespace gloriosus::catalog {
+namespace {
+
+constexpr int max_json_bytes = 128 * 1024;
+
+void require(bool valid, const char *stage)
+{
+    if (!valid) {
+        LFLOG_TRACE << "Validate model catalog: " << stage;
+        throw std::invalid_argument{stage};
+    }
+}
+
+bool valid_text(const QString &text, qsizetype max_length)
+{
+    return text.size() <= max_length && text.isValidUtf16() && !text.contains(QChar::Null);
+}
+
+bool valid_path(const QString &path)
+{
+    const auto url = QUrl::fromEncoded(path.toUtf8(), QUrl::StrictMode);
+    const auto decoded = url.path(QUrl::FullyDecoded);
+    return valid_text(path, 1024) && path.startsWith(u'/') && !decoded.startsWith(u"//") &&
+           !path.contains(u'\\') && url.isValid() && url.isRelative() &&
+           !url.hasFragment() && !url.hasQuery() && !decoded.contains(u'\\') &&
+           std::ranges::none_of(decoded, [](QChar character) { return character.category() == QChar::Other_Control; }) &&
+           !decoded.split(u'/').contains(QStringLiteral(".."));
+}
+
+// Versioned JSON field definitions for the typed values in the catalog.
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, ReasoningOptions>
+void fields(T &value, F field)
+{
+    field("enabled", value.enabled);
+    field("effort", value.effort);
+    field("token_budget", value.token_budget);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, InferenceOptions>
+void fields(T &value, F field)
+{
+    field("temperature", value.temperature);
+    field("top_p", value.top_p);
+    field("top_k", value.top_k);
+    field("max_output_tokens", value.max_output_tokens);
+    field("frequency_penalty", value.frequency_penalty);
+    field("presence_penalty", value.presence_penalty);
+    field("repetition_penalty", value.repetition_penalty);
+    field("seed", value.seed);
+    field("reasoning", value.reasoning);
+    field("streaming", value.streaming);
+    field("parallel_tool_calls", value.parallel_tool_calls);
+    field("extensions", value.extensions);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, ModalityCombination>
+void fields(T &value, F field)
+{
+    field("required_input", value.requiredInput);
+    field("optional_input", value.optionalInput);
+    field("output", value.output);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, OperationDescriptor::FeatureSupport>
+void fields(T &value, F field)
+{
+    field("feature", value.feature);
+    field("support", value.support);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, ParameterDescriptor>
+void fields(T &value, F field)
+{
+    field("key", value.key);
+    field("label", value.label);
+    field("description", value.description);
+    field("schema", value.schema);
+    field("default", value.defaultValue);
+    field("parameter", value.parameter);
+    field("support", value.support);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, OperationDescriptor>
+void fields(T &value, F field)
+{
+    field("operation", value.operation);
+    field("combinations", value.combinations);
+    field("features", value.features);
+    field("parameters", value.parameters);
+    field("limits", value.limits);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, ModelOverrides>
+void fields(T &value, F field)
+{
+    field("name", value.name);
+    field("description", value.description);
+    field("operations", value.operations);
+    field("context_tokens", value.context_tokens);
+    field("context_budget", value.context_budget);
+    field("max_input_tokens", value.max_input_tokens);
+    field("max_output_tokens", value.max_output_tokens);
+}
+
+constexpr auto last_value(Operation) { return Operation::Classify; }
+constexpr auto last_value(Modality) { return Modality::Vector; }
+constexpr auto last_value(Support) { return Support::Unsupported; }
+constexpr auto last_value(OperationDescriptor::Feature) { return OperationDescriptor::Feature::SpeakerDiarization; }
+constexpr auto last_value(InferenceParameter) { return InferenceParameter::ParallelToolCalls; }
+constexpr auto last_value(ReasoningOptions::Effort) { return ReasoningOptions::Effort::Maximum; }
+
+template<class T> QJsonValue to_json(const T &value);
+template<class T> QJsonValue to_json(const std::vector<T> &values);
+template<class T> void from_json(const QJsonValue &json, T &value);
+template<class T> void from_json(const QJsonValue &json, std::vector<T> &values);
+
+template<class T>
+QJsonValue to_json(const std::optional<T> &value)
+{
+    return value ? to_json(*value) : QJsonValue{QJsonValue::Undefined};
+}
+
+template<class T>
+QJsonValue to_json(const std::vector<T> &values)
+{
+    QJsonArray array;
+    for (const auto &value : values)
+        array.append(to_json(value));
+    return array;
+}
+
+template<class T>
+QJsonValue to_json(const T &value)
+{
+    if constexpr (std::is_enum_v<T>) {
+        const auto ordinal = static_cast<int>(value);
+        require(ordinal >= 0 && value <= last_value(value), "invalid catalog enum");
+        return ordinal;
+    } else if constexpr (std::is_unsigned_v<T> && !std::is_same_v<T, bool>) {
+        return QString::number(static_cast<qulonglong>(value));
+    } else if constexpr (std::is_same_v<T, double>) {
+        require(std::isfinite(value), "non-finite inference option");
+        return value;
+    } else if constexpr (std::is_same_v<T, QString> || std::is_same_v<T, QJsonObject> ||
+                         std::is_same_v<T, QJsonValue> || std::is_same_v<T, bool>) {
+        return value;
+    } else {
+        QJsonObject object;
+        fields(value, [&object](const char *name, const auto &member) {
+            object.insert(QString::fromLatin1(name), to_json(member));
+        });
+        return object;
+    }
+}
+
+template<class T>
+void from_json(const QJsonValue &json, std::optional<T> &value)
+{
+    if (!json.isUndefined())
+        from_json(json, value.emplace());
+}
+
+template<class T>
+void from_json(const QJsonValue &json, std::vector<T> &values)
+{
+    require(json.isArray(), "expected catalog array");
+    for (const auto &item : json.toArray())
+        from_json(item, values.emplace_back());
+}
+
+template<class T>
+void from_json(const QJsonValue &json, T &value)
+{
+    if constexpr (std::is_enum_v<T>) {
+        const int ordinal = json.toInt(-1);
+        require(ordinal >= 0 && ordinal <= static_cast<int>(last_value(T{})), "invalid stored catalog enum");
+        value = static_cast<T>(ordinal);
+    } else if constexpr (std::is_unsigned_v<T> && !std::is_same_v<T, bool>) {
+        bool ok = false;
+        const auto number = json.toString().toULongLong(&ok);
+        require(ok && number <= std::numeric_limits<T>::max(), "invalid stored catalog integer");
+        value = static_cast<T>(number);
+    } else if constexpr (std::is_same_v<T, double>) {
+        require(json.isDouble() && std::isfinite(json.toDouble()), "invalid stored inference option");
+        value = json.toDouble();
+    } else if constexpr (std::is_same_v<T, QString>) {
+        require(json.isString(), "expected catalog string");
+        value = json.toString();
+    } else if constexpr (std::is_same_v<T, bool>) {
+        require(json.isBool(), "expected catalog boolean");
+        value = json.toBool();
+    } else if constexpr (std::is_same_v<T, QJsonObject>) {
+        require(json.isObject(), "expected catalog object");
+        value = json.toObject();
+    } else if constexpr (std::is_same_v<T, QJsonValue>) {
+        value = json;
+    } else {
+        require(json.isObject(), "expected typed catalog object");
+        const auto object = json.toObject();
+        fields(value, [&object](const char *name, auto &member) {
+            from_json(object.value(QString::fromLatin1(name)), member);
+        });
+    }
+}
+
+template<class T>
+QString pack(const T &value)
+{
+    const auto bytes = QJsonDocument(QJsonObject{
+        {QStringLiteral("version"), 1}, {QStringLiteral("data"), to_json(value)}
+    }).toJson(QJsonDocument::Compact);
+    require(bytes.size() <= max_json_bytes, "catalog JSON exceeds size limit");
+    return QString::fromUtf8(bytes);
+}
+
+template<class T>
+T unpack(const QString &json)
+{
+    const auto bytes = json.toUtf8();
+    require(bytes.size() <= max_json_bytes, "stored catalog JSON exceeds size limit");
+    const auto object = QJsonDocument::fromJson(bytes).object();
+    const auto version = object.value(QStringLiteral("version"));
+    if (version.toInt(-1) != 1) {
+        LFLOG_TRACE << "Read model catalog: expected JSON version 1, observed " << version.toInt(-1);
+        throw std::runtime_error{"Unsupported catalog data version."};
+    }
+    const auto data = object.value(QStringLiteral("data"));
+    T value;
+    from_json(data, value);
+    require(to_json(value) == data, "unexpected fields or values in stored catalog JSON");
+    return value;
+}
+
+QString normalized_key(const QString &key)
+{
+    auto normalized = key.toLower();
+    normalized.remove(u'_');
+    normalized.remove(u'-');
+    return normalized;
+}
+
+void validate_extensions(const QJsonValue &value, int depth = 0)
+{
+    require(depth <= 32, "inference extensions exceed nesting limit");
+    static const QSet<QString> credentials{
+        QStringLiteral("authorization"), QStringLiteral("apikey"), QStringLiteral("accesstoken"),
+        QStringLiteral("bearertoken"), QStringLiteral("credentials"), QStringLiteral("password"),
+        QStringLiteral("secret"), QStringLiteral("cookie")
+    };
+    static const QSet<QString> request_fields{
+        QStringLiteral("model"), QStringLiteral("messages"), QStringLiteral("input"),
+        QStringLiteral("tools"), QStringLiteral("toolchoice"), QStringLiteral("functions"),
+        QStringLiteral("functioncall"), QStringLiteral("stream"), QStringLiteral("streaming"),
+        QStringLiteral("streamoptions"), QStringLiteral("endpoint"), QStringLiteral("baseurl"),
+        QStringLiteral("url"), QStringLiteral("headers"), QStringLiteral("method"),
+        QStringLiteral("body"), QStringLiteral("path"), QStringLiteral("host"),
+        QStringLiteral("query"), QStringLiteral("extraheaders"), QStringLiteral("extrabody")
+    };
+    if (value.isArray()) {
+        for (const auto &item : value.toArray())
+            validate_extensions(item, depth + 1);
+    } else if (value.isObject()) {
+        const auto object = value.toObject();
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            const auto key = normalized_key(it.key());
+            require(!credentials.contains(key) && (depth > 0 || !request_fields.contains(key)),
+                    "inference extensions contain a protected field");
+            validate_extensions(it.value(), depth + 1);
+        }
+    }
+}
+
+void validate_defaults(const InferenceOptions &value)
+{
+    require(!value.temperature || *value.temperature >= 0, "temperature must be nonnegative");
+    require(!value.top_p || (*value.top_p >= 0 && *value.top_p <= 1), "top-p must be between zero and one");
+    require(!value.max_output_tokens || *value.max_output_tokens > 0, "output token default must be positive");
+    validate_extensions(value.extensions);
+}
+
+} // namespace
+
+void validate(const ProviderConfig &config)
+{
+    require(config.type == QLatin1String(openai_compatible), "Unsupported provider type.");
+    require(valid_text(config.name, 256) && !config.name.trimmed().isEmpty(), "Enter a provider name.");
+    const auto &url = config.endpoint;
+    require(url.isValid() && !url.host().isEmpty() && valid_text(url.toString(), 2048) &&
+            (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")) &&
+            url.authority().indexOf(u'@') < 0 && !url.hasQuery() && !url.hasFragment() &&
+            !url.path().contains(u'\\') && url.port() != 0,
+            "Enter an HTTP or HTTPS base URL without credentials, query, or fragment.");
+    require(config.deployment >= ProviderConfig::Deployment::LocalServer &&
+            config.deployment <= ProviderConfig::Deployment::Cloud, "Unsupported server deployment.");
+    for (auto it = config.options.constBegin(); it != config.options.constEnd(); ++it) {
+        require((it.key() == QStringLiteral("chat_path") || it.key() == QStringLiteral("models_path")) &&
+                it.value().isString() && valid_path(it.value().toString()), "Invalid provider endpoint path.");
+    }
+    validate_defaults(config.defaults);
+}
+
+void validate(const CredentialUpdate &credential)
+{
+    switch (credential.action) {
+    case CredentialUpdate::Action::Keep:
+    case CredentialUpdate::Action::Clear:
+        require(credential.secret.isEmpty(), "Unexpected credential contents.");
+        return;
+    case CredentialUpdate::Action::Replace:
+        require(valid_text(credential.secret, 8192) && !credential.secret.trimmed().isEmpty() &&
+                !credential.secret.contains(u'\r') && !credential.secret.contains(u'\n'), "Invalid API key.");
+        return;
+    }
+    require(false, "Invalid credential action.");
+}
+
+void validate(const ModelId &id)
+{
+    require(id.provider.isValid(), "Select a configured provider.");
+    require(valid_text(id.model, 1024) && !id.model.trimmed().isEmpty() &&
+            !id.model.contains(u'\r') && !id.model.contains(u'\n'), "Enter a valid model ID.");
+}
+
+void validate(const ModelConfig &config)
+{
+    validate(config.id);
+    const auto &value = config.overrides;
+    require((!value.name || (valid_text(*value.name, 256) && !value.name->trimmed().isEmpty())) &&
+            (!value.description || valid_text(*value.description, 4096)), "Invalid model name or description.");
+    for (const auto limit : {value.context_tokens, value.context_budget,
+                            value.max_input_tokens, value.max_output_tokens})
+        require(!limit || *limit > 0, "Model token limits must be positive.");
+    require(!value.context_tokens || !value.context_budget || *value.context_budget <= *value.context_tokens,
+            "Context budget exceeds the context window.");
+    validate_defaults(config.defaults);
+}
+
+QString encode(const QJsonObject &options) { return pack(options); }
+QString encode(const InferenceOptions &defaults) { return pack(defaults); }
+QString encode(const ModelOverrides &overrides) { return pack(overrides); }
+QJsonObject decode_options(const QString &json) { return unpack<QJsonObject>(json); }
+InferenceOptions decode_defaults(const QString &json) { return unpack<InferenceOptions>(json); }
+ModelOverrides decode_overrides(const QString &json) { return unpack<ModelOverrides>(json); }
+
+ModelDescriptor effective_model(const ModelConfig &config)
+{
+    const auto &overrides = config.overrides;
+    ModelDescriptor value;
+    value.id = config.id;
+    value.name = overrides.name.value_or(config.id.model);
+    value.description = overrides.description.value_or(QString{});
+    value.contextTokens = overrides.context_tokens;
+    value.context_budget = overrides.context_budget;
+    value.max_input_tokens = overrides.max_input_tokens;
+    value.max_output_tokens = overrides.max_output_tokens;
+    if (overrides.operations)
+        value.operations = *overrides.operations;
+    return value;
+}
+
+} // namespace gloriosus::catalog

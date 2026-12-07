@@ -58,12 +58,13 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
+    constexpr int latest_version = 2;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
     const auto first_ok = QCoro::waitFor(first);
     const auto second_ok = QCoro::waitFor(second);
-    if (!first_ok || !second_ok || !has_version(path, 1)) {
+    if (!first_ok || !second_ok || !has_version(path, latest_version)) {
         std::cerr << "Concurrent startup did not initialize exactly one version row\n";
         return 1;
     }
@@ -94,15 +95,21 @@ int main(int argc, char **argv)
 
     const auto retry_path = directory.filePath("retry.sqlite3");
     auto reader = open_database(retry_path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
-    // Keep a read transaction open so SQLite can stage the schema changes but cannot commit.
+    if (!run_sql(reader.get(), R"sql(
+        CREATE TABLE config (key TEXT PRIMARY KEY NOT NULL, value ANY NOT NULL) STRICT;
+        INSERT INTO config VALUES ('schema_version', 1);
+    )sql"))
+        return 1;
+
+    // Block a v1 upgrade at commit and verify that both the DDL and version roll back.
     if (!run_sql(reader.get(), "BEGIN; SELECT name FROM sqlite_schema") ||
         QCoro::waitFor(initialize_database(retry_path))) {
         std::cerr << "Migration should fail while a reader blocks the commit\n";
         return 1;
     }
     reader.reset();
-    if (has_version(retry_path, 1) ||
-        !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, 1)) {
+    if (!has_version(retry_path, 1) ||
+        !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version)) {
         std::cerr << "Migration did not roll back and retry cleanly\n";
         return 1;
     }

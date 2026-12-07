@@ -1,4 +1,6 @@
 #include "logmodel.h"
+#include "modelcatalog.h"
+#include "models/model_service.h"
 #include "storage/database.h"
 
 #include <QCommandLineParser>
@@ -205,14 +207,20 @@ int main(int argc, char **argv)
     LFLOG_INFO << "Gloriosus " << GLORIOSUS_VERSION << " started";
     LFLOG_DEBUG << "Using " << (isolated ? "an isolated" : "the default") << " profile";
 
-    if (!QCoro::waitFor(gloriosus::storage::initialize_database(QDir(data).filePath("gloriosus.sqlite3"))))
+    const auto database_path = QDir(data).filePath("gloriosus.sqlite3");
+    if (!QCoro::waitFor(gloriosus::storage::initialize_database(database_path)))
         return fail("Cannot initialize the profile database. Enable trace logging for SQLite diagnostics.");
+
+    gloriosus::IEventSource events;
+    const auto model_service = gloriosus::make_model_service(database_path, events);
+    gloriosus::ModelCatalog model_catalog{*model_service, events};
 
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
         {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
         {"logModel", QVariant::fromValue(&log_model)},
+        {"modelCatalog", QVariant::fromValue(&model_catalog)},
         {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });

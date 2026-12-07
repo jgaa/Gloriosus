@@ -24,6 +24,8 @@ struct AssetRef {
     AssetId id;
     QString mimeType;
     std::optional<TimeRange> range;
+    std::optional<AssetId> source; ///< Original asset for derived media.
+    QJsonObject metadata; ///< Validated, format-specific media metadata.
 };
 
 struct TextContent { QString text; };

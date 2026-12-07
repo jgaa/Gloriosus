@@ -22,6 +22,12 @@ public:
     virtual QCoro::Task<ProviderId> addProvider(ProviderConfig config,
         CredentialUpdate credential) = 0;
 
+    /** @brief Atomically create a new provider and its first manual model.
+     *  Both input provider IDs must be invalid. Returns the assigned provider ID.
+     */
+    virtual QCoro::Task<ProviderId> addProviderWithModel(ProviderConfig config,
+        CredentialUpdate credential, ModelConfig model) = 0;
+
     /** @brief Replace settings of an existing instance, preserving its ID/type.
      *  Credentials are write-only. Validate before persisting.
      */
@@ -41,6 +47,9 @@ public:
     /** @brief All records for advanced settings, including disabled/manual models. */
     virtual QCoro::Task<std::vector<ModelRecord>> modelRecords(ProviderId provider) = 0;
 
+    /** @brief Insert a manual model, rejecting an existing native ID on this instance. */
+    virtual QCoro::Task<void> addModel(ModelConfig config) = 0;
+
     /** @brief Add or replace model settings without overwriting discovered metadata.
      *  A new record may be manually configured even without discovery.
      *  Validate options, capability overrides and protected request fields.
@@ -54,6 +63,7 @@ public:
 
     /** @brief Start discovery for one configured instance.
      *  Publish catalog/status events and a terminal execution outcome.
+     *  Reject disabled or unsupported discovery before assigning an execution ID.
      */
     virtual QCoro::Task<ExecutionId> refreshModels(ProviderId id) = 0;
 };

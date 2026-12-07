@@ -59,7 +59,7 @@ These boxes identify responsibilities, not a mandatory class for each box. Imple
 | Backend | Authoritative application state, orchestration, policy, inference, tools and storage |
 | Composition root | Constructs services and connects them to the frontend |
 
-The `gloriosus-api` interface target exports the shared contract. The `gloriosus-backend` static library implements backend functionality. The frontend consists of the `gloriosus-ui-models` static library and the `gloriosus-ui` static QML module. Model unit tests link the same C++ library as the app and can run without loading its QML module. Frontend and backend each depend on the API. The executable compiles `main.cpp`, links the libraries, and owns startup and composition.
+The `gloriosus-api` library exports the shared contract and compiles the Qt meta-object for the event source. The `gloriosus-backend` static library implements backend functionality. The frontend consists of the `gloriosus-ui-models` static library and the `gloriosus-ui` static QML module. Model unit tests link the same C++ library as the app and can run without loading its QML module. Frontend and backend each depend on the API. The executable compiles `main.cpp`, links the libraries, and owns startup and composition.
 
 ## 2. Service boundary and events
 
@@ -151,7 +151,7 @@ Keep provider-specific options and metadata available through validated extensio
 
 ### Provider selection and configuration
 
-The Add Provider dialog lists supported implementation types. The first implementation is **Generic OpenAI** (OpenAI-compatible), allowing a user to connect to an existing llama.cpp server. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events.
+The Models page lists configured models. Its **+ Add model** entry offers supported provider types and configured instances. The first type is **OpenAI Compatible**, with manual model IDs for existing servers such as llama.cpp. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
 
 A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
 
@@ -159,7 +159,7 @@ The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`
 
 ### Configurable providers and models
 
-Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional: manually configured model IDs work even when a provider has no discovery API. Refreshing discovery never overwrites user settings.
+Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional. The local catalog initially accepts manual model IDs and reports discovery as unavailable until a transport and provider adapter are selected. Refreshing discovery never overwrites user settings.
 
 Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
 

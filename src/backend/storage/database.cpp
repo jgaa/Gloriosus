@@ -28,6 +28,32 @@ constexpr std::array migrations{
             value ANY NOT NULL
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE provider_config (
+            id TEXT PRIMARY KEY NOT NULL,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            deployment INTEGER NOT NULL CHECK(deployment IN (1, 2, 3)),
+            endpoint TEXT NOT NULL,
+            discovery_enabled INTEGER NOT NULL CHECK(discovery_enabled IN (0, 1)),
+            options TEXT NOT NULL,
+            defaults TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE provider_credential (
+            provider_id TEXT PRIMARY KEY NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            secret TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE model_config (
+            provider_id TEXT NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            model_id TEXT COLLATE BINARY NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            manual INTEGER NOT NULL CHECK(manual IN (0, 1)),
+            overrides TEXT NOT NULL,
+            defaults TEXT NOT NULL,
+            PRIMARY KEY (provider_id, model_id)
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 
@@ -136,13 +162,11 @@ bool migrate(const QString &path)
     const auto version = read_version(raw);
     if (!version)
         return false;
-    if (*version == 0) {
-        // Restrict an empty database before creating any application tables or data.
-        QFile file(path);
-        if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
-            LFLOG_TRACE << "SQLite initialize: secure database permissions failed, Qt file error " << file.error();
-            return false;
-        }
+    // Protect both new and existing profile databases before catalog credentials can be stored.
+    QFile file(path);
+    if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        LFLOG_TRACE << "SQLite initialize: secure database permissions failed, Qt file error " << file.error();
+        return false;
     }
     if (*version != current_version)
         LFLOG_DEBUG << "Migrating SQLite schema from " << *version << " to " << current_version;

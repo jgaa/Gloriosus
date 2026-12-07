@@ -12,6 +12,7 @@ ApplicationWindow {
     required property url preferencesUrl
     required property string qtVersion
     required property LogModel logModel
+    required property ModelCatalog modelCatalog
     required property string defaultInternalLevel
     readonly property var scales: [75, 100, 125, 150, 200]
     readonly property int scaleIndex: scales.includes(appearance.scale) ? scales.indexOf(appearance.scale) : 1
@@ -24,10 +25,10 @@ ApplicationWindow {
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
         { route: "hub", label: qsTr("Hub"), description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.") },
-        { route: "tools", label: qsTr("Tools"), description: qsTr("Manage the tools available to the agent. This feature is being developed.") },
-        { route: "models", label: qsTr("Models"), description: qsTr("Configure local and cloud AI models. This feature is being developed.") }
+        { route: "tools", label: qsTr("Tools"), description: qsTr("Manage the tools available to the agent. This feature is being developed.") }
     ]
     readonly property var destinations: featureDestinations.concat([
+        { route: "models", label: qsTr("Models") },
         { route: "log", label: qsTr("Log") },
         { route: "settings", label: qsTr("Settings") }
     ])
@@ -297,6 +298,12 @@ ApplicationWindow {
                     description: modelData.description
                     uiScale: window.uiScale
                 }
+            }
+
+            ModelsPane {
+                objectName: "pane-models"
+                uiScale: window.uiScale
+                catalog: window.modelCatalog
             }
 
             LogPane {
