@@ -13,7 +13,7 @@ The Qt desktop skeleton includes six panes for features currently in development
 
 ## Build and run
 
-Use CMake 3.24+, a C++20 compiler, Ninja, and Qt 6.8+ with Qt Network, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
+Use CMake 3.24+, a C++20 compiler, Ninja, SQLite 3.37+ development files, and Qt 6.8+ with Qt Network, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
 
 ```sh
 git submodule update --init externals/logfault externals/qcoro
@@ -37,12 +37,12 @@ flatpak run eu.lastviking.Gloriosus
 
 ## Profiles and logging
 
-Both launch modes accept `--profile DIR` to use an isolated profile. Its preferences are stored in `config/preferences.ini`, with data under `data/` and cache under `cache/` on Linux. Invoke `--help` for the CLI options.
+Both launch modes accept `-p NAME` and `--profile NAME` to use an isolated profile under `profiles/` in the standard app data directory. A name is 1–64 ASCII letters, digits, hyphens, or underscores and starts with a letter or digit. To choose a directory directly, pass an absolute path or a relative path such as `./dev`. Each isolated profile has `config/preferences.ini`, a database at `data/gloriosus.sqlite3`, and an isolated `cache/` directory on Linux. Invoke `--help` for the CLI options.
 
 ```sh
-./build/bin/gloriosus --profile "$HOME/.local/share/gloriosus/dev" --log-file run.log --log-level debug
+./build/bin/gloriosus -p dev --log-file run.log --log-level debug
 flatpak run eu.lastviking.Gloriosus \
-  --profile "$HOME/.var/app/eu.lastviking.Gloriosus/data/profiles/dev" \
+  --profile dev \
   --log-file run.log --log-level debug
 ```
 

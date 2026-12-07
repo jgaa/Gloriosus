@@ -1,16 +1,10 @@
-set(app_source_dir "${PROJECT_SOURCE_DIR}/src/app")
-
-qt_add_executable(logmodel_test logmodel_test.cpp "${app_source_dir}/logmodel.cpp" "${app_source_dir}/logmodel.h")
-target_compile_features(logmodel_test PRIVATE cxx_std_20)
-target_include_directories(logmodel_test PRIVATE "${app_source_dir}")
-target_link_libraries(logmodel_test PRIVATE Qt6::Qml gloriosus_headers logfault::logfault)
+qt_add_executable(logmodel_test logmodel_test.cpp)
+target_link_libraries(logmodel_test PRIVATE gloriosus-ui-models logfault::logfault)
 add_test(NAME logmodel COMMAND logmodel_test)
 set_tests_properties(logmodel PROPERTIES TIMEOUT 10)
 
-qt_add_executable(themes_test themes_test.cpp "${app_source_dir}/themes.cpp" "${app_source_dir}/themes.h")
-target_compile_features(themes_test PRIVATE cxx_std_20)
-target_include_directories(themes_test PRIVATE "${app_source_dir}")
-target_link_libraries(themes_test PRIVATE Qt6::Quick Qt6::QuickControls2)
+qt_add_executable(themes_test themes_test.cpp)
+target_link_libraries(themes_test PRIVATE gloriosus-ui-models Qt6::Quick Qt6::QuickControls2)
 if(TARGET gloriosus_kde_colors)
     target_link_libraries(themes_test PRIVATE gloriosus_kde_colors)
 endif()
@@ -18,5 +12,19 @@ endif()
 add_test(NAME themes COMMAND themes_test)
 set_tests_properties(themes PROPERTIES
     TIMEOUT 10
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
+)
+
+qt_add_executable(storage_test storage_test.cpp)
+target_link_libraries(storage_test PRIVATE gloriosus-backend SQLite::SQLite3)
+add_test(NAME storage COMMAND storage_test)
+set_tests_properties(storage PROPERTIES TIMEOUT 15)
+
+qt_add_executable(profile_startup_test profile_startup_test.cpp)
+target_link_libraries(profile_startup_test PRIVATE Qt6::Core)
+add_dependencies(profile_startup_test gloriosus)
+add_test(NAME profile_startup COMMAND profile_startup_test "$<TARGET_FILE:gloriosus>")
+set_tests_properties(profile_startup PROPERTIES
+    TIMEOUT 30
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
 )

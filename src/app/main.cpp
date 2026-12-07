@@ -1,4 +1,5 @@
 #include "logmodel.h"
+#include "storage/database.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -6,7 +7,9 @@
 #include <QFontInfo>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryFile>
@@ -18,6 +21,8 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+
+Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
 
 namespace {
 
@@ -73,7 +78,8 @@ int main(int argc, char **argv)
     cli.setApplicationDescription("Gloriosus AI agent desktop application");
     const auto help = cli.addHelpOption();
     const auto version = cli.addVersionOption();
-    const QCommandLineOption profile({"p", "profile"}, "Use an isolated profile.", "directory");
+    const QCommandLineOption profile({"p", "profile"},
+        "Use an isolated profile by name or explicit directory path.", "name-or-directory");
     const QCommandLineOption log_file("log-file", "Enable file logging. Relative paths resolve under the profile log directory.", "path");
     const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, notice, info, debug, trace).", "level");
     cli.addOptions({profile, log_file, log_level});
@@ -108,7 +114,23 @@ int main(int argc, char **argv)
     }
 
     const bool isolated = cli.isSet(profile);
-    const QDir root(isolated ? QDir(cli.value(profile)).absolutePath() : QString());
+    QString profile_root;
+    if (isolated) {
+        const auto value = QDir::fromNativeSeparators(cli.value(profile));
+        if (QDir::isAbsolutePath(value) || value.contains('/')) {
+            profile_root = QDir(value).absolutePath();
+        } else {
+            const QRegularExpression profile_name(QStringLiteral("\\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z"));
+            if (!profile_name.match(value).hasMatch())
+                return fail("Invalid profile name. Use 1 to 64 letters, digits, hyphens or underscores, "
+                            "starting with a letter or digit. For a directory, pass an explicit path.");
+            const auto base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+            if (base.isEmpty())
+                return fail("Cannot locate the application data directory for named profiles.");
+            profile_root = QDir(base).filePath("profiles/" + value);
+        }
+    }
+    const QDir root(profile_root);
     const QString cache = isolated ? root.filePath("cache") : QString();
 #ifdef Q_OS_LINUX
     if (isolated)
@@ -182,6 +204,9 @@ int main(int argc, char **argv)
     qInstallMessageHandler(logQtMessage);
     LFLOG_INFO << "Gloriosus " << GLORIOSUS_VERSION << " started";
     LFLOG_DEBUG << "Using " << (isolated ? "an isolated" : "the default") << " profile";
+
+    if (!QCoro::waitFor(gloriosus::storage::initialize_database(QDir(data).filePath("gloriosus.sqlite3"))))
+        return fail("Cannot initialize the profile database. Enable trace logging for SQLite diagnostics.");
 
     QQmlApplicationEngine engine;
     engine.setInitialProperties({

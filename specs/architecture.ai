@@ -18,7 +18,10 @@ MUST modular monolith initially, single application process except workers/subpr
 MUST separate frontend, shared API and backend implementations; executable is composition root.
 MUST frontend depend on API only, not backend implementation headers.
 MUST backend not depend on QML, views or frontend models.
-SHOULD use logical CMake targets gloriosus-api and gloriosus-backend, linked into existing desktop executable.
+MUST build the shared contract as gloriosus-api, the backend as gloriosus-backend, and the frontend as gloriosus-ui-models and gloriosus-ui.
+SHOULD keep gloriosus-api an INTERFACE target while header-only; use static libraries for compiled components.
+MUST keep executable sources limited to main.cpp for startup and composition; link the static QML module into it.
+MUST frontend model tests link the same models library as the app and be able to run without loading its QML module.
 MUST use direct in-process calls initially; no mandatory serialization, IPC, socket, backend thread or process hop.
 MUST keep API request/result/event payloads representable across process boundaries.
 MUST not expose live backend objects, process-local handles or implementation callbacks in payloads.
@@ -135,7 +138,11 @@ FUTURE security helper models may classify/recommend; never grant authority.
 
 [storage]
 MUST SQLite for structured state, separate asset store for larger media.
-MUST respect existing profile layout.
+MUST use gloriosus.sqlite3 in the selected profile data directory; -p and --profile accept names under the app data directory's profiles/ folder and explicit directory paths.
+MUST initialize SQLite off the UI thread and complete schema checks before loading the frontend.
+MUST store the integer schema version in the config row keyed schema_version; absence is valid only for an empty database.
+MUST embed ordered forward migrations in the binary; keep released migrations and upgrade every supported version through each missing step.
+MUST serialize migration with a write transaction and commit schema and version changes together; reject unsupported or malformed versions without reset.
 MUST asset IDs not backend-local file paths at service boundary; use bounded access/streaming.
 MUST support persistent, temporary and memory-only policies as implemented.
 MUST memory-only data not intentionally enter persistent DB, caches, logs or temp files.

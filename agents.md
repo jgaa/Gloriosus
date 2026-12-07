@@ -38,6 +38,8 @@ both light and dark palettes and at narrow widths with increased scale.
 - Native configure and build commands are in [README.md](README.md). The desktop app and its CMake file live in `src/app/`.
 - Add new libraries in their own `src/` subdirectories with module-local CMake files. Put shared headers, including the logging entry point and abstract interfaces, under `include/gloriosus/`. Keep implementation headers alongside their source files.
 - Use the `gloriosus_qmllint` target for QML lint. Use the same CLI for the native executable and Flatpak launch.
+- Preserve `-p|--profile <name>` and explicit profile paths. Resolve profile paths before opening settings, logs, or the database.
+- Append SQLite migrations in `src/backend/storage/database.cpp`. Retain released steps, advance `config.schema_version` in the same transaction, and test upgrades from older schemas when adding a step.
 
 ## Test entry point maintenance
 

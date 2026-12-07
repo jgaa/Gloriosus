@@ -59,7 +59,7 @@ These boxes identify responsibilities, not a mandatory class for each box. Imple
 | Backend | Authoritative application state, orchestration, policy, inference, tools and storage |
 | Composition root | Constructs services and connects them to the frontend |
 
-Use logical CMake targets such as `gloriosus-api`, `gloriosus-backend` and the existing desktop executable. The frontend and backend depend on the API, not on each other's implementation. The executable constructs the local backend and supplies its interfaces to frontend controllers. Preserve existing build and QML conventions while moving code incrementally.
+The `gloriosus-api` interface target exports the shared contract. The `gloriosus-backend` static library implements backend functionality. The frontend consists of the `gloriosus-ui-models` static library and the `gloriosus-ui` static QML module. Model unit tests link the same C++ library as the app and can run without loading its QML module. Frontend and backend each depend on the API. The executable compiles `main.cpp`, links the libraries, and owns startup and composition.
 
 ## 2. Service boundary and events
 
@@ -266,7 +266,11 @@ No telemetry. Follow existing logging rules; never log secrets. Private-data tra
 
 ## 8. Persistence and assets
 
-Use SQLite for structured application data and an asset store for larger media. The backend owns conversation history, model configuration and asset metadata. Use the existing profile layout and keep credentials out of ordinary exported content.
+Use SQLite for structured application data and an asset store for larger media. The backend owns conversation history, model configuration and asset metadata. Keep credentials out of ordinary exported content.
+
+The database is `gloriosus.sqlite3` in the selected profile's data directory. Named profiles live under `profiles/` in the standard app data directory. The CLI also accepts an explicit profile directory. Each isolated profile has its own configuration, data, and cache directories.
+
+Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Later features add their own tables through append-only migrations.
 
 Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
@@ -280,6 +284,8 @@ The desktop app and shared headers use the following layout. Add libraries incre
 include/gloriosus/    # Shared headers for logging, interfaces, types, and events
 src/
   app/                 # Desktop application, QML, and app-local headers
+    models/            # Frontend C++ models and their CMake target
+  api/                 # CMake target for the shared contract
   backend/
     conversation/
     agent/

@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 project(Gloriosus VERSION 0.1.0 LANGUAGES CXX)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickControls2)
+find_package(SQLite3 3.37 REQUIRED)
 qt_standard_project_setup(REQUIRES 6.8)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -44,9 +45,8 @@ endfunction()
 
 add_vendored_qcoro()
 
-add_library(gloriosus_headers INTERFACE)
-target_include_directories(gloriosus_headers INTERFACE "${PROJECT_SOURCE_DIR}/include")
-
+add_subdirectory(src/api)
+add_subdirectory(src/backend)
 add_subdirectory(src/app)
 
 include(CTest)

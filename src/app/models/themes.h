@@ -3,13 +3,10 @@
 #include <QObject>
 #include <QString>
 #include <QVariantList>
-#include <QtQml/qqmlregistration.h>
 
 class Themes : public QObject
 {
     Q_OBJECT
-    QML_ELEMENT
-    QML_SINGLETON
     Q_PROPERTY(QVariantList entries READ entries CONSTANT)
     Q_PROPERTY(int cornerRadius READ cornerRadius NOTIFY changed)
     Q_PROPERTY(bool nativeVariantUnavailable READ nativeVariantUnavailable NOTIFY changed)

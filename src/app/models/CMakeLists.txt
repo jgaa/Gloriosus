@@ -1,0 +1,16 @@
+add_library(gloriosus-ui-models STATIC
+    logmodel.cpp
+    logmodel.h
+    themes.cpp
+    themes.h
+)
+# The QML module's foreign registrations use these types' generated metadata.
+qt_extract_metatypes(gloriosus-ui-models)
+target_include_directories(gloriosus-ui-models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gloriosus-ui-models
+    PUBLIC gloriosus-api Qt6::Core
+    PRIVATE Qt6::Gui logfault::logfault
+)
+if(TARGET gloriosus_kde_colors)
+    target_link_libraries(gloriosus-ui-models PRIVATE gloriosus_kde_colors)
+endif()

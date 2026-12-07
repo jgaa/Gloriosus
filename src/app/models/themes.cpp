@@ -1,5 +1,5 @@
 #include "themes.h"
-#include "theme_data.h"
+#include "../theme_data.h"
 
 #include <QCoreApplication>
 #include <QEvent>
