@@ -125,7 +125,8 @@ Most orchestration can run on the main Qt event loop. Coroutines do not move com
 |---|---|
 | QML and view models | Main Qt thread |
 | Agent and service orchestration | Main event loop |
-| HTTP/SSE and process I/O | Asynchronous Qt APIs |
+| HTTP transport | Qt Network with QCoro |
+| Process I/O | Asynchronous Qt APIs |
 | SQLite | Storage worker |
 | Whisper inference | Dedicated worker |
 | Heavy media processing and parsing | Worker or subprocess |
@@ -151,7 +152,7 @@ Keep provider-specific options and metadata available through validated extensio
 
 ### Provider selection and configuration
 
-The Models page lists configured models. Its **+ Add model** entry offers supported provider types and configured instances. The first type is **OpenAI Compatible**, with manual model IDs for existing servers such as llama.cpp. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
+The Models page lists saved provider instances. **+ Add provider** offers **General OpenAI** for OpenAI-compatible servers such as llama.cpp. Users can save an instance with an empty catalog or preview its catalog first, then save both together. The selected provider shows grouped models, per-model settings and enable switches. Groups use the provider’s advertised family when available. Otherwise the catalog extracts a base family and major generation from the model name or native ID. A saved group override takes priority. **+ Add model** accepts a manual native ID for that provider. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
 
 A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
 
@@ -159,7 +160,7 @@ The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`
 
 ### Configurable providers and models
 
-Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional. The local catalog initially accepts manual model IDs and reports discovery as unavailable until a transport and provider adapter are selected. Refreshing discovery never overwrites user settings.
+Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional. Qt Network and QCoro fetch a bounded JSON catalog from the saved server base URL and model list path, which defaults to `/v1/models`. A successful refresh replaces the discovery snapshot in one SQLite transaction. Matching uses the exact native ID within the provider. User overrides, groups, enabled states and manual entries persist across refreshes. Absent discovered-only entries disappear from settings and selection while their user settings remain available if the IDs return. Failed and cancelled requests leave the catalog intact.
 
 Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
 
@@ -176,7 +177,7 @@ graph TD
     RES --> INF[Inference service]
 ```
 
-Use shared HTTP/SSE facilities and native C++ specialization for actual protocol differences. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
+Use shared HTTP facilities and native C++ specialization for actual protocol differences. The SSE framing parser and its streaming integration are specified in `specs/sse.ai`. Implement the parser when inference first needs SSE. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
 
 ### Common inference service
 
@@ -297,7 +298,7 @@ Use SQLite for structured application data and an asset store for larger media. 
 
 The database is `gloriosus.sqlite3` in the selected profile's data directory. Named profiles live under `profiles/` in the standard app data directory. The CLI also accepts an explicit profile directory. Each isolated profile has its own configuration, data, and cache directories.
 
-Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Later features add their own tables through append-only migrations.
+Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Later features add their own tables through append-only migrations.
 
 Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 

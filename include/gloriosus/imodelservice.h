@@ -2,6 +2,7 @@
 
 #include "provider.h"
 #include <QCoroTask>
+#include <stop_token>
 
 namespace gloriosus {
 
@@ -21,6 +22,14 @@ public:
      */
     virtual QCoro::Task<ProviderId> addProvider(ProviderConfig config,
         CredentialUpdate credential) = 0;
+
+    /** @brief Discover a draft without persisting it. The draft must have no assigned ID. */
+    virtual QCoro::Task<std::vector<ModelDescriptor>> previewModels(ProviderConfig config,
+        CredentialUpdate credential, std::stop_token cancellation = {}) = 0;
+
+    /** @brief Save a draft and its preview from the same connection settings atomically. */
+    virtual QCoro::Task<ProviderId> addProviderWithCatalog(ProviderConfig config,
+        CredentialUpdate credential, std::vector<ModelDescriptor> preview) = 0;
 
     /** @brief Atomically create a new provider and its first manual model.
      *  Both input provider IDs must be invalid. Returns the assigned provider ID.
@@ -56,16 +65,19 @@ public:
      */
     virtual QCoro::Task<void> configureModel(ModelConfig config) = 0;
 
+    /** @brief Change whether an active model may appear in the model picker. */
+    virtual QCoro::Task<void> setModelEnabled(ModelId id, bool enabled) = 0;
+
     /** @brief Remove a manual record or reset user configuration of a discovered model.
      *  Preserve history and statistics; resolve active invocations safely.
      */
     virtual QCoro::Task<void> removeModelConfig(ModelId id) = 0;
 
-    /** @brief Start discovery for one configured instance.
+    /** @brief Await discovery and an atomic catalog update for one configured instance.
      *  Publish catalog/status events and a terminal execution outcome.
      *  Reject disabled or unsupported discovery before assigning an execution ID.
      */
-    virtual QCoro::Task<ExecutionId> refreshModels(ProviderId id) = 0;
+    virtual QCoro::Task<ExecutionId> refreshModels(ProviderId id, std::stop_token cancellation = {}) = 0;
 };
 
 } // namespace gloriosus

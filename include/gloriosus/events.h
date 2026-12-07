@@ -16,6 +16,7 @@ struct BackendEvent {
         ProviderId provider;
         std::optional<ModelId> model; ///< Absent when the provider's catalog was invalidated.
     };
+    struct ModelAvailabilityChanged { ModelId model; bool enabled; };
     struct ExecutionStarted { ExecutionId id; std::optional<ConversationId> conversation; };
     struct MessageChanged { ConversationId conversation; MessageId message; };
     struct Output {
@@ -33,7 +34,7 @@ struct BackendEvent {
     };
     using Payload = std::variant<ConversationChanged, ConversationRemoved,
         ProvidersChanged, ModelsChanged, ExecutionStarted, MessageChanged,
-        Output, ExecutionFinished>;
+        Output, ExecutionFinished, ModelAvailabilityChanged>;
     Payload payload;
 };
 

@@ -1,6 +1,6 @@
 # Gloriosus database changes — agent specification
 # Companion: architecture.ai. Scope: provider/model configuration and inference accounting.
-# Provider/model configuration uses schema v2. Inference accounting remains specified below.
+# Provider/model configuration uses schema v3. Inference accounting remains specified below.
 
 [migrations]
 MUST use existing profile data/gloriosus.sqlite3 and storage worker.
@@ -15,7 +15,9 @@ MUST persist provider instance stable UUID, implementation key, display name, en
 MUST store credentials separately from ordinary configuration/export; no plaintext credential in catalog JSON.
 MUST persist model configurations keyed by (provider_id, model_id); native IDs are case-sensitive strings.
 MUST persist manual/enabled flags, explicit metadata overrides and inference defaults independently of discovery snapshots.
-MAY cache discovery metadata separately; refresh must never overwrite user settings.
+MUST persist the latest successful normalized discovery snapshot in model_discovery, keyed by (provider_id, model_id).
+MUST replace the snapshot in one transaction. Keep a configuration row for each manual, discovered, or previously discovered model with user settings. Hide absent nonmanual models until rediscovered.
+MUST remove configuration and discovery rows when their provider is deleted; historical inference rows remain independent.
 MUST version serialized options/metadata; validate on read and write; preserve unknown provider arguments subject to policy.
 MUST never persist execution-specific private data in configuration.
 SHOULD use simple provider/model tables and JSON columns for evolving typed configuration, not EAV or speculative normalization.

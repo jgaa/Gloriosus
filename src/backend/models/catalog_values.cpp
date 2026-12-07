@@ -4,6 +4,7 @@
 
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSet>
 
 #include <algorithm>
@@ -121,9 +122,29 @@ void fields(T &value, F field)
     field("context_budget", value.context_budget);
     field("max_input_tokens", value.max_input_tokens);
     field("max_output_tokens", value.max_output_tokens);
+    field("group", value.group);
+    field("generation_features", value.generation_features);
+    field("input_modalities", value.input_modalities);
+    field("output_modalities", value.output_modalities);
+}
+
+template<class T, class F>
+    requires std::is_same_v<std::remove_const_t<T>, ModelDescriptor>
+void fields(T &value, F field)
+{
+    field("name", value.name);
+    field("description", value.description);
+    field("group", value.group);
+    field("load_state", value.loadState);
+    field("operations", value.operations);
+    field("context_tokens", value.contextTokens);
+    field("max_input_tokens", value.max_input_tokens);
+    field("max_output_tokens", value.max_output_tokens);
+    field("defaults", value.defaults);
 }
 
 constexpr auto last_value(Operation) { return Operation::Classify; }
+constexpr auto last_value(ModelDescriptor::LoadState) { return ModelDescriptor::LoadState::Failed; }
 constexpr auto last_value(Modality) { return Modality::Vector; }
 constexpr auto last_value(Support) { return Support::Unsupported; }
 constexpr auto last_value(OperationDescriptor::Feature) { return OperationDescriptor::Feature::SpeakerDiarization; }
@@ -299,6 +320,15 @@ void validate_defaults(const InferenceOptions &value)
     validate_extensions(value.extensions);
 }
 
+void validate_descriptor(const ModelDescriptor &descriptor)
+{
+    require(valid_text(descriptor.name, 1024) && valid_text(descriptor.group, 256) &&
+            valid_text(descriptor.description, 4096), "Invalid discovered model metadata.");
+    for (const auto limit : {descriptor.contextTokens, descriptor.max_input_tokens, descriptor.max_output_tokens})
+        require(!limit || *limit > 0, "Invalid discovered token limit.");
+    validate_defaults(descriptor.defaults);
+}
+
 } // namespace
 
 void validate(const ProviderConfig &config)
@@ -329,7 +359,8 @@ void validate(const CredentialUpdate &credential)
         return;
     case CredentialUpdate::Action::Replace:
         require(valid_text(credential.secret, 8192) && !credential.secret.trimmed().isEmpty() &&
-                !credential.secret.contains(u'\r') && !credential.secret.contains(u'\n'), "Invalid API key.");
+                std::ranges::none_of(credential.secret, [](QChar c) { return c.category() == QChar::Other_Control; }),
+                "Invalid API key.");
         return;
     }
     require(false, "Invalid credential action.");
@@ -338,8 +369,14 @@ void validate(const CredentialUpdate &credential)
 void validate(const ModelId &id)
 {
     require(id.provider.isValid(), "Select a configured provider.");
-    require(valid_text(id.model, 1024) && !id.model.trimmed().isEmpty() &&
-            !id.model.contains(u'\r') && !id.model.contains(u'\n'), "Enter a valid model ID.");
+    validate_native_id(id.model);
+}
+
+void validate_native_id(const QString &id)
+{
+    require(valid_text(id, 1024) && !id.trimmed().isEmpty() &&
+            std::ranges::none_of(id, [](QChar c) { return c.category() == QChar::Other_Control; }),
+            "Enter a valid model ID.");
 }
 
 void validate(const ModelConfig &config)
@@ -348,6 +385,8 @@ void validate(const ModelConfig &config)
     const auto &value = config.overrides;
     require((!value.name || (valid_text(*value.name, 256) && !value.name->trimmed().isEmpty())) &&
             (!value.description || valid_text(*value.description, 4096)), "Invalid model name or description.");
+    require(!value.group || (valid_text(*value.group, 256) && !value.group->trimmed().isEmpty()),
+            "Invalid model group name.");
     for (const auto limit : {value.context_tokens, value.context_budget,
                             value.max_input_tokens, value.max_output_tokens})
         require(!limit || *limit > 0, "Model token limits must be positive.");
@@ -363,20 +402,115 @@ QJsonObject decode_options(const QString &json) { return unpack<QJsonObject>(jso
 InferenceOptions decode_defaults(const QString &json) { return unpack<InferenceOptions>(json); }
 ModelOverrides decode_overrides(const QString &json) { return unpack<ModelOverrides>(json); }
 
-ModelDescriptor effective_model(const ModelConfig &config)
+QString encode(const ModelDescriptor &descriptor)
+{
+    validate_descriptor(descriptor);
+    return pack(descriptor);
+}
+
+ModelDescriptor decode_descriptor(const ModelId &id, const QString &json)
+{
+    auto descriptor = unpack<ModelDescriptor>(json);
+    descriptor.id = id;
+    validate_descriptor(descriptor);
+    return descriptor;
+}
+
+namespace {
+
+QString infer_model_group(QStringView name)
+{
+    const auto separator = std::max(name.lastIndexOf(u'/'), name.lastIndexOf(u'\\'));
+    const auto label = name.mid(separator + 1).trimmed();
+    // Keep an attached generation (Qwen3-VL), or a separate version (Llama-3.1).
+    // A separate number with a unit, such as 7B or 1.5B, describes model size.
+    static const QRegularExpression base{
+        QStringLiteral(R"(^[^\p{L}\d]*(?:Meta[\s_-]+(?=Llama))?(\d*\p{L}[\p{L}\p{M}]*))"
+                       R"((?:(\d+)|[\s_-]+(\d+)(?:\.\d+)*(?![\d.\p{L}]))?)"),
+        QRegularExpression::CaseInsensitiveOption
+    };
+    const auto match = base.matchView(label);
+    if (!match.hasMatch())
+        return label.isEmpty() ? name.toString() : label.toString();
+
+    auto family = match.captured(1);
+    if (family.compare(QLatin1String("qwen"), Qt::CaseInsensitive) == 0)
+        family = QStringLiteral("Qwen");
+    else if (family.compare(QLatin1String("rvn"), Qt::CaseInsensitive) == 0)
+        family = QStringLiteral("RVN");
+    return family + (match.hasCaptured(2) ? match.captured(2) : match.captured(3));
+}
+
+} // namespace
+
+ModelRecord resolve_model(ModelConfig config, std::optional<ModelDescriptor> discovered)
 {
     const auto &overrides = config.overrides;
-    ModelDescriptor value;
+    auto value = discovered.value_or(ModelDescriptor{});
     value.id = config.id;
-    value.name = overrides.name.value_or(config.id.model);
-    value.description = overrides.description.value_or(QString{});
-    value.contextTokens = overrides.context_tokens;
+    if (value.name.isEmpty())
+        value.name = config.id.model;
+    auto default_group = value.group.isEmpty() ? infer_model_group(value.name) : value.group;
+    if (overrides.name)
+        value.name = *overrides.name;
+    value.group = overrides.group.value_or(default_group);
+    if (overrides.description)
+        value.description = *overrides.description;
+    if (overrides.context_tokens)
+        value.contextTokens = overrides.context_tokens;
     value.context_budget = overrides.context_budget;
-    value.max_input_tokens = overrides.max_input_tokens;
-    value.max_output_tokens = overrides.max_output_tokens;
+    if (value.contextTokens && value.context_budget)
+        value.context_budget = std::min(*value.contextTokens, *value.context_budget);
+    if (overrides.max_input_tokens)
+        value.max_input_tokens = overrides.max_input_tokens;
+    if (overrides.max_output_tokens)
+        value.max_output_tokens = overrides.max_output_tokens;
     if (overrides.operations)
         value.operations = *overrides.operations;
-    return value;
+    if (overrides.generation_features || overrides.input_modalities || overrides.output_modalities) {
+        auto operation = std::ranges::find(value.operations, Operation::Generate, &OperationDescriptor::operation);
+        if (operation == value.operations.end()) {
+            value.operations.emplace_back();
+            operation = std::prev(value.operations.end());
+        }
+        if (overrides.generation_features) {
+            for (const auto &feature : *overrides.generation_features) {
+                std::erase_if(operation->features, [&](const auto &existing) {
+                    return existing.feature == feature.feature;
+                });
+                operation->features.push_back(feature);
+            }
+        }
+
+        if (overrides.input_modalities || overrides.output_modalities) {
+            if (operation->combinations.empty())
+                operation->combinations.emplace_back();
+            auto &combinations = operation->combinations;
+            if (overrides.input_modalities) {
+                for (auto &combination : combinations) {
+                    for (auto *input : {&combination.requiredInput, &combination.optionalInput})
+                        std::erase_if(*input, [&](Modality modality) {
+                            return std::ranges::find(*overrides.input_modalities, modality) ==
+                                overrides.input_modalities->end();
+                        });
+                }
+                for (const auto modality : *overrides.input_modalities) {
+                    const auto contains = [modality](const auto &list) {
+                        return std::ranges::find(list, modality) != list.end();
+                    };
+                    if (std::ranges::none_of(combinations, [&](const ModalityCombination &combination) {
+                            return contains(combination.requiredInput) || contains(combination.optionalInput);
+                        }))
+                        combinations.front().optionalInput.push_back(modality);
+                }
+            }
+            if (overrides.output_modalities) {
+                for (auto &combination : combinations)
+                    combination.output = *overrides.output_modalities;
+            }
+        }
+    }
+    return {std::move(config), std::move(discovered), std::move(value), std::move(default_group)};
 }
 
 } // namespace gloriosus::catalog

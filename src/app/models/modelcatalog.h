@@ -15,6 +15,9 @@ class ModelCatalog final : public QAbstractListModel {
     Q_PROPERTY(QVariantList providers READ providers NOTIFY catalogChanged FINAL)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged FINAL)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged FINAL)
+    Q_PROPERTY(QVariantList preview READ preview NOTIFY previewChanged FINAL)
+    Q_PROPERTY(bool hasPreview READ hasPreview NOTIFY previewChanged FINAL)
+    Q_PROPERTY(bool refreshing READ refreshing NOTIFY busyChanged FINAL)
 
 public:
     ModelCatalog(IModelService &service, IEventSource &events);
@@ -28,13 +31,23 @@ public:
     QVariantList providers() const;
     bool busy() const { return busy_; }
     QString error() const { return error_; }
+    QVariantList preview() const;
+    bool hasPreview() const { return preview_.has_value(); }
+    bool refreshing() const { return cancellation_.has_value() && busy_; }
 
     Q_INVOKABLE QVariantMap modelSettings(int row) const;
+    Q_INVOKABLE QVariantMap settingsForModel(const QString &provider, const QString &model) const;
+    Q_INVOKABLE QVariantList modelGroups(const QString &provider) const;
+    Q_INVOKABLE bool modelEnabled(const QString &provider, const QString &model) const;
     Q_INVOKABLE QVariantMap providerSettings(const QString &id) const;
-    Q_INVOKABLE void saveModel(QVariantMap settings, QVariantMap newProvider);
+    Q_INVOKABLE void saveModel(QVariantMap settings);
     Q_INVOKABLE void saveProvider(QVariantMap settings);
-    Q_INVOKABLE void removeModel(const QString &provider, const QString &model);
+    Q_INVOKABLE void setModelEnabled(const QString &provider, const QString &model, bool enabled);
     Q_INVOKABLE void removeProvider(const QString &provider);
+    Q_INVOKABLE void previewProvider(QVariantMap settings);
+    Q_INVOKABLE void refreshProvider(const QString &id);
+    Q_INVOKABLE void cancelRefresh();
+    Q_INVOKABLE void discardPreview();
     Q_INVOKABLE void refresh();
     Q_INVOKABLE void clearError();
 
@@ -42,9 +55,12 @@ public:
 
 signals:
     void catalogChanged();
+    void modelAvailabilityChanged(const QString &provider, const QString &model);
     void busyChanged();
     void errorChanged();
     void saved();
+    void providerAdded(const QString &id);
+    void previewChanged();
 
 private:
     struct Row {
@@ -53,12 +69,16 @@ private:
         bool provider_enabled;
     };
 
-    QCoro::Task<void> run(std::optional<QCoro::Task<void>> command = std::nullopt);
+    QCoro::Task<void> run(std::optional<QCoro::Task<void>> command = std::nullopt,
+                          bool editing = true, bool reload = true);
     QCoro::Task<void> load();
-    QCoro::Task<void> storeModel(QVariantMap settings, QVariantMap newProvider);
+    QCoro::Task<void> storeModel(QVariantMap settings);
     QCoro::Task<void> storeProvider(QVariantMap settings);
+    QCoro::Task<void> fetchPreview(QVariantMap settings, std::stop_token cancellation);
+    QCoro::Task<void> fetchProvider(ProviderId id, std::stop_token cancellation);
     const ProviderConfig *findProvider(ProviderId id) const;
     const ModelRecord *findModel(const ModelId &id) const;
+    void updateAvailability(const BackendEvent::ModelAvailabilityChanged &changed);
     void setError(QString value);
 
     IModelService &service_;
@@ -66,8 +86,12 @@ private:
     std::vector<ProviderConfig> providers_;
     std::vector<Row> rows_;
     std::optional<QCoro::Task<void>> task_;
+    std::optional<std::stop_source> cancellation_;
+    std::optional<std::vector<ModelDescriptor>> preview_;
+    QVariantMap preview_connection_;
     QString error_;
     bool refresh_pending_ = false;
+    bool loading_ = false;
     bool busy_ = false;
     bool stopping_ = false;
 };

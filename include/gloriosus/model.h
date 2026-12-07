@@ -55,6 +55,8 @@ struct ModelDescriptor {
     std::optional<quint64> max_input_tokens;
     std::optional<quint64> max_output_tokens;
     QJsonObject metadata;
+    QString group;
+    InferenceOptions defaults; ///< Defaults advertised by the model deployment.
 };
 
 /** @brief Explicit user overrides; absent fields inherit discovered/default values.
@@ -70,6 +72,10 @@ struct ModelOverrides {
     std::optional<quint64> max_input_tokens;
     std::optional<quint64> max_output_tokens;
     std::optional<quint64> context_budget;
+    std::optional<QString> group;
+    std::optional<std::vector<OperationDescriptor::FeatureSupport>> generation_features;
+    std::optional<std::vector<Modality>> input_modalities;
+    std::optional<std::vector<Modality>> output_modalities;
 };
 
 /** @brief Persistent model configuration, independent of discovery refreshes. */
@@ -86,6 +92,7 @@ struct ModelRecord {
     ModelConfig config;
     std::optional<ModelDescriptor> discovered;
     ModelDescriptor effective;
+    QString defaultGroup; ///< Advertised or inferred group before the user override.
 };
 
 } // namespace gloriosus

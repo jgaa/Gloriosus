@@ -30,6 +30,6 @@ set_tests_properties(profile_startup PROPERTIES
 )
 
 qt_add_executable(model_catalog_test model_catalog_test.cpp)
-target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models)
+target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models Qt6::Network)
 add_test(NAME model_catalog COMMAND model_catalog_test)
 set_tests_properties(model_catalog PROPERTIES TIMEOUT 10)

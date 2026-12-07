@@ -10,282 +10,650 @@ Pane {
     required property ModelCatalog catalog
     required property real uiScale
 
-    padding: 20 * uiScale
+    readonly property bool compact: availableWidth < 690 * uiScale
+    readonly property var providers: catalog.providers
+    readonly property string providerId: providers.some(provider => provider.id === selectedId)
+        ? selectedId : (providers[0]?.id ?? "")
+    readonly property var provider: {
+        const listed = catalog.providers.find(entry => entry.id === providerId)
+        return listed ? catalog.providerSettings(listed.id) : ({})
+    }
+    readonly property var groups: {
+        const listed = catalog.providers.find(entry => entry.id === providerId)
+        return listed ? catalog.modelGroups(listed.id) : []
+    }
+    readonly property var modelRows: {
+        const rows = []
+        for (const group of groups) {
+            rows.push({header: true, name: group.name, count: group.models.length})
+            if (!collapsedGroups.includes(group.name)) {
+                for (const model of group.models)
+                    rows.push(model)
+            }
+        }
+        return rows
+    }
+
+    property string selectedId: ""
+    property var collapsedGroups: []
+    onProviderIdChanged: collapsedGroups = []
+
+    padding: 18 * uiScale
     Accessible.name: qsTr("Models")
 
-    ColumnLayout {
-        anchors.fill: parent
-        spacing: 10 * pane.uiScale
+    function editProvider() {
+        catalog.clearError()
+        providerDialog.currentId = providerId
+        providerDialog.type = provider.type ?? ""
+        providerFields.reset(provider)
+        providerDialog.open()
+    }
 
-        Label {
-            text: qsTr("Models")
-            font.bold: true
-            Layout.fillWidth: true
-            Accessible.role: Accessible.Heading
-        }
+    function chooseProvider() {
+        catalog.clearError()
+        providerDialog.currentId = ""
+        providerDialog.type = ""
+        providerDialog.open()
+    }
 
-        Label {
-            visible: !editor.visible && text.length > 0
-            text: pane.catalog.error
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
-            Layout.fillWidth: true
-        }
+    function editModel(nativeId: string) {
+        catalog.clearError()
+        modelDialog.providerId = providerId
+        modelDialog.editing = nativeId.length > 0
+        modelFields.reset(modelDialog.editing ? catalog.settingsForModel(providerId, nativeId) : ({}))
+        modelDialog.open()
+    }
 
-        Button {
-            visible: !editor.visible && pane.catalog.error.length > 0
-            enabled: !pane.catalog.busy
-            text: qsTr("Reload models")
-            onClicked: pane.catalog.refresh()
-        }
-
-        ListView {
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            clip: true
-            model: pane.catalog
-            spacing: 4 * pane.uiScale
-            ScrollBar.vertical: ScrollBar {}
-
-            delegate: ItemDelegate {
-                id: modelRow
-
-                required property int index
-                required property string modelName
-                required property string details
-                required property bool selectable
-
-                width: ListView.view.width
-                enabled: !pane.catalog.busy
-                Accessible.name: modelName
-                Accessible.description: details
-                contentItem: ColumnLayout {
-                    spacing: 2 * pane.uiScale
-                    Label {
-                        Layout.fillWidth: true
-                        text: modelRow.modelName
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: modelRow.selectable ? modelRow.details : qsTr("%1 · Disabled").arg(modelRow.details)
-                        textFormat: Text.PlainText
-                        elide: Text.ElideRight
-                    }
-                }
-                onClicked: editor.editModel(pane.catalog.modelSettings(index))
-            }
-
-            footer: ItemDelegate {
-                width: ListView.view.width
-                text: qsTr("+ Add model")
-                enabled: !pane.catalog.busy && pane.catalog.providerTypes.length > 0
-                onClicked: editor.chooseSource()
-            }
-        }
-
-        Button {
-            text: qsTr("Manage providers")
-            visible: pane.catalog.providers.length > 0
-            enabled: !pane.catalog.busy
-            onClicked: editor.chooseProvider()
-        }
+    function openProviderMenu(provider: var) {
+        providerMenu.entry = provider
+        providerMenu.popup()
     }
 
     Connections {
         target: pane.catalog
+        function onProviderAdded(id: string) {
+            pane.selectedId = id
+        }
         function onSaved() {
-            editor.close()
+            if (providerDialog.visible)
+                providerDialog.close()
+            if (modelDialog.visible)
+                modelDialog.close()
+            if (deleteDialog.visible)
+                deleteDialog.close()
+        }
+    }
+
+    GridLayout {
+        anchors.fill: parent
+        columns: pane.compact ? 1 : 2
+        columnSpacing: 20 * pane.uiScale
+        rowSpacing: 12 * pane.uiScale
+
+        ColumnLayout {
+            Layout.fillHeight: !pane.compact
+            Layout.fillWidth: pane.compact
+            Layout.preferredWidth: 205 * pane.uiScale
+            Layout.alignment: Qt.AlignTop
+            spacing: 6 * pane.uiScale
+
+            Label {
+                text: qsTr("Providers")
+                font.bold: true
+                Accessible.role: Accessible.Heading
+            }
+
+            ListView {
+                id: providerList
+
+                Layout.fillWidth: true
+                Layout.fillHeight: !pane.compact
+                Layout.preferredHeight: Math.min(count, 3) * 38 * pane.uiScale
+                visible: count > 0
+                clip: true
+                model: pane.providers
+                ScrollBar.vertical: ScrollBar {}
+
+                delegate: ItemDelegate {
+                    id: providerRow
+                    required property var modelData
+
+                    width: providerList.width
+                    height: Math.max(implicitHeight, 38 * pane.uiScale)
+                    enabled: !pane.catalog.busy
+                    highlighted: modelData.id === pane.providerId
+                    Accessible.name: modelData.name
+                    contentItem: Label {
+                        text: providerRow.modelData.name
+                        textFormat: Text.PlainText
+                        color: providerRow.highlighted ? palette.highlightedText : palette.text
+                        elide: Text.ElideRight
+                        verticalAlignment: Text.AlignVCenter
+                    }
+                    background: Rectangle {
+                        radius: Themes.cornerRadius * pane.uiScale
+                        color: providerRow.highlighted ? providerRow.palette.highlight :
+                               providerRow.hovered ? providerRow.palette.alternateBase : "transparent"
+                        border.width: providerRow.visualFocus ? 1 : 0
+                        border.color: providerRow.highlighted ? providerRow.palette.highlightedText :
+                                                               providerRow.palette.highlight
+                    }
+                    onClicked: pane.selectedId = modelData.id
+                    TapHandler {
+                        acceptedButtons: Qt.RightButton
+                        onTapped: pane.openProviderMenu(providerRow.modelData)
+                    }
+                    Keys.onPressed: event => {
+                        if (event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && event.modifiers & Qt.ShiftModifier)) {
+                            event.accepted = true
+                            pane.openProviderMenu(providerRow.modelData)
+                        }
+                    }
+                }
+            }
+
+            Button {
+                Layout.fillWidth: !pane.compact
+                enabled: !pane.catalog.busy && pane.catalog.providerTypes.length > 0
+                text: qsTr("+ Add provider")
+                onClicked: pane.chooseProvider()
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            spacing: 10 * pane.uiScale
+
+            Label {
+                visible: pane.providerId.length === 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                wrapMode: Text.Wrap
+                verticalAlignment: Text.AlignTop
+                text: qsTr("Add a provider to discover or configure its models.")
+            }
+
+            ColumnLayout {
+                Layout.fillWidth: true
+                visible: pane.providerId.length > 0
+                spacing: 4 * pane.uiScale
+
+                Label {
+                    Layout.fillWidth: true
+                    text: pane.provider.name ?? ""
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    font.pointSize: pane.font.pointSize * 1.25
+                    elide: Text.ElideRight
+                    Accessible.role: Accessible.Heading
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    text: pane.provider.endpoint ?? ""
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: 6 * pane.uiScale
+
+                    Button {
+                        text: qsTr("Edit provider")
+                        enabled: !pane.catalog.busy
+                        onClicked: pane.editProvider()
+                    }
+
+                    Button {
+                        text: qsTr("Refresh")
+                        enabled: !pane.catalog.busy && pane.provider.enabled === true && pane.provider.discovery === true
+                        onClicked: pane.catalog.refreshProvider(pane.providerId)
+                    }
+
+                    Button {
+                        visible: pane.catalog.refreshing && !providerDialog.visible
+                        text: qsTr("Cancel refresh")
+                        onClicked: pane.catalog.cancelRefresh()
+                    }
+                }
+
+                Label {
+                    visible: pane.provider.enabled === false || pane.provider.discovery === false
+                    Layout.fillWidth: true
+                    text: pane.provider.enabled === false ? qsTr("Provider disabled") : qsTr("Model discovery is disabled")
+                    wrapMode: Text.Wrap
+                }
+            }
+
+            Label {
+                visible: text.length > 0 && !providerDialog.visible && !modelDialog.visible && !deleteDialog.visible
+                Layout.fillWidth: true
+                text: pane.catalog.error
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                Accessible.role: Accessible.AlertMessage
+            }
+
+            RowLayout {
+                visible: pane.providerId.length > 0
+                Layout.fillWidth: true
+
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Models")
+                    font.bold: true
+                    Accessible.role: Accessible.Heading
+                }
+
+                Button {
+                    text: qsTr("+ Add model")
+                    enabled: !pane.catalog.busy
+                    onClicked: pane.editModel("")
+                }
+            }
+
+            Label {
+                visible: pane.providerId.length > 0 && pane.groups.length === 0
+                Layout.fillWidth: true
+                text: qsTr("No models yet. Refresh the catalog or add a model by ID.")
+                wrapMode: Text.Wrap
+            }
+
+            ListView {
+                id: modelList
+
+                visible: pane.providerId.length > 0
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: pane.modelRows
+                ScrollBar.vertical: ScrollBar {}
+
+                delegate: Loader {
+                    id: rowLoader
+                    required property var modelData
+
+                    width: modelList.width
+                    sourceComponent: modelData.header ? groupHeader : variantRow
+
+                    Component {
+                        id: groupHeader
+
+                        ItemDelegate {
+                            id: group
+                            readonly property string groupName: rowLoader.modelData.name
+                            readonly property bool collapsed: pane.collapsedGroups.includes(groupName)
+
+                            text: groupName
+                            Accessible.name: collapsed ? qsTr("Expand %1").arg(groupName) :
+                                                         qsTr("Collapse %1").arg(groupName)
+                            Accessible.description: qsTr("%n model(s)", "", rowLoader.modelData.count)
+                            contentItem: RowLayout {
+                                spacing: 8 * pane.uiScale
+
+                                Label {
+                                    text: group.collapsed ? "▸" : "▾"
+                                    Accessible.ignored: true
+                                }
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: group.groupName
+                                    textFormat: Text.PlainText
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Label {
+                                    text: rowLoader.modelData.count.toString()
+                                    Accessible.ignored: true
+                                }
+                            }
+                            background: Rectangle {
+                                color: group.hovered ? group.palette.base : group.palette.alternateBase
+                                radius: Themes.cornerRadius * pane.uiScale
+                                border.width: group.visualFocus ? 1 : 0
+                                border.color: group.palette.highlight
+                            }
+                            onClicked: pane.collapsedGroups = collapsed
+                                ? pane.collapsedGroups.filter(name => name !== groupName)
+                                : pane.collapsedGroups.concat(groupName)
+                        }
+                    }
+
+                    Component {
+                        id: variantRow
+
+                        Pane {
+                            id: variant
+                            readonly property var item: rowLoader.modelData
+                            property int availabilityRevision: 0
+                            readonly property bool modelEnabled: {
+                                availabilityRevision
+                                return pane.catalog.modelEnabled(pane.providerId, item.nativeId)
+                            }
+
+                            Connections {
+                                target: pane.catalog
+                                function onModelAvailabilityChanged(provider: string, model: string) {
+                                    if (pane.providerId === provider && variant.item.nativeId === model)
+                                        ++variant.availabilityRevision
+                                }
+                            }
+
+                            padding: 6 * pane.uiScale
+                            leftPadding: 16 * pane.uiScale
+                            rightPadding: 12 * pane.uiScale
+                            background: Rectangle {
+                                color: variant.palette.base
+                                Rectangle {
+                                    width: parent.width
+                                    height: 1
+                                    anchors.bottom: parent.bottom
+                                    color: variant.palette.alternateBase
+                                }
+                            }
+
+                            GridLayout {
+                                width: variant.availableWidth
+                                columns: pane.compact ? 3 : 4
+                                columnSpacing: 8 * pane.uiScale
+                                rowSpacing: 3 * pane.uiScale
+
+                                ColumnLayout {
+                                    Layout.row: 0
+                                    Layout.column: 0
+                                    Layout.fillWidth: true
+                                    spacing: 3 * pane.uiScale
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: variant.item.name
+                                        textFormat: Text.PlainText
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        visible: text !== variant.item.name
+                                        Layout.fillWidth: true
+                                        text: variant.item.nativeId
+                                        textFormat: Text.PlainText
+                                        font.pointSize: pane.font.pointSize * 0.9
+                                        elide: Text.ElideRight
+                                    }
+                                }
+
+                                Flow {
+                                    visible: variant.item.icons.length > 0
+                                    Layout.row: pane.compact ? 1 : 0
+                                    Layout.column: pane.compact ? 0 : 1
+                                    Layout.columnSpan: pane.compact ? 3 : 1
+                                    Layout.fillWidth: pane.compact
+                                    Layout.preferredWidth: Math.min(7, variant.item.icons.length) * 25 * pane.uiScale
+                                    spacing: 4 * pane.uiScale
+
+                                    Repeater {
+                                        model: variant.item.icons
+
+                                        ToolButton {
+                                            id: badge
+                                            required property string modelData
+
+                                            readonly property var labels: ({
+                                                reasoning: qsTr("Reasoning"), tools: qsTr("Tool calling"),
+                                                structured: qsTr("Structured output"), streaming: qsTr("Streaming"),
+                                                vision: qsTr("Image input"), audio: qsTr("Audio input"),
+                                                video: qsTr("Video input")
+                                            })
+                                            readonly property var sources: ({
+                                                reasoning: "hub", tools: "tools", structured: "data",
+                                                streaming: "events", vision: "image", audio: "voice", video: "video"
+                                            })
+                                            focusPolicy: Qt.NoFocus
+                                            implicitWidth: 21 * pane.uiScale
+                                            implicitHeight: 21 * pane.uiScale
+                                            padding: 2 * pane.uiScale
+                                            icon.source: "icons/" + sources[modelData] + ".svg"
+                                            icon.width: 14 * pane.uiScale
+                                            icon.height: 14 * pane.uiScale
+                                            icon.color: palette.buttonText
+                                            Accessible.role: Accessible.Indicator
+                                            Accessible.name: labels[modelData]
+                                            ToolTip.visible: hovered
+                                            ToolTip.text: Accessible.name
+                                            background: Rectangle {
+                                                color: badge.palette.alternateBase
+                                                radius: Themes.cornerRadius * pane.uiScale
+                                            }
+                                        }
+                                    }
+                                }
+
+                                ToolButton {
+                                    Layout.row: 0
+                                    Layout.column: pane.compact ? 1 : 2
+                                    enabled: !pane.catalog.busy
+                                    icon.source: "icons/settings.svg"
+                                    icon.width: 17 * pane.uiScale
+                                    icon.height: 17 * pane.uiScale
+                                    Accessible.name: qsTr("Edit %1").arg(variant.item.name)
+                                    ToolTip.visible: hovered
+                                    ToolTip.text: qsTr("Model settings")
+                                    onClicked: pane.editModel(variant.item.nativeId)
+                                }
+
+                                Switch {
+                                    Layout.row: 0
+                                    Layout.column: pane.compact ? 2 : 3
+                                    enabled: !pane.catalog.busy
+                                    checked: variant.modelEnabled
+                                    Accessible.name: qsTr("Enable %1").arg(variant.item.name)
+                                    onToggled: {
+                                        pane.catalog.setModelEnabled(pane.providerId, variant.item.nativeId, checked)
+                                        checked = Qt.binding(() => variant.modelEnabled)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Menu {
+        id: providerMenu
+        property var entry: ({})
+
+        MenuItem {
+            text: qsTr("Delete provider…")
+            onTriggered: {
+                pane.catalog.clearError()
+                deleteDialog.entry = providerMenu.entry
+                deleteDialog.open()
+            }
         }
     }
 
     Dialog {
-        id: editor
+        id: deleteDialog
 
-        // Stage controls which form the dialog presents.
-        property string stage: "source"
-        property string providerType: ""
-        property string providerId: ""
-        property bool providerDiscovery: false
-        property bool editModelMode: false
-        property string modelToRemove: ""
-        readonly property bool removing: stage === "removeProvider" || stage === "removeModel"
-
-        function chooseSource() {
-            pane.catalog.clearError()
-            stage = "source"
-            editModelMode = false
-            open()
-        }
-
-        function chooseProvider() {
-            pane.catalog.clearError()
-            stage = "providers"
-            open()
-        }
-
-        function addModel(id: string, type: string, discovery: bool) {
-            providerId = id
-            providerType = type
-            providerDiscovery = discovery
-            editModelMode = false
-            modelFields.reset({})
-            providerFields.reset({})
-            stage = "model"
-        }
-
-        function editModel(settings: var) {
-            pane.catalog.clearError()
-            providerId = settings.provider
-            providerType = ""
-            editModelMode = true
-            modelFields.reset(settings)
-            stage = "model"
-            open()
-        }
-
-        function editProvider(id: string) {
-            providerId = id
-            const settings = pane.catalog.providerSettings(id)
-            providerFields.reset(settings)
-            stage = "provider"
-        }
-
-        function confirmRemoval(provider: bool, nativeId: string) {
-            pane.catalog.clearError()
-            modelToRemove = nativeId
-            stage = provider ? "removeProvider" : "removeModel"
-        }
-
-        function cancel() {
-            if (removing) {
-                pane.catalog.clearError()
-                stage = stage === "removeProvider" ? "provider" : "model"
-            } else {
-                close()
-            }
-        }
-
-        function submit() {
-            if (stage === "removeProvider") {
-                pane.catalog.removeProvider(providerId)
-            } else if (stage === "removeModel") {
-                pane.catalog.removeModel(providerId, modelToRemove)
-            } else if (stage === "provider") {
-                pane.catalog.saveProvider(providerFields.settings(providerId, ""))
-            } else {
-                const newProvider = providerType.length > 0 ? providerFields.settings("", providerType) : {}
-                pane.catalog.saveModel(modelFields.settings(providerId, editModelMode), newProvider)
-            }
-        }
+        property var entry: ({})
 
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(560 * pane.uiScale, parent.width - 16 * pane.uiScale)
+        width: Math.min(420 * pane.uiScale, parent.width - 16 * pane.uiScale)
+        modal: true
+        title: qsTr("Delete provider?")
+        closePolicy: pane.catalog.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Delete %1 and its model settings?").arg(deleteDialog.entry.name ?? "")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+            Label {
+                visible: text.length > 0
+                Layout.fillWidth: true
+                text: pane.catalog.error
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+        }
+
+        footer: DialogButtonBox {
+            standardButtons: Dialog.Cancel
+            enabled: !pane.catalog.busy
+            onRejected: deleteDialog.close()
+
+            Button {
+                text: qsTr("Delete")
+                DialogButtonBox.buttonRole: DialogButtonBox.DestructiveRole
+                onClicked: pane.catalog.removeProvider(deleteDialog.entry.id)
+            }
+        }
+    }
+
+    Dialog {
+        id: providerDialog
+
+        property string currentId: ""
+        property string type: ""
+        readonly property bool choosing: currentId.length === 0 && type.length === 0
+        readonly property string typeName: pane.catalog.providerTypes.find(entry => entry.key === type)?.name ?? type
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(530 * pane.uiScale, parent.width - 16 * pane.uiScale)
         height: Math.min(implicitHeight, parent.height - 16 * pane.uiScale)
         modal: true
         closePolicy: pane.catalog.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
-        title: stage === "removeProvider" ? qsTr("Remove provider?")
-               : stage === "removeModel" ? qsTr("Remove model?")
-               : stage === "providers" ? qsTr("Providers")
-               : stage === "provider" ? qsTr("Edit provider")
-               : editModelMode && stage === "model" ? qsTr("Edit model") : qsTr("Add model")
-        onClosed: providerFields.clearSecret()
+        title: currentId.length ? qsTr("Edit provider") : qsTr("Add provider")
+        onClosed: {
+            pane.catalog.discardPreview()
+            providerFields.clearSecret()
+        }
 
         contentItem: ScrollView {
-            id: scroll
-
-            implicitHeight: form.implicitHeight
+            id: providerScroll
+            implicitHeight: providerForm.implicitHeight
             contentWidth: availableWidth
             ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             ColumnLayout {
-                id: form
-
-                width: scroll.availableWidth
+                id: providerForm
+                width: providerScroll.availableWidth
                 spacing: 8 * pane.uiScale
-                enabled: !pane.catalog.busy
 
                 Repeater {
-                    model: editor.stage === "source" ? pane.catalog.providerTypes : []
+                    model: providerDialog.choosing ? pane.catalog.providerTypes : []
 
                     ItemDelegate {
-                        required property var modelData
-
-                        Layout.fillWidth: true
-                        text: modelData.name
-                        Accessible.description: modelData.description
-                        onClicked: editor.addModel("", modelData.key, modelData.supportsDiscovery)
-                    }
-                }
-
-                Label {
-                    visible: editor.stage === "source" && pane.catalog.providers.length > 0
-                    text: qsTr("Configured providers")
-                    font.bold: true
-                    Layout.fillWidth: true
-                }
-
-                Repeater {
-                    model: editor.stage === "source" || editor.stage === "providers" ? pane.catalog.providers : []
-
-                    ItemDelegate {
-                        id: providerRow
+                        id: providerType
                         required property var modelData
 
                         Layout.fillWidth: true
                         Accessible.name: modelData.name
-                        contentItem: Label {
-                            text: providerRow.modelData.name
-                            textFormat: Text.PlainText
-                            elide: Text.ElideRight
-                            verticalAlignment: Text.AlignVCenter
+                        Accessible.description: modelData.description
+                        contentItem: ColumnLayout {
+                            Label {
+                                Layout.fillWidth: true
+                                text: providerType.modelData.name
+                                font.bold: true
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: providerType.modelData.description
+                                wrapMode: Text.Wrap
+                            }
                         }
                         onClicked: {
-                            if (editor.stage === "source")
-                                editor.addModel(modelData.id, "", false)
-                            else
-                                editor.editProvider(modelData.id)
+                            providerDialog.type = modelData.key
+                            providerFields.reset({name: modelData.name, discovery: modelData.supportsDiscovery})
                         }
                     }
                 }
 
-                ProviderFields {
-                    id: providerFields
-
+                Label {
+                    visible: !providerDialog.choosing
                     Layout.fillWidth: true
-                    visible: editor.stage === "provider" || (editor.stage === "model" && editor.providerType.length > 0)
-                    uiScale: pane.uiScale
-                    existing: editor.stage === "provider"
-                    discoveryAvailable: editor.providerDiscovery
-                    onRemoveRequested: editor.confirmRemoval(true, "")
+                    text: qsTr("Provider type · %1").arg(providerDialog.typeName)
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
                 }
 
-                ModelFields {
-                    id: modelFields
-
+                ProviderFields {
+                    id: providerFields
                     Layout.fillWidth: true
-                    visible: editor.stage === "model"
+                    visible: !providerDialog.choosing
+                    enabled: !pane.catalog.busy
                     uiScale: pane.uiScale
-                    existing: editor.editModelMode
-                    onRemoveRequested: nativeId => editor.confirmRemoval(false, nativeId)
+                    existing: providerDialog.currentId.length > 0
+                    onConnectionEdited: pane.catalog.discardPreview()
+                }
+
+                Flow {
+                    Layout.fillWidth: true
+                    visible: !providerDialog.choosing && !providerFields.existing
+                    spacing: 6 * pane.uiScale
+
+                    Button {
+                        text: qsTr("Refresh models")
+                        enabled: !pane.catalog.busy && providerFields.canDiscover
+                        onClicked: pane.catalog.previewProvider(providerFields.settings("", providerDialog.type))
+                    }
+
+                    Button {
+                        visible: pane.catalog.refreshing
+                        text: qsTr("Cancel refresh")
+                        onClicked: pane.catalog.cancelRefresh()
+                    }
                 }
 
                 Label {
-                    visible: editor.removing
-                    text: editor.stage === "removeProvider" ? qsTr("This also removes its configured models.")
-                          : qsTr("This removes the model from the configured list.")
+                    visible: pane.catalog.hasPreview
                     Layout.fillWidth: true
+                    text: pane.catalog.preview.length > 0
+                        ? qsTr("%n model(s) ready to import", "", pane.catalog.preview.length)
+                        : qsTr("The server returned an empty catalog.")
                     wrapMode: Text.Wrap
+                    font.bold: true
+                }
+
+                ListView {
+                    id: previewList
+                    model: pane.catalog.preview
+                    visible: pane.catalog.hasPreview && count > 0
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(count, 4) * 30 * pane.uiScale
+                    clip: true
+                    ScrollBar.vertical: ScrollBar {}
+
+                    delegate: ItemDelegate {
+                        id: previewRow
+                        required property var modelData
+                        width: previewList.width
+                        height: 30 * pane.uiScale
+                        contentItem: Label {
+                            text: previewRow.modelData.name
+                            textFormat: Text.PlainText
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
                 }
 
                 Label {
                     visible: text.length > 0
+                    Layout.fillWidth: true
                     text: pane.catalog.error
                     textFormat: Text.PlainText
-                    Layout.fillWidth: true
                     wrapMode: Text.Wrap
+                    Accessible.role: Accessible.AlertMessage
                 }
             }
         }
@@ -293,14 +661,70 @@ Pane {
         footer: DialogButtonBox {
             standardButtons: Dialog.Cancel
             enabled: !pane.catalog.busy
-            onRejected: editor.cancel()
+            onRejected: providerDialog.close()
 
             Button {
-                visible: editor.removing || editor.stage === "model" || editor.stage === "provider"
-                text: editor.removing ? qsTr("Remove")
-                      : editor.stage === "model" && !editor.editModelMode ? qsTr("Add") : qsTr("Save")
+                visible: !providerDialog.choosing
+                text: qsTr("Save provider")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
-                onClicked: editor.submit()
+                onClicked: pane.catalog.saveProvider(providerFields.settings(providerDialog.currentId, providerDialog.type))
+            }
+        }
+    }
+
+    Dialog {
+        id: modelDialog
+
+        property string providerId: ""
+        property bool editing: false
+
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(490 * pane.uiScale, parent.width - 16 * pane.uiScale)
+        height: Math.min(implicitHeight, parent.height - 16 * pane.uiScale)
+        modal: true
+        closePolicy: pane.catalog.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+        title: editing ? qsTr("Model settings") : qsTr("Add model")
+
+        contentItem: ScrollView {
+            id: modelScroll
+            implicitHeight: modelForm.implicitHeight
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: modelForm
+                width: modelScroll.availableWidth
+                spacing: 8 * pane.uiScale
+                enabled: !pane.catalog.busy
+
+                ModelFields {
+                    id: modelFields
+                    Layout.fillWidth: true
+                    uiScale: pane.uiScale
+                    existing: modelDialog.editing
+                }
+
+                Label {
+                    visible: text.length > 0
+                    Layout.fillWidth: true
+                    text: pane.catalog.error
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                    Accessible.role: Accessible.AlertMessage
+                }
+            }
+        }
+
+        footer: DialogButtonBox {
+            standardButtons: Dialog.Cancel
+            enabled: !pane.catalog.busy
+            onRejected: modelDialog.close()
+
+            Button {
+                text: modelDialog.editing ? qsTr("Save model") : qsTr("Add model")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: pane.catalog.saveModel(modelFields.settings(modelDialog.providerId))
             }
         }
     }

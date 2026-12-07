@@ -36,6 +36,7 @@ MUST express workflows using co_await, ordinary loops, conditions, local state, 
 MUST NOT replace readable coroutines with callback/signal state machines or unnecessary stateful classes.
 MUST use Qt signals for observation and notifications, not primary workflow orchestration.
 MUST not block UI thread; use async Qt I/O and process APIs.
+MUST use Qt Network with QCoro for HTTP transport. Follow sse.ai for SSE framing and HTTP streaming integration.
 MUST move expensive inference, blocking storage and heavy media/CPU work off UI thread.
 MUST respect QObject affinity; marshal frontend updates to UI thread.
 MUST propagate cancellation/deadlines to children and underlying operations; stop token alone is insufficient.
@@ -65,13 +66,17 @@ MUST own native inference and content representation; isolate wire formats in ad
 MUST model identity = provider instance ID + provider-specific model ID.
 MUST allow multiple configured instances of same protocol.
 MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
-MUST first implementation type OpenAI Compatible; allow multiple named instances with distinct IDs, endpoints and credentials.
-MUST Models settings list configured models; + Add model offers supported types and configured instances.
-MUST allow manual native model IDs while discovery transport is unavailable.
+MUST first implementation type General OpenAI with stable openai-compatible key; allow multiple named instances with distinct IDs, endpoints and credentials.
+MUST Models settings list only saved provider instances. + Add provider offers supported types.
+MUST allow adding a provider without models, previewing discovery before save, and atomically saving the draft with its preview.
+MUST invalidate a draft preview when its connection settings change. For saved providers, Refresh uses the saved settings.
+MUST allow manual native model IDs and per-model enable/disable. Group variants by advertised family or inferred base family and generation; allow a group override.
 MUST main model picker only show enabled selectable models from enabled configured instances; never advertise unconfigured provider types there.
 MUST implement protocols in native C++; provider instance endpoints, paths, options, model metadata and defaults are data editable in UI.
 MUST allow optional discovery and manually configured arbitrary native model IDs; distinguish unsupported discovery from empty result.
-MUST retain discovered metadata separately from user overrides; refresh must preserve overrides and manual entries.
+MUST fetch a bounded complete list using Qt Network and QCoro, defaulting to /v1/models relative to the configured server base URL. Never follow discovery redirects.
+MUST retain normalized discovered metadata separately from user overrides. Merge by exact case-sensitive native ID per provider; preserve user settings and manual entries. Hide absent discovered-only models and restore any retained settings if those IDs return.
+MUST apply each successful discovery snapshot atomically. Failed, invalid or cancelled refreshes leave the previous catalog intact.
 MUST distinguish capabilities, deployment limits and user preferences; unknown != supported != unsupported.
 MUST use typed C++ InferenceOptions with optional common values, and validated arbitrary provider-specific arguments in extensions.
 MUST expose parameter support, canonical identity, allowed values/ranges and defaults; normal chat UI shows only supported controls; advanced settings permit overriding incomplete metadata.

@@ -54,6 +54,16 @@ constexpr std::array migrations{
             PRIMARY KEY (provider_id, model_id)
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE model_discovery (
+            provider_id TEXT NOT NULL,
+            model_id TEXT COLLATE BINARY NOT NULL,
+            descriptor TEXT NOT NULL,
+            PRIMARY KEY (provider_id, model_id),
+            FOREIGN KEY (provider_id, model_id)
+                REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

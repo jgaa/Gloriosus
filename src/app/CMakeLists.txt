@@ -29,6 +29,7 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/chat.svg
         qml/icons/translate.svg
         qml/icons/image.svg
+        qml/icons/video.svg
         qml/icons/hub.svg
         qml/icons/tools.svg
         qml/icons/models.svg
