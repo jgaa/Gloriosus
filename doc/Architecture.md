@@ -266,11 +266,12 @@ No distributed filesystem, event store, vector database or deduplication subsyst
 
 ## 9. Source organization
 
-Proposed layout, introduced incrementally rather than generated as empty scaffolding:
+The desktop app and shared headers use the following layout. Add libraries incrementally, each with its own CMake file and implementation headers alongside its sources.
 
 ```text
+include/gloriosus/    # Shared headers for logging, interfaces, types, and events
 src/
-  api/                 # Shared native types, interfaces and events
+  app/                 # Desktop application, QML, and app-local headers
   backend/
     conversation/
     agent/
@@ -283,7 +284,6 @@ src/
     security/
     storage/
     tools/
-  frontend/            # QML and C++ view models/controllers
   common/              # Small shared utilities when justified
 tests/
 doc/

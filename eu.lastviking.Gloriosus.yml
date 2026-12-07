@@ -1,4 +1,4 @@
-app-id: io.github.jgaa.Gloriosus
+app-id: eu.lastviking.Gloriosus
 runtime: org.kde.Platform
 runtime-version: '6.10'
 sdk: org.kde.Sdk
@@ -11,6 +11,9 @@ finish-args:
 modules:
   - name: gloriosus
     buildsystem: cmake-ninja
+    config-opts:
+      - -DBUILD_TESTING=OFF
+      - -DGLORIOSUS_KDE_COLOR_SCHEME=ON
     sources:
       - type: dir
         path: .

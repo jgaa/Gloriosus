@@ -153,7 +153,9 @@ SHOULD adapt sequence to concrete dependencies; no speculative implementation.
 MUST obey agents.md build and test-entry-point maintenance requirements.
 
 [source_layout]
-SHOULD introduce incrementally: src/api, src/backend, src/frontend, src/common.
+MUST keep the desktop application, QML, and its CMake target in src/app.
+MUST place shared headers in include/gloriosus and implementation headers beside their sources.
+SHOULD introduce libraries incrementally in separate src subdirectories with module-local CMake targets.
 SHOULD backend subcomponents as needed: conversation, agent, inference, media, security, storage, tools.
 SHOULD inference adapters separate: openai, anthropic, openai-compatible, whisper.
 MUST not generate empty scaffolding.

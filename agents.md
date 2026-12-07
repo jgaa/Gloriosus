@@ -26,9 +26,17 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 ## Skill
 Use the qt-qml-desktop skill under `.agents/skills` when changing the desktop UI. Keep QML views declarative and preserve the selected route across compact and expanded navigation.
 
+All new or changed UI components must support the app themes, Auto/Light/Dark modes, and UI scale.
+Use inherited semantic Qt palette roles for backgrounds, text, borders, and icons, including
+hover, focus, selection, and disabled states. Define theme colors centrally in `src/app/theme_data.h`.
+Use the shared `window.uiScale` for component dimensions and spacing, inherit the app font,
+and use `Themes.cornerRadius` for custom rounded surfaces. Verify readability and layout in
+both light and dark palettes and at narrow widths with increased scale.
+
 ## Build entry points
 
-- Native configure and build commands are in [README.md](README.md). C++ and QML sources live under `src/`.
+- Native configure and build commands are in [README.md](README.md). The desktop app and its CMake file live in `src/app/`.
+- Add new libraries in their own `src/` subdirectories with module-local CMake files. Put shared headers, including the logging entry point and abstract interfaces, under `include/gloriosus/`. Keep implementation headers alongside their source files.
 - Use the `gloriosus_qmllint` target for QML lint. Use the same CLI for the native executable and Flatpak launch.
 
 ## Test entry point maintenance

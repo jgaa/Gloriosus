@@ -7,3 +7,6 @@
 [submodule "externals/yahat-cpp"]
 	path = externals/yahat-cpp
 	url = https://github.com/jgaa/yahat-cpp
+[submodule "externals/qcoro"]
+	path = externals/qcoro
+	url = https://github.com/danvratil/qcoro.git

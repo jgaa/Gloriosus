@@ -11,13 +11,15 @@ ApplicationWindow {
     required property real baseFontPointSize
     required property url preferencesUrl
     required property string qtVersion
+    required property LogModel logModel
+    required property string defaultInternalLevel
     readonly property var scales: [75, 100, 125, 150, 200]
     readonly property int scaleIndex: scales.includes(appearance.scale) ? scales.indexOf(appearance.scale) : 1
     readonly property real uiScale: scales[scaleIndex] / 100
     readonly property bool narrow: width < 720 * uiScale
     readonly property bool compact: narrow || appearance.sidebarCollapsed
     property string route: "chat"
-    readonly property var destinations: [
+    readonly property var featureDestinations: [
         { route: "chat", label: qsTr("Chat"), description: qsTr("Chat with AI models. This feature is being developed.") },
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
@@ -25,6 +27,10 @@ ApplicationWindow {
         { route: "tools", label: qsTr("Tools"), description: qsTr("Manage the tools available to the agent. This feature is being developed.") },
         { route: "models", label: qsTr("Models"), description: qsTr("Configure local and cloud AI models. This feature is being developed.") }
     ]
+    readonly property var destinations: featureDestinations.concat([
+        { route: "log", label: qsTr("Log") },
+        { route: "settings", label: qsTr("Settings") }
+    ])
 
     width: 1366
     height: 768
@@ -40,13 +46,19 @@ ApplicationWindow {
         category: "appearance"
         property int scale: 100
         property bool sidebarCollapsed: false
+        property string theme: "Native"
+        property int mode: 0
+
+        Component.onCompleted: Themes.apply(theme, mode)
+        onThemeChanged: Themes.apply(theme, mode)
+        onModeChanged: Themes.apply(theme, mode)
     }
 
     Action {
         id: settingsAction
         text: qsTr("Settings")
         shortcut: StandardKey.Preferences
-        onTriggered: settingsDialog.open()
+        onTriggered: window.route = "settings"
     }
 
     Action {
@@ -264,21 +276,6 @@ ApplicationWindow {
                                     }
                                 }
                             }
-
-                            NavigationButton {
-                                objectName: "nav-settings"
-                                width: railItems.width
-                                label: settingsAction.text
-                                icon.source: "icons/settings.svg"
-                                compact: window.compact
-                                uiScale: window.uiScale
-                                action: settingsAction
-                                onActiveFocusChanged: {
-                                    if (activeFocus)
-                                        rail.contentY = Math.max(y + height - rail.height,
-                                            Math.min(rail.contentY, y), 0)
-                                }
-                            }
                         }
                     }
                 }
@@ -291,7 +288,7 @@ ApplicationWindow {
             currentIndex: window.destinations.findIndex(destination => destination.route === window.route)
 
             Repeater {
-                model: window.destinations
+                model: window.featureDestinations
 
                 FeaturePane {
                     required property var modelData
@@ -300,6 +297,35 @@ ApplicationWindow {
                     description: modelData.description
                     uiScale: window.uiScale
                 }
+            }
+
+            LogPane {
+                objectName: "pane-log"
+                uiScale: window.uiScale
+                logModel: window.logModel
+            }
+
+            SettingsPane {
+                objectName: "settingsPane"
+                uiScale: window.uiScale
+                preferencesUrl: window.preferencesUrl
+                defaultInternalLevel: window.defaultInternalLevel
+                scales: window.scales
+                scaleIndex: window.scaleIndex
+                themeId: appearance.theme
+                colorMode: appearance.mode
+                onThemeRequested: value => {
+                    appearance.theme = value
+                    appearance.sync()
+                }
+                onColorModeRequested: value => {
+                    appearance.mode = value
+                    appearance.sync()
+                }
+                sidebarCollapsed: appearance.sidebarCollapsed
+                onScaleRequested: value => appearance.scale = value
+                onSidebarRequested: collapsed => appearance.sidebarCollapsed = collapsed
+                onLogRequested: window.route = "log"
             }
         }
     }
@@ -312,15 +338,5 @@ ApplicationWindow {
         height: Math.min(implicitHeight, window.height - 24)
         uiScale: window.uiScale
         qtVersion: window.qtVersion
-    }
-
-    SettingsDialog {
-        id: settingsDialog
-        objectName: "settingsDialog"
-        anchors.centerIn: parent
-        width: Math.min(480 * window.uiScale, window.width - 24)
-        height: Math.min(implicitHeight, window.height - 24)
-        uiScale: window.uiScale
-        preferencesUrl: window.preferencesUrl
     }
 }

@@ -1,3 +1,5 @@
+#include "logmodel.h"
+
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
@@ -10,7 +12,7 @@
 #include <QTemporaryFile>
 #include <QUrl>
 
-#include <logfault/logfault.h>
+#include <gloriosus/logging.h>
 
 #include <fstream>
 #include <iostream>
@@ -26,10 +28,31 @@ std::optional<LogLevel> parse_log_level(const QString &name)
     if (name == "off") return LogLevel::DISABLED;
     if (name == "error") return LogLevel::ERROR;
     if (name == "warn") return LogLevel::WARN;
+    if (name == "notice") return LogLevel::NOTICE;
     if (name == "info") return LogLevel::INFO;
     if (name == "debug") return LogLevel::DEBUGGING;
     if (name == "trace") return LogLevel::TRACE;
     return std::nullopt;
+}
+
+void logQtMessage(QtMsgType type, const QMessageLogContext &context, const QString &text)
+{
+    LogLevel level = LogLevel::ERROR;
+    switch (type) {
+    case QtDebugMsg: level = LogLevel::DEBUGGING; break;
+    case QtInfoMsg: level = LogLevel::INFO; break;
+    case QtWarningMsg: level = LogLevel::WARN; break;
+    case QtCriticalMsg:
+    case QtFatalMsg: break;
+    }
+    auto &logger = logfault::LogManager::Instance();
+    if (logger.IsRelevant(level)) {
+        const auto message = QStringLiteral("[Qt/%1] %2")
+            .arg(QString::fromUtf8(context.category), text).toStdString();
+        logger.LogMessage({message, level, context.file, context.line, context.function});
+    }
+    if (type == QtFatalMsg)
+        std::cerr << text.toStdString() << '\n';
 }
 
 int fail(const QString &message)
@@ -52,7 +75,7 @@ int main(int argc, char **argv)
     const auto version = cli.addVersionOption();
     const QCommandLineOption profile({"p", "profile"}, "Use an isolated profile.", "directory");
     const QCommandLineOption log_file("log-file", "Enable file logging. Relative paths resolve under the profile log directory.", "path");
-    const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, info, debug, trace).", "level");
+    const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, notice, info, debug, trace).", "level");
     cli.addOptions({profile, log_file, log_level});
 
     QStringList arguments;
@@ -73,7 +96,7 @@ int main(int argc, char **argv)
 
     const auto level_override = parse_log_level(cli.value(log_level));
     if (cli.isSet(log_level) && (!level_override || *level_override == LogLevel::DISABLED))
-        return fail("Invalid --log-level. Use error, warn, info, debug, or trace.");
+        return fail("Invalid --log-level. Use error, warn, notice, info, debug, or trace.");
 
     if (cli.isSet(help)) {
         std::cout << cli.helpText().toStdString();
@@ -97,7 +120,7 @@ int main(int argc, char **argv)
     char *qt_argv[] = {argv[0], nullptr};
     QGuiApplication app(qt_argc, qt_argv);
     app.setApplicationDisplayName("Gloriosus");
-    app.setDesktopFileName("io.github.jgaa.Gloriosus");
+    app.setDesktopFileName("eu.lastviking.Gloriosus");
     QQuickStyle::setStyle("Fusion");
 
     const QString config = isolated ? root.filePath("config")
@@ -124,11 +147,21 @@ int main(int argc, char **argv)
     const auto saved_file_level = parse_log_level(settings.value("logging/fileLevel", "off").toString())
                                       .value_or(LogLevel::DISABLED);
 
+#ifdef NDEBUG
+    const QString default_internal_level = "info";
+#else
+    const QString default_internal_level = "debug";
+#endif
+    const auto internal_level = parse_log_level(
+        settings.value("logging/internalLevel", default_internal_level).toString())
+        .value_or(*parse_log_level(default_internal_level));
+    LogModel log_model;
+
     // Keep the stream alive until after the logfault manager is destroyed.
     static std::ofstream output;
     auto &logger = logfault::LogManager::Instance();
     if (console_level != LogLevel::DISABLED)
-        logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::clog, console_level));
+        logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::cout, console_level));
     if (cli.isSet(log_file) || saved_file_level != LogLevel::DISABLED) {
         QString path = cli.isSet(log_file) ? cli.value(log_file)
             : settings.value("logging/filePath", "run.log").toString();
@@ -143,6 +176,10 @@ int main(int argc, char **argv)
         logger.AddHandler(std::make_unique<logfault::StreamHandler>(output, threshold));
     }
 
+    if (internal_level != LogLevel::DISABLED)
+        logger.AddHandler(log_model.makeHandler(internal_level));
+
+    qInstallMessageHandler(logQtMessage);
     LFLOG_INFO << "Gloriosus " << GLORIOSUS_VERSION << " started";
     LFLOG_DEBUG << "Using " << (isolated ? "an isolated" : "the default") << " profile";
 
@@ -150,6 +187,8 @@ int main(int argc, char **argv)
     engine.setInitialProperties({
         {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
+        {"logModel", QVariant::fromValue(&log_model)},
+        {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });
     engine.loadFromModule("Gloriosus", "Main");
