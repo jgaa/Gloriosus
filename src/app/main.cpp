@@ -1,21 +1,30 @@
+#include "logmodel.h"
+#include "modelcatalog.h"
+#include "models/model_service.h"
+#include "storage/database.h"
+
 #include <QCommandLineParser>
 #include <QDir>
 #include <QFile>
 #include <QFontInfo>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
+#include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
+#include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QUrl>
 
-#include <logfault/logfault.h>
+#include <gloriosus/logging.h>
 
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
+
+Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
 
 namespace {
 
@@ -26,10 +35,31 @@ std::optional<LogLevel> parse_log_level(const QString &name)
     if (name == "off") return LogLevel::DISABLED;
     if (name == "error") return LogLevel::ERROR;
     if (name == "warn") return LogLevel::WARN;
+    if (name == "notice") return LogLevel::NOTICE;
     if (name == "info") return LogLevel::INFO;
     if (name == "debug") return LogLevel::DEBUGGING;
     if (name == "trace") return LogLevel::TRACE;
     return std::nullopt;
+}
+
+void logQtMessage(QtMsgType type, const QMessageLogContext &context, const QString &text)
+{
+    LogLevel level = LogLevel::ERROR;
+    switch (type) {
+    case QtDebugMsg: level = LogLevel::DEBUGGING; break;
+    case QtInfoMsg: level = LogLevel::INFO; break;
+    case QtWarningMsg: level = LogLevel::WARN; break;
+    case QtCriticalMsg:
+    case QtFatalMsg: break;
+    }
+    auto &logger = logfault::LogManager::Instance();
+    if (logger.IsRelevant(level)) {
+        const auto message = QStringLiteral("[Qt/%1] %2")
+            .arg(QString::fromUtf8(context.category), text).toStdString();
+        logger.LogMessage({message, level, context.file, context.line, context.function});
+    }
+    if (type == QtFatalMsg)
+        std::cerr << text.toStdString() << '\n';
 }
 
 int fail(const QString &message)
@@ -50,9 +80,10 @@ int main(int argc, char **argv)
     cli.setApplicationDescription("Gloriosus AI agent desktop application");
     const auto help = cli.addHelpOption();
     const auto version = cli.addVersionOption();
-    const QCommandLineOption profile({"p", "profile"}, "Use an isolated profile.", "directory");
+    const QCommandLineOption profile({"p", "profile"},
+        "Use an isolated profile by name or explicit directory path.", "name-or-directory");
     const QCommandLineOption log_file("log-file", "Enable file logging. Relative paths resolve under the profile log directory.", "path");
-    const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, info, debug, trace).", "level");
+    const QCommandLineOption log_level("log-level", "Override the file log level (error, warn, notice, info, debug, trace).", "level");
     cli.addOptions({profile, log_file, log_level});
 
     QStringList arguments;
@@ -73,7 +104,7 @@ int main(int argc, char **argv)
 
     const auto level_override = parse_log_level(cli.value(log_level));
     if (cli.isSet(log_level) && (!level_override || *level_override == LogLevel::DISABLED))
-        return fail("Invalid --log-level. Use error, warn, info, debug, or trace.");
+        return fail("Invalid --log-level. Use error, warn, notice, info, debug, or trace.");
 
     if (cli.isSet(help)) {
         std::cout << cli.helpText().toStdString();
@@ -85,7 +116,23 @@ int main(int argc, char **argv)
     }
 
     const bool isolated = cli.isSet(profile);
-    const QDir root(isolated ? QDir(cli.value(profile)).absolutePath() : QString());
+    QString profile_root;
+    if (isolated) {
+        const auto value = QDir::fromNativeSeparators(cli.value(profile));
+        if (QDir::isAbsolutePath(value) || value.contains('/')) {
+            profile_root = QDir(value).absolutePath();
+        } else {
+            const QRegularExpression profile_name(QStringLiteral("\\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\\z"));
+            if (!profile_name.match(value).hasMatch())
+                return fail("Invalid profile name. Use 1 to 64 letters, digits, hyphens or underscores, "
+                            "starting with a letter or digit. For a directory, pass an explicit path.");
+            const auto base = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+            if (base.isEmpty())
+                return fail("Cannot locate the application data directory for named profiles.");
+            profile_root = QDir(base).filePath("profiles/" + value);
+        }
+    }
+    const QDir root(profile_root);
     const QString cache = isolated ? root.filePath("cache") : QString();
 #ifdef Q_OS_LINUX
     if (isolated)
@@ -97,7 +144,7 @@ int main(int argc, char **argv)
     char *qt_argv[] = {argv[0], nullptr};
     QGuiApplication app(qt_argc, qt_argv);
     app.setApplicationDisplayName("Gloriosus");
-    app.setDesktopFileName("io.github.jgaa.Gloriosus");
+    app.setDesktopFileName("eu.lastviking.Gloriosus");
     QQuickStyle::setStyle("Fusion");
 
     const QString config = isolated ? root.filePath("config")
@@ -124,11 +171,21 @@ int main(int argc, char **argv)
     const auto saved_file_level = parse_log_level(settings.value("logging/fileLevel", "off").toString())
                                       .value_or(LogLevel::DISABLED);
 
+#ifdef NDEBUG
+    const QString default_internal_level = "info";
+#else
+    const QString default_internal_level = "debug";
+#endif
+    const auto internal_level = parse_log_level(
+        settings.value("logging/internalLevel", default_internal_level).toString())
+        .value_or(*parse_log_level(default_internal_level));
+    LogModel log_model;
+
     // Keep the stream alive until after the logfault manager is destroyed.
     static std::ofstream output;
     auto &logger = logfault::LogManager::Instance();
     if (console_level != LogLevel::DISABLED)
-        logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::clog, console_level));
+        logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::cout, console_level));
     if (cli.isSet(log_file) || saved_file_level != LogLevel::DISABLED) {
         QString path = cli.isSet(log_file) ? cli.value(log_file)
             : settings.value("logging/filePath", "run.log").toString();
@@ -143,13 +200,28 @@ int main(int argc, char **argv)
         logger.AddHandler(std::make_unique<logfault::StreamHandler>(output, threshold));
     }
 
+    if (internal_level != LogLevel::DISABLED)
+        logger.AddHandler(log_model.makeHandler(internal_level));
+
+    qInstallMessageHandler(logQtMessage);
     LFLOG_INFO << "Gloriosus " << GLORIOSUS_VERSION << " started";
     LFLOG_DEBUG << "Using " << (isolated ? "an isolated" : "the default") << " profile";
+
+    const auto database_path = QDir(data).filePath("gloriosus.sqlite3");
+    if (!QCoro::waitFor(gloriosus::storage::initialize_database(database_path)))
+        return fail("Cannot initialize the profile database. Enable trace logging for SQLite diagnostics.");
+
+    gloriosus::IEventSource events;
+    const auto model_service = gloriosus::make_model_service(database_path, events);
+    gloriosus::ModelCatalog model_catalog{*model_service, events};
 
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
         {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
+        {"logModel", QVariant::fromValue(&log_model)},
+        {"modelCatalog", QVariant::fromValue(&model_catalog)},
+        {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });
     engine.loadFromModule("Gloriosus", "Main");

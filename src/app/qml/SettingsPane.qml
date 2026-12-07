@@ -1,0 +1,369 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+import QtCore
+
+Pane {
+    id: pane
+
+    required property real uiScale
+    required property url preferencesUrl
+    required property string defaultInternalLevel
+    required property var scales
+    required property int scaleIndex
+    required property bool sidebarCollapsed
+    required property string themeId
+    required property int colorMode
+
+    readonly property var themes: Themes.entries
+    readonly property int themeIndex: Math.max(0, themes.findIndex(theme => theme.id === themeId))
+
+    signal logRequested()
+    signal scaleRequested(int value)
+    signal sidebarRequested(bool collapsed)
+    signal themeRequested(string themeId)
+    signal colorModeRequested(int mode)
+
+    property string section: "general"
+    readonly property var sections: [
+        { heading: qsTr("Preferences"), pages: [
+            { id: "general", icon: "settings", name: qsTr("General") },
+            { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
+            { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
+            { id: "voice", icon: "voice", name: qsTr("Voice") },
+            { id: "logging", icon: "log", name: qsTr("Logging") },
+            { id: "events", icon: "events", name: qsTr("Events") },
+            { id: "data", icon: "data", name: qsTr("Data") }
+        ] },
+        { heading: qsTr("Tools"), pages: [
+            { id: "mcp", icon: "mcp", name: qsTr("MCP") },
+            { id: "skills", icon: "skills", name: qsTr("Skills") },
+            { id: "built-in", icon: "tools", name: qsTr("Built-in") }
+        ] }
+    ]
+    readonly property string sectionName: {
+        for (const group of sections) {
+            const page = group.pages.find(candidate => candidate.id === section)
+            if (page)
+                return page.name
+        }
+        return qsTr("Settings")
+    }
+
+    padding: 0
+
+    Settings {
+        id: logging
+        location: pane.preferencesUrl
+        category: "logging"
+        property string consoleLevel: "info"
+        property string fileLevel: "off"
+        property string filePath: "run.log"
+        property string internalLevel: pane.defaultInternalLevel
+    }
+
+    component LogLevelBox: ComboBox {
+        required property string savedLevel
+        required property string defaultLevel
+        readonly property var keys: ["off", "error", "warn", "notice", "info", "debug", "trace"]
+        signal levelSelected(string level)
+
+        model: [qsTr("None"), qsTr("Error"), qsTr("Warning"), qsTr("Notice"),
+                qsTr("Info"), qsTr("Debug"), qsTr("Trace")]
+        currentIndex: keys.indexOf(keys.includes(savedLevel) ? savedLevel : defaultLevel)
+        onActivated: levelSelected(keys[currentIndex])
+    }
+
+    ColumnLayout {
+        anchors.fill: parent
+        spacing: 0
+
+        ToolBar {
+            Layout.fillWidth: true
+
+            contentItem: Label {
+                verticalAlignment: Text.AlignVCenter
+                leftPadding: 8 * pane.uiScale
+                text: qsTr("Settings")
+                font.bold: true
+            }
+        }
+
+        RowLayout {
+            Layout.fillHeight: true
+            Layout.fillWidth: true
+            spacing: 0
+
+            ScrollView {
+                id: navigation
+                Layout.fillHeight: true
+                Layout.preferredWidth: Math.min(196 * pane.uiScale, pane.width * 0.39)
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                clip: true
+
+                Flickable {
+                    id: rail
+                    contentHeight: railItems.height
+                    boundsBehavior: Flickable.StopAtBounds
+
+                    Column {
+                        id: railItems
+                        width: rail.width
+                        padding: 8 * pane.uiScale
+                        spacing: 4 * pane.uiScale
+
+                        Repeater {
+                            model: pane.sections
+
+                            Column {
+                                id: group
+                                required property var modelData
+                                width: parent.width - 16 * pane.uiScale
+                                spacing: 2 * pane.uiScale
+
+                                Label {
+                                    text: group.modelData.heading
+                                    font.bold: true
+                                    padding: 6 * pane.uiScale
+                                }
+
+                                Repeater {
+                                    model: group.modelData.pages
+
+                                    NavigationButton {
+                                        required property var modelData
+                                        objectName: "settings-" + modelData.id
+                                        width: group.width
+                                        implicitHeight: Math.max(34 * pane.uiScale, implicitContentHeight + 2 * padding)
+                                        label: modelData.name
+                                        icon.source: "icons/" + modelData.icon + ".svg"
+                                        icon.width: 18 * pane.uiScale
+                                        icon.height: 18 * pane.uiScale
+                                        uiScale: pane.uiScale
+                                        compact: false
+                                        highlighted: pane.section === modelData.id
+                                        onClicked: pane.section = modelData.id
+                                        onActiveFocusChanged: {
+                                            if (activeFocus) {
+                                                const top = group.y + y
+                                                rail.contentY = Math.max(0,
+                                                    Math.min(top, Math.max(rail.contentY, top + height - rail.height)))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                Layout.fillHeight: true
+                implicitWidth: 1
+                color: pane.palette.mid
+            }
+
+            ScrollView {
+                id: content
+                Layout.fillHeight: true
+                Layout.fillWidth: true
+                contentWidth: availableWidth
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                clip: true
+
+                ColumnLayout {
+                    width: content.availableWidth
+                    spacing: 12 * pane.uiScale
+
+                    Label {
+                        Layout.fillWidth: true
+                        Layout.margins: 12 * pane.uiScale
+                        text: pane.sectionName
+                        font.bold: true
+                        font.pointSize: pane.font.pointSize * 1.35
+                        wrapMode: Text.Wrap
+                    }
+
+                    Frame {
+                        id: card
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: 840 * pane.uiScale
+                        Layout.leftMargin: 12 * pane.uiScale
+                        Layout.rightMargin: 12 * pane.uiScale
+                        Layout.bottomMargin: 12 * pane.uiScale
+                        padding: 12 * pane.uiScale
+
+                        background: Rectangle {
+                            color: card.palette.base
+                            border.color: card.palette.mid
+                            radius: Themes.cornerRadius * pane.uiScale
+                        }
+
+                        Loader {
+                            width: card.availableWidth
+                            sourceComponent: pane.section === "logging" ? loggingPage
+                                : pane.section === "appearance" ? appearancePage : emptyPage
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Component {
+        id: loggingPage
+
+        GridLayout {
+            id: loggingGrid
+            columns: width >= 480 * pane.uiScale ? 2 : 1
+            columnSpacing: 12 * pane.uiScale
+            rowSpacing: 8 * pane.uiScale
+
+            Label {
+                Layout.columnSpan: loggingGrid.columns
+                Layout.fillWidth: true
+                text: qsTr("Logging changes take effect after restart. The in-app log retains up to 1,000 messages for the current session.")
+                wrapMode: Text.Wrap
+            }
+
+            Label { text: qsTr("Stdout level") }
+            LogLevelBox {
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Stdout level")
+                savedLevel: logging.consoleLevel
+                defaultLevel: "info"
+                onLevelSelected: level => {
+                    logging.consoleLevel = level
+                    logging.sync()
+                }
+            }
+
+            Label { text: qsTr("File level") }
+            LogLevelBox {
+                Layout.fillWidth: true
+                Accessible.name: qsTr("File level")
+                savedLevel: logging.fileLevel
+                defaultLevel: "off"
+                onLevelSelected: level => {
+                    logging.fileLevel = level
+                    logging.sync()
+                }
+            }
+
+            Label { text: qsTr("Log file path") }
+            TextField {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                text: logging.filePath
+                Accessible.name: qsTr("Log file path")
+                onEditingFinished: {
+                    logging.filePath = text.trim() || "run.log"
+                    text = logging.filePath
+                    logging.sync()
+                }
+            }
+
+            Label {
+                Layout.columnSpan: loggingGrid.columns
+                Layout.fillWidth: true
+                text: qsTr("Relative paths resolve under the profile’s log directory.")
+                wrapMode: Text.Wrap
+            }
+
+            Label { text: qsTr("In-app level") }
+            LogLevelBox {
+                Layout.fillWidth: true
+                Accessible.name: qsTr("In-app level")
+                savedLevel: logging.internalLevel
+                defaultLevel: pane.defaultInternalLevel
+                onLevelSelected: level => {
+                    logging.internalLevel = level
+                    logging.sync()
+                }
+            }
+
+            Button {
+                Layout.columnSpan: loggingGrid.columns
+                text: qsTr("Open log viewer")
+                onClicked: pane.logRequested()
+            }
+        }
+    }
+
+    Component {
+        id: appearancePage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            Label { text: qsTr("Color mode") }
+            ComboBox {
+                objectName: "colorModeSelector"
+                Layout.fillWidth: true
+                model: [qsTr("Auto"), qsTr("Light"), qsTr("Dark")]
+                currentIndex: pane.colorMode >= 0 && pane.colorMode < count ? pane.colorMode : 0
+                Accessible.name: qsTr("Color mode")
+                onActivated: pane.colorModeRequested(currentIndex)
+            }
+
+            Label { text: qsTr("Theme") }
+            ComboBox {
+                objectName: "themeSelector"
+                Layout.fillWidth: true
+                model: pane.themes
+                textRole: "name"
+                currentIndex: pane.themeIndex
+                Accessible.name: qsTr("Theme")
+                onActivated: pane.themeRequested(pane.themes[currentIndex].id)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: pane.themes[pane.themeIndex].description
+                wrapMode: Text.Wrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: pane.themes[pane.themeIndex].darkOnly
+                text: qsTr("This theme has a dark palette only. Your color mode preference is kept for other themes.")
+                wrapMode: Text.Wrap
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: Themes.nativeVariantUnavailable
+                text: qsTr("Your desktop does not provide the requested color mode. Native is using the available desktop palette.")
+                wrapMode: Text.Wrap
+            }
+
+            Label { text: qsTr("Interface scale") }
+            ComboBox {
+                Layout.fillWidth: true
+                model: pane.scales.map(scale => qsTr("%1%").arg(scale))
+                currentIndex: pane.scaleIndex
+                Accessible.name: qsTr("Interface scale")
+                onActivated: pane.scaleRequested(pane.scales[currentIndex])
+            }
+
+            CheckBox {
+                text: qsTr("Collapse main navigation")
+                checked: pane.sidebarCollapsed
+                onToggled: pane.sidebarRequested(checked)
+            }
+        }
+    }
+
+    Component {
+        id: emptyPage
+
+        Label {
+            text: qsTr("No settings are available in this section yet.")
+            wrapMode: Text.Wrap
+        }
+    }
+}

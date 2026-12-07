@@ -1,0 +1,35 @@
+qt_add_executable(logmodel_test logmodel_test.cpp)
+target_link_libraries(logmodel_test PRIVATE gloriosus-ui-models logfault::logfault)
+add_test(NAME logmodel COMMAND logmodel_test)
+set_tests_properties(logmodel PROPERTIES TIMEOUT 10)
+
+qt_add_executable(themes_test themes_test.cpp)
+target_link_libraries(themes_test PRIVATE gloriosus-ui-models Qt6::Quick Qt6::QuickControls2)
+if(TARGET gloriosus_kde_colors)
+    target_link_libraries(themes_test PRIVATE gloriosus_kde_colors)
+endif()
+
+add_test(NAME themes COMMAND themes_test)
+set_tests_properties(themes PROPERTIES
+    TIMEOUT 10
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
+)
+
+qt_add_executable(storage_test storage_test.cpp)
+target_link_libraries(storage_test PRIVATE gloriosus-backend SQLite::SQLite3)
+add_test(NAME storage COMMAND storage_test)
+set_tests_properties(storage PROPERTIES TIMEOUT 15)
+
+qt_add_executable(profile_startup_test profile_startup_test.cpp)
+target_link_libraries(profile_startup_test PRIVATE Qt6::Core)
+add_dependencies(profile_startup_test gloriosus)
+add_test(NAME profile_startup COMMAND profile_startup_test "$<TARGET_FILE:gloriosus>")
+set_tests_properties(profile_startup PROPERTIES
+    TIMEOUT 30
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
+)
+
+qt_add_executable(model_catalog_test model_catalog_test.cpp)
+target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models)
+add_test(NAME model_catalog COMMAND model_catalog_test)
+set_tests_properties(model_catalog PROPERTIES TIMEOUT 10)

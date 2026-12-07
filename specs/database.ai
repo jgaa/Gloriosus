@@ -1,0 +1,77 @@
+# Gloriosus database changes — agent specification
+# Companion: architecture.ai. Scope: provider/model configuration and inference accounting.
+# Provider/model configuration uses schema v2. Inference accounting remains specified below.
+
+[migrations]
+MUST use existing profile data/gloriosus.sqlite3 and storage worker.
+MUST append migration(s) to src/backend/storage/database.cpp; retain version 1 (config).
+MUST advance config.schema_version transactionally using existing initialization.
+MUST use STRICT tables, bound parameters, validated values, defensive settings and existing diagnostic conventions.
+MUST test fresh initialization, upgrade from version 1, rollback and rejection of unsupported versions.
+MUST not log bound values, credentials or payloads.
+
+[provider_model_configuration]
+MUST persist provider instance stable UUID, implementation key, display name, enabled state, deployment, endpoint, discovery setting, validated nonsecret options and typed inference defaults.
+MUST store credentials separately from ordinary configuration/export; no plaintext credential in catalog JSON.
+MUST persist model configurations keyed by (provider_id, model_id); native IDs are case-sensitive strings.
+MUST persist manual/enabled flags, explicit metadata overrides and inference defaults independently of discovery snapshots.
+MAY cache discovery metadata separately; refresh must never overwrite user settings.
+MUST version serialized options/metadata; validate on read and write; preserve unknown provider arguments subject to policy.
+MUST never persist execution-specific private data in configuration.
+SHOULD use simple provider/model tables and JSON columns for evolving typed configuration, not EAV or speculative normalization.
+MUST resolve active work before removal. Configuration deletion may cascade to dependent configuration only, never historical accounting.
+
+[inference_statistics]
+MUST one terminal row per actual inference attempt (including a retry that may incur usage), with stable invocation UUID and parent execution UUID.
+MUST record all available reported statistics even after failure or cancellation; unavailable fields NULL, never invented zero.
+MUST use UTC Unix milliseconds for start time and monotonic elapsed milliseconds for client timing.
+MUST provider ID and model ID be immutable snapshots of selected identity; no cascading foreign keys to mutable catalog or conversation.
+MUST use exact decimal text for reported monetary amounts; currency separately; both absent or both present.
+MUST not compute or estimate monetary costs from token usage or price catalogs.
+MUST normalize token totals without double-counting reasoning/cache subsets; preserve only validated, bounded statistical metadata.
+MUST collect cumulative streaming statistics in memory, merge supplied fields, finalize once; duplicate delivery of same invocation must not create another row.
+MUST record eligible terminal rows via storage worker even when original task cancellation has fired; use bounded backend-owned cleanup, not detached work.
+MUST report sanitized storage failure without replaying inference.
+MUST persist only Persistent executions; Temporary and MemoryOnly statistics remain in RAM, including metadata and IDs.
+MUST no prompts, responses, raw provider payloads, credentials, endpoints, arbitrary labels or sensitive diagnostic strings in accounting rows.
+MUST respect explicit deletion and privacy policies; ordinary provider/model/conversation deletion does not automatically erase historical statistics.
+MUST aggregate costs separately by currency with exact decimal arithmetic and show coverage (reported count / invocation count); no zero substitution for missing cost.
+MUST treat reported costs as reported, not final invoiced amounts.
+
+[schema]
+# Required logical columns; implementation may use equivalent UUID encoding consistent with existing database conventions.
+# Suggested SQL for accounting (append in a new migration; never rewrite v1):
+CREATE TABLE inference_statistics (
+    id TEXT PRIMARY KEY NOT NULL,
+    execution_id TEXT NOT NULL,
+    conversation_id TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    purpose TEXT,
+    started_at INTEGER NOT NULL,
+    duration_ms INTEGER CHECK(duration_ms >= 0),
+    first_token_ms INTEGER CHECK(first_token_ms >= 0),
+    input_tokens INTEGER CHECK(input_tokens >= 0),
+    output_tokens INTEGER CHECK(output_tokens >= 0),
+    total_tokens INTEGER CHECK(total_tokens >= 0),
+    reasoning_tokens INTEGER CHECK(reasoning_tokens >= 0),
+    cached_input_tokens INTEGER CHECK(cached_input_tokens >= 0),
+    cache_write_tokens INTEGER CHECK(cache_write_tokens >= 0),
+    cost_amount TEXT,
+    cost_currency TEXT,
+    prompt_processing_ms INTEGER CHECK(prompt_processing_ms >= 0),
+    generation_ms INTEGER CHECK(generation_ms >= 0),
+    prompt_tokens_per_second REAL CHECK(prompt_tokens_per_second >= 0),
+    generation_tokens_per_second REAL CHECK(generation_tokens_per_second >= 0),
+    outcome INTEGER NOT NULL CHECK(outcome IN (0,1,2)),
+    metadata TEXT,
+    CHECK((cost_amount IS NULL) = (cost_currency IS NULL))
+) STRICT;
+CREATE INDEX idx_inference_stats_model ON inference_statistics(provider_id, model_id, started_at);
+CREATE INDEX idx_inference_stats_time ON inference_statistics(started_at);
+CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id);
+# Outcome encoding explicit: 0 completed, 1 cancelled, 2 failed; do not rely on enum ordinal.
+# Validate UUIDs, purpose (backend-defined category), currency/decimal, finite rates, JSON shape/size and signed SQLite integer range in C++.
+# No JSON SQL functions or new dependency required.
+# Test unknown vs zero, currency coverage, duplicate invocation, failed/cancelled accounting, catalog deletion, privacy exclusions and override survival.
+DEFER analytics dashboards, aggregate tables, price catalogs, billing reconciliation, generic database framework.

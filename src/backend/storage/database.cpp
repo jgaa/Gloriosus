@@ -1,0 +1,200 @@
+#include "database.h"
+
+#include <gloriosus/logging.h>
+
+#include <QCoroFuture>
+#include <QFile>
+#include <QPromise>
+#include <QThreadPool>
+
+#include <sqlite3.h>
+
+#include <array>
+#include <memory>
+#include <optional>
+#include <utility>
+
+namespace gloriosus::storage {
+namespace {
+
+constexpr int busy_timeout_ms = 3000;
+
+// Each entry upgrades its zero-based index to the next schema version.
+// Keep released entries intact and append new migrations in order.
+constexpr std::array migrations{
+    R"sql(
+        CREATE TABLE config (
+            key TEXT PRIMARY KEY NOT NULL,
+            value ANY NOT NULL
+        ) STRICT;
+    )sql",
+    R"sql(
+        CREATE TABLE provider_config (
+            id TEXT PRIMARY KEY NOT NULL,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            deployment INTEGER NOT NULL CHECK(deployment IN (1, 2, 3)),
+            endpoint TEXT NOT NULL,
+            discovery_enabled INTEGER NOT NULL CHECK(discovery_enabled IN (0, 1)),
+            options TEXT NOT NULL,
+            defaults TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE provider_credential (
+            provider_id TEXT PRIMARY KEY NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            secret TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE model_config (
+            provider_id TEXT NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            model_id TEXT COLLATE BINARY NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            manual INTEGER NOT NULL CHECK(manual IN (0, 1)),
+            overrides TEXT NOT NULL,
+            defaults TEXT NOT NULL,
+            PRIMARY KEY (provider_id, model_id)
+        ) STRICT;
+    )sql",
+};
+constexpr int current_version = migrations.size();
+
+using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+
+bool check(const char *stage, int code, int expected = SQLITE_OK)
+{
+    if (code == expected)
+        return true;
+    LFLOG_TRACE << "SQLite initialize: " << stage << " failed, expected SQLite code "
+                << expected << ", observed " << code;
+    return false;
+}
+
+bool execute(sqlite3 *db, const char *sql, const char *stage)
+{
+    return check(stage, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
+}
+
+Statement prepare(sqlite3 *db, const char *sql, const char *stage)
+{
+    sqlite3_stmt *raw = nullptr;
+    const auto code = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
+    Statement statement{raw, sqlite3_finalize};
+    if (!check(stage, code))
+        return {nullptr, sqlite3_finalize};
+    return statement;
+}
+
+std::optional<sqlite3_int64> read_version(sqlite3 *db)
+{
+    const auto schema = prepare(db, R"sql(
+        SELECT name = 'config' AND type = 'table'
+        FROM main.sqlite_schema
+        ORDER BY name = 'config' DESC
+        LIMIT 1
+    )sql", "prepare schema inspection");
+    if (!schema)
+        return std::nullopt;
+    const auto code = sqlite3_step(schema.get());
+    if (code == SQLITE_DONE)
+        return 0;
+    if (!check("inspect schema", code, SQLITE_ROW))
+        return std::nullopt;
+    if (sqlite3_column_int(schema.get(), 0) != 1) {
+        LFLOG_TRACE << "SQLite initialize: expected an empty schema or a config table, "
+                    << "observed a nonempty schema without a config table (SQLite code " << code << ')';
+        return std::nullopt;
+    }
+
+    const auto version = prepare(db, "SELECT value FROM main.config WHERE key = 'schema_version'",
+                                 "prepare schema version read");
+    if (!version)
+        return std::nullopt;
+    if (!check("read schema version row", sqlite3_step(version.get()), SQLITE_ROW))
+        return std::nullopt;
+    const auto type = sqlite3_column_type(version.get(), 0);
+    if (type != SQLITE_INTEGER) {
+        LFLOG_TRACE << "SQLite initialize: expected an integer schema version, observed SQLite type " << type;
+        return std::nullopt;
+    }
+    const auto observed = sqlite3_column_int64(version.get(), 0);
+    if (!check("validate exactly one schema version row", sqlite3_step(version.get()), SQLITE_DONE))
+        return std::nullopt;
+    if (observed < 1 || observed > current_version) {
+        LFLOG_TRACE << "SQLite initialize: expected schema version 1 through " << current_version
+                    << ", observed " << observed;
+        return std::nullopt;
+    }
+    return observed;
+}
+
+bool write_version(sqlite3 *db, int version)
+{
+    const auto update = prepare(db, R"sql(
+        INSERT INTO main.config (key, value) VALUES ('schema_version', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+    )sql", "prepare schema version write");
+    return update &&
+        check("bind schema version", sqlite3_bind_int(update.get(), 1, version)) &&
+        check("write schema version", sqlite3_step(update.get()), SQLITE_DONE);
+}
+
+bool migrate(const QString &path)
+{
+    sqlite3 *raw = nullptr;
+    const auto code = sqlite3_open_v2(path.toUtf8().constData(), &raw,
+        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_EXRESCODE, nullptr);
+    // Closing this connection also rolls back an unfinished transaction on any failure path.
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db{raw, sqlite3_close};
+    if (!check("open database", code))
+        return false;
+    const auto readonly = sqlite3_db_readonly(raw, "main");
+    if (readonly != 0) {
+        LFLOG_TRACE << "SQLite initialize: expected a writable database, sqlite3_db_readonly returned "
+                    << readonly;
+        return false;
+    }
+    if (!check("set busy timeout", sqlite3_busy_timeout(raw, busy_timeout_ms)) ||
+        !check("disable trusted schema", sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr)) ||
+        !check("enable defensive mode", sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr)) ||
+        !execute(raw, "PRAGMA foreign_keys = ON", "enable foreign keys") ||
+        !execute(raw, "BEGIN IMMEDIATE", "begin migration transaction"))
+        return false;
+
+    const auto version = read_version(raw);
+    if (!version)
+        return false;
+    // Protect both new and existing profile databases before catalog credentials can be stored.
+    QFile file(path);
+    if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        LFLOG_TRACE << "SQLite initialize: secure database permissions failed, Qt file error " << file.error();
+        return false;
+    }
+    if (*version != current_version)
+        LFLOG_DEBUG << "Migrating SQLite schema from " << *version << " to " << current_version;
+    for (auto from = static_cast<int>(*version); from < current_version; ++from) {
+        if (!execute(raw, migrations[from], "execute schema migration") || !write_version(raw, from + 1)) {
+            LFLOG_TRACE << "SQLite initialize: migration from " << from << " to " << from + 1 << " failed";
+            return false;
+        }
+    }
+    if (!execute(raw, "COMMIT", "commit migration transaction"))
+        return false;
+    LFLOG_DEBUG << "SQLite schema version " << current_version << " is ready";
+    return true;
+}
+
+} // namespace
+
+QCoro::Task<bool> initialize_database(QString database_path)
+{
+    QPromise<bool> result;
+    const auto future = result.future();
+    result.start();
+    QThreadPool::globalInstance()->start(
+        [path = std::move(database_path), result = std::move(result)]() mutable {
+            result.addResult(migrate(path));
+            result.finish();
+        });
+    co_return co_await future;
+}
+
+} // namespace gloriosus::storage

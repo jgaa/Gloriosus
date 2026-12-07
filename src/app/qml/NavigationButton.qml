@@ -27,7 +27,7 @@ ItemDelegate {
     }
 
     background: Rectangle {
-        radius: 5 * button.uiScale
+        radius: Themes.cornerRadius * button.uiScale
         color: {
             if (button.highlighted)
                 return button.palette.highlight
