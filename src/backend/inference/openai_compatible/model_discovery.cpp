@@ -1,6 +1,6 @@
-#include "openai_discovery.h"
+#include "model_discovery.h"
 
-#include "catalog_values.h"
+#include "../../models/catalog_values.h"
 
 #include <gloriosus/logging.h>
 
@@ -15,7 +15,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace gloriosus::catalog {
+namespace gloriosus::inference::openai {
 namespace {
 
 constexpr qsizetype max_body = 1024 * 1024;
@@ -83,7 +83,7 @@ ModelDescriptor read_model(const QJsonObject &item)
 {
     ModelDescriptor model;
     model.id.model = item.value(QStringLiteral("id")).toString();
-    validate_native_id(model.id.model);
+    catalog::validate_native_id(model.id.model);
     model.name = display_text(item.value(QStringLiteral("name")), 1024);
     if (model.name.isEmpty())
         model.name = display_text(item.value(QStringLiteral("display_name")), 1024);
@@ -224,4 +224,4 @@ QCoro::Task<std::vector<ModelDescriptor>> discover_openai(ProviderConfig provide
     co_return models;
 }
 
-} // namespace gloriosus::catalog
+} // namespace gloriosus::inference::openai

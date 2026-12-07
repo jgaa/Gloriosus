@@ -177,11 +177,11 @@ graph TD
     RES --> INF[Inference service]
 ```
 
-Use shared HTTP facilities and native C++ specialization for actual protocol differences. The SSE framing parser and its streaming integration are specified in `specs/sse.ai`. Implement the parser when inference first needs SSE. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
+Use shared HTTP facilities and native C++ specialization for actual protocol differences. The Generic OpenAI adapter uses the bounded SSE parser and controlled HTTP transport under `src/backend/inference/http`, following `specs/sse.ai`. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
 
 ### Common inference service
 
-Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
+Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. The inference service loads the current catalog entry for the selected, enabled model and resolves defaults before validating the request. The provider adapter encodes the request and parses JSON or SSE replies. It reports cumulative usage and performance snapshots through the backpressured sink. The inference service owns accounting and awaits terminal storage before returning. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
 
 Adapters encode and decode their wire protocol and never execute application tools. Use controlled HTTP transport to authorize the encoded destination, headers, redirects and final payload before injecting scoped credentials. Deployment (embedded, loopback, LAN or cloud) does not establish trust. Native code is still trusted process code; this interface is not a sandbox.
 
@@ -207,7 +207,7 @@ graph TD
     R2 --> M3[Model C]
 ```
 
-The generic adapter discovers available model IDs where supported, permits manually configured IDs, and selects one explicitly per request. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
+The generic adapter discovers available model IDs where supported, permits manually configured IDs, and sends the exact native model ID with each Chat Completions request. The configured path defaults to `/v1/chat/completions`, relative to the provider base URL. It supports non-streaming JSON and streaming SSE, with separate typed text and reasoning and validated tool-call data. It sends a bearer header only when an API key is configured. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
 
 A model lease can be added when needed for managed model lifetimes; cloud and external endpoints must not pay for unnecessary resource-management machinery.
 
@@ -288,7 +288,11 @@ graph TD
     P --> M
 ```
 
-Execution contexts carry identity, cancellation, deadlines, permissions and resource budgets. Child executions may only narrow authority. Private local mode denies external data transfer and network tools by default; cloud-enabled mode permits explicitly authorized endpoints and payloads. Local transcription must not fall back to a cloud service. Check the actual transmitted payload, including attachments and provider-native tools. Do not let retries, fallback, logging or media transformations bypass policy.
+The in-memory execution registry is backend-local. Trusted backend components register each execution with an immutable policy containing permitted model IDs, storage policy, authorized external destinations, budgets, purpose and optional conversation ID. Cancellation and resource use are mutable registry state. The execution context identifies an existing execution and can narrow its deadline or cancel its work. Unknown, expired, cancelled and retired executions are rejected. Child executions may only narrow authority.
+
+An enabled provider configured as a **Private server (localhost or LAN)** authorizes ordinary inference to that configured infrastructure. The designation comes from the provider configuration. An external or cloud provider requires an exact HTTPS inference URL authorized in the execution policy, independently of whether that execution stores data. Each dispatch reloads the enabled model and provider and revalidates the current deployment and destination. An external grant is specific to its authorized URL. The transport validates the encoded payload before adding credentials, uses normal TLS verification and refuses redirects.
+
+Milestone 3 allows one in-flight invocation per execution. It enforces attempts, request and response bytes, network inactivity, an overall deadline and an output-token allowance. Each dispatch reserves its full requested output allowance from the execution budget. Provider usage is recorded separately. The reply-byte cap bounds output from servers that omit usage or ignore the requested limit. The current Chat Completions adapter has no tokenizer. Local transcription has no cloud fallback, and network tools require their own authorization.
 
 No telemetry. Follow existing logging rules; never log secrets. Private-data trace logging is explicitly opt-in. Use normal TLS verification for network services. In-process interfaces are not a sandbox: hostile native code can access process memory. Isolate untrusted native extensions and high-risk tools before supporting them. Security helper models may recommend or classify, but cannot grant authority.
 
@@ -298,7 +302,7 @@ Use SQLite for structured application data and an asset store for larger media. 
 
 The database is `gloriosus.sqlite3` in the selected profile's data directory. Named profiles live under `profiles/` in the standard app data directory. The CLI also accepts an explicit profile directory. Each isolated profile has its own configuration, data, and cache directories.
 
-Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Later features add their own tables through append-only migrations.
+Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Version 4 adds the independent inference statistics table.
 
 Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
@@ -306,7 +310,7 @@ Support persistent, temporary and memory-only storage policies. Memory-only data
 
 Collect available provider-reported input/output/cache/reasoning token counts, costs and performance metrics for every inference attempt, including failed and cancelled attempts and helper invocations. Measure elapsed time and time to first token locally; keep these separate from provider-reported timings. Streaming statistics are cumulative snapshots, not additive updates.
 
-The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Temporary and memory-only statistics stay in RAM. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
+The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Temporary and memory-only statistics stay in a bounded in-memory history for the open profile. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
 
 Costs are recorded only when explicitly reported by the provider, using exact decimal amounts and currency. No local price catalogs or estimated monetary costs. Summaries aggregate separately by currency and show incomplete coverage; reported cost is not necessarily the final invoice. See [database specification](../specs/database.ai) for the schema, migration and validation requirements. No analytics service or dashboard is required yet.
 
@@ -348,7 +352,7 @@ Respect current source/build conventions during migration. The existing `agents.
 |---|---|
 | 1 | QCoro integration, shared content types, direct service interfaces and events |
 | 2 | Provider configuration, manual overrides and optional discovery |
-| 3 | Common inference service, Generic OpenAI adapter and inference statistics |
+| 3 | Backend execution registry, common inference service, Generic OpenAI adapter and inference statistics |
 | 4 | Streaming chat, reasoning display and cancellation |
 | 5 | SQLite history and temporary/private conversations |
 | 6 | Local Whisper dictation and timestamped transcription |

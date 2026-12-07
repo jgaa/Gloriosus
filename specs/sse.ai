@@ -1,5 +1,5 @@
 # Gloriosus SSE parser — agent specification
-# Status: agreed design; implementation deferred until required by inference.
+# Status: implemented for Generic OpenAI-compatible Chat Completions.
 # Normative framing reference: https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream
 # Also obey architecture.ai and ../agents.md.
 

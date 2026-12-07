@@ -1,24 +1,19 @@
 #include "model_service.h"
 
 #include "catalog_values.h"
-#include "openai_discovery.h"
+#include "../inference/openai_compatible/model_discovery.h"
+#include "../storage/database_task.h"
+#include "../inference/openai_compatible/openai_provider.h"
 
 #include <gloriosus/logging.h>
 
-#include <QCoroFuture>
 #include <QCoreApplication>
-#include <QPromise>
 #include <QScopeGuard>
 #include <QSet>
-#include <QThreadPool>
 
-#include <sqlite3.h>
 
-#include <functional>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
-#include <variant>
 
 namespace gloriosus {
 namespace {
@@ -28,160 +23,10 @@ QString uuid(ProviderId id)
     return id.value.toString(QUuid::WithoutBraces);
 }
 
-void check(const char *operation, const char *stage, int code, int expected = SQLITE_OK)
-{
-    if (code != expected) {
-        LFLOG_TRACE << "SQLite model catalog: " << operation << ", " << stage
-                    << " expected SQLite code " << expected << ", observed " << code;
-        throw std::runtime_error{"The model catalog could not be accessed. See trace logs for details."};
-    }
-}
-
-class Statement {
-public:
-    Statement(sqlite3 *db, const char *sql, const char *operation) : operation_{operation}
-    {
-        sqlite3_stmt *raw = nullptr;
-        const auto code = sqlite3_prepare_v2(db, sql, -1, &raw, nullptr);
-        statement_.reset(raw);
-        check(operation_, "prepare statement", code);
-    }
-
-    void bind(int index, const QString &value)
-    {
-        const auto bytes = value.toUtf8();
-        check(operation_, "bind text", sqlite3_bind_text64(statement_.get(), index,
-            bytes.constData(), bytes.size(), SQLITE_TRANSIENT, SQLITE_UTF8));
-    }
-
-    void bind(int index, int value)
-    {
-        check(operation_, "bind integer", sqlite3_bind_int(statement_.get(), index, value));
-    }
-
-    bool next()
-    {
-        const auto code = sqlite3_step(statement_.get());
-        if (code == SQLITE_DONE)
-            return false;
-        check(operation_, "read row", code, SQLITE_ROW);
-        return true;
-    }
-
-    void write()
-    {
-        check(operation_, "write row", sqlite3_step(statement_.get()), SQLITE_DONE);
-    }
-
-    QString text(int column) const
-    {
-        const auto data = sqlite3_column_text(statement_.get(), column);
-        const auto length = sqlite3_column_bytes(statement_.get(), column);
-        const QByteArray bytes(reinterpret_cast<const char *>(data), length);
-        const auto value = QString::fromUtf8(bytes);
-        if (!data || value.toUtf8() != bytes) {
-            LFLOG_TRACE << "SQLite model catalog: " << operation_ << ", invalid text in result column " << column;
-            throw std::runtime_error{"Invalid model catalog text."};
-        }
-        return value;
-    }
-
-    int integer(int column) const
-    {
-        return sqlite3_column_int(statement_.get(), column);
-    }
-
-    bool isNull(int column) const { return sqlite3_column_type(statement_.get(), column) == SQLITE_NULL; }
-
-private:
-    const char *operation_;
-    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement_{nullptr, sqlite3_finalize};
-};
-
-class Database {
-public:
-    Database(const QString &path, const char *operation) : operation_{operation}
-    {
-        sqlite3 *raw = nullptr;
-        const auto code = sqlite3_open_v2(path.toUtf8().constData(), &raw,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_EXRESCODE, nullptr);
-        db_.reset(raw);
-        check(operation_, "open database", code);
-        sqlite3_limit(raw, SQLITE_LIMIT_LENGTH, 1024 * 1024);
-        check(operation_, "set busy timeout", sqlite3_busy_timeout(raw, 3000));
-        check(operation_, "disable trusted schema", sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr));
-        check(operation_, "enable defensive mode", sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr));
-        execute("PRAGMA foreign_keys = ON", "enable foreign keys");
-    }
-
-    template<class... Args>
-    Statement prepare(const char *sql, const Args &...values)
-    {
-        Statement statement{db_.get(), sql, operation_};
-        [[maybe_unused]] int index = 0;
-        (statement.bind(++index, values), ...);
-        return statement;
-    }
-
-    template<class... Args>
-    void write(const char *sql, const Args &...values)
-    {
-        auto statement = prepare(sql, values...);
-        statement.write();
-    }
-
-    void execute(const char *sql, const char *stage)
-    {
-        check(operation_, stage, sqlite3_exec(db_.get(), sql, nullptr, nullptr, nullptr));
-    }
-
-    int changes() const { return sqlite3_changes(db_.get()); }
-
-private:
-    const char *operation_;
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db_{nullptr, sqlite3_close};
-};
-
-enum class Access { Read, Write };
-
-template<class Function>
-QCoro::Task<std::invoke_result_t<Function, Database &>> catalog_task(
-    QString path, const char *operation, Access access, Function function)
-{
-    using Result = std::invoke_result_t<Function, Database &>;
-    using Value = std::conditional_t<std::is_void_v<Result>, std::monostate, Result>;
-    QPromise<Value> promise;
-    const auto future = promise.future();
-    promise.start();
-    QThreadPool::globalInstance()->start(
-        [path = std::move(path), operation, access, function = std::move(function),
-         promise = std::move(promise)]() mutable {
-            try {
-                Database db{path, operation};
-                if (access == Access::Write) {
-                    db.execute("PRAGMA secure_delete = ON", "enable secure deletion");
-                    db.execute("BEGIN IMMEDIATE", "begin catalog write");
-                }
-                Value value;
-                if constexpr (std::is_void_v<Result>)
-                    function(db);
-                else
-                    value = function(db);
-                if (access == Access::Write) {
-                    db.execute("COMMIT", "commit catalog write");
-                    LFLOG_DEBUG << "Model catalog: completed " << operation;
-                }
-                promise.addResult(std::move(value));
-            } catch (...) {
-                promise.setException(std::current_exception());
-            }
-            promise.finish();
-        });
-    if constexpr (std::is_void_v<Result>)
-        co_await future;
-    else
-        co_return co_await future;
-}
+using storage::Access;
+using storage::Database;
+using storage::Statement;
+using storage::database_task;
 
 ProviderId read_provider_id(const QString &text)
 {
@@ -320,6 +165,15 @@ struct DiscoveryConnection {
     QString secret;
 };
 
+QString read_secret(const Statement &row, int column = 9)
+{
+    if (row.isNull(column))
+        return {};
+    CredentialUpdate credential{CredentialUpdate::Action::Replace, row.text(column)};
+    catalog::validate(credential);
+    return std::move(credential.secret);
+}
+
 DiscoveryConnection read_connection(Database &db, ProviderId id)
 {
     auto row = db.prepare(R"sql(
@@ -333,11 +187,17 @@ DiscoveryConnection read_connection(Database &db, ProviderId id)
     auto provider = read_provider(row);
     if (!provider.enabled || !provider.discovery_enabled)
         throw std::invalid_argument{"Discovery is disabled for this provider."};
-    if (row.isNull(9))
-        return {std::move(provider), {}};
-    CredentialUpdate credential{CredentialUpdate::Action::Replace, row.text(9)};
-    catalog::validate(credential);
-    return {std::move(provider), std::move(credential.secret)};
+    return {std::move(provider), read_secret(row)};
+}
+
+QCoro::Task<std::vector<ModelDescriptor>> discover(ProviderConfig config, QString secret,
+                                                       std::stop_token cancellation)
+{
+    inference::openai::Provider provider{std::move(config), std::move(secret)};
+    auto models = co_await provider.discover(ExecutionContext{{}, cancellation, {}});
+    if (!models)
+        throw std::invalid_argument{"Discovery is disabled for this provider."};
+    co_return std::move(*models);
 }
 
 class ModelService final : public IModelService {
@@ -364,7 +224,7 @@ public:
 
     QCoro::Task<std::vector<ProviderConfig>> providers() override
     {
-        co_return co_await catalog_task(database_path_, "list providers", Access::Read, [](Database &db) {
+        co_return co_await database_task(database_path_, "list providers", Access::Read, [](Database &db) {
             auto rows = db.prepare(R"sql(
                 SELECT id, type, name, enabled, deployment, endpoint, discovery_enabled, options, defaults
                 FROM provider_config ORDER BY name COLLATE NOCASE, id
@@ -388,7 +248,7 @@ public:
         catalog::validate(credential);
         if (config.id.isValid() || !config.enabled || !config.discovery_enabled)
             throw std::invalid_argument{"Enable discovery to refresh a new provider."};
-        co_return co_await catalog::discover_openai(std::move(config), std::move(credential.secret), cancellation);
+        co_return co_await discover(std::move(config), std::move(credential.secret), cancellation);
     }
 
     QCoro::Task<ProviderId> addProviderWithCatalog(ProviderConfig config, CredentialUpdate credential,
@@ -419,14 +279,14 @@ public:
                 throw std::invalid_argument{"The provider no longer exists or its type changed."};
             write_credential(db, config.id, credential);
         };
-        co_await catalog_task(database_path_, "update provider", Access::Write, update);
+        co_await database_task(database_path_, "update provider", Access::Write, update);
         provider_changed(id);
         model_changed(id);
     }
 
     QCoro::Task<void> removeProvider(ProviderId id) override
     {
-        co_await catalog_task(database_path_, "remove provider", Access::Write, [id](Database &db) {
+        co_await database_task(database_path_, "remove provider", Access::Write, [id](Database &db) {
             db.write("DELETE FROM provider_config WHERE id = ?", uuid(id));
         });
         provider_changed(id);
@@ -435,7 +295,7 @@ public:
 
     QCoro::Task<std::vector<ModelDescriptor>> models() override
     {
-        co_return co_await catalog_task(database_path_, "list selectable models", Access::Read, [](Database &db) {
+        co_return co_await database_task(database_path_, "list selectable models", Access::Read, [](Database &db) {
             auto rows = db.prepare(R"sql(
                 SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor
                 FROM model_config AS m JOIN provider_config AS p ON p.id = m.provider_id
@@ -452,7 +312,7 @@ public:
 
     QCoro::Task<std::vector<ModelRecord>> modelRecords(ProviderId provider) override
     {
-        co_return co_await catalog_task(database_path_, "list model configurations", Access::Read,
+        co_return co_await database_task(database_path_, "list model configurations", Access::Read,
             [provider](Database &db) {
                 auto rows = db.prepare(R"sql(
                     SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor
@@ -489,7 +349,7 @@ public:
             if (!db.changes())
                 throw std::invalid_argument{"The model is no longer available."};
         };
-        co_await catalog_task(database_path_, "set model enabled", Access::Write, update);
+        co_await database_task(database_path_, "set model enabled", Access::Write, update);
         emit events_.eventReceived(BackendEvent{BackendEvent::ModelAvailabilityChanged{id, enabled}});
     }
 
@@ -508,7 +368,7 @@ public:
                 return;
             db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
         };
-        co_await catalog_task(database_path_, "remove model", Access::Write, remove);
+        co_await database_task(database_path_, "remove model", Access::Write, remove);
         model_changed(id.provider, id);
     }
 
@@ -519,24 +379,24 @@ public:
         refreshing_.insert(id.value);
         const auto release = qScopeGuard([&] { refreshing_.remove(id.value); });
         const auto read = [id](Database &db) { return read_connection(db, id); };
-        auto connection = co_await catalog_task(database_path_, "read discovery settings", Access::Read, read);
+        auto connection = co_await database_task(database_path_, "read discovery settings", Access::Read, read);
         const ExecutionId execution{QUuid::createUuid()};
         emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionStarted{execution, std::nullopt}});
         try {
-            auto snapshot = co_await catalog::discover_openai(connection.config, connection.secret, cancellation);
+            auto snapshot = co_await discover(connection.config, connection.secret, cancellation);
             const auto replace = [id, cancellation, connection = std::move(connection),
                                   snapshot = std::move(snapshot)](Database &db) {
                 if (cancellation.stop_requested())
                     throw std::runtime_error{"Model refresh cancelled."};
                 const auto current = read_connection(db, id);
-                if (catalog::model_list_url(current.config) != catalog::model_list_url(connection.config) ||
+                if (inference::openai::model_list_url(current.config) != inference::openai::model_list_url(connection.config) ||
                     current.secret != connection.secret)
                     throw std::runtime_error{"Provider connection settings changed during refresh."};
                 replace_snapshot(db, id, snapshot);
                 if (cancellation.stop_requested())
                     throw std::runtime_error{"Model refresh cancelled."};
             };
-            co_await catalog_task(database_path_, "merge discovered models", Access::Write, replace);
+            co_await database_task(database_path_, "merge discovered models", Access::Write, replace);
         } catch (const std::exception &error) {
             const auto outcome = cancellation.stop_requested() ? Outcome::Cancelled : Outcome::Failed;
             emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionFinished{
@@ -568,7 +428,7 @@ private:
             if (snapshot)
                 replace_snapshot(db, config.id, *snapshot);
         };
-        co_await catalog_task(database_path_, "add provider", Access::Write, insert);
+        co_await database_task(database_path_, "add provider", Access::Write, insert);
         provider_changed(id);
         if (has_models)
             model_changed(id);
@@ -581,7 +441,7 @@ private:
         const auto save = [config = std::move(config), replace](Database &db) {
             write_model(db, config, replace);
         };
-        co_await catalog_task(database_path_, "save model", Access::Write, save);
+        co_await database_task(database_path_, "save model", Access::Write, save);
         model_changed(id.provider, id);
     }
 
@@ -601,6 +461,31 @@ private:
 };
 
 } // namespace
+
+QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelId model)
+{
+    catalog::validate(model);
+    const auto load = [model](Database &db) {
+        auto provider = db.prepare(R"sql(
+            SELECT p.id, p.type, p.name, p.enabled, p.deployment, p.endpoint, p.discovery_enabled,
+                   p.options, p.defaults, c.secret
+            FROM provider_config AS p LEFT JOIN provider_credential AS c ON c.provider_id = p.id
+            WHERE p.id = ? AND p.enabled = 1
+        )sql", uuid(model.provider));
+        if (!provider.next())
+            throw std::invalid_argument{"The inference provider is unavailable."};
+        auto selected = db.prepare(R"sql(
+            SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor
+            FROM model_config AS m LEFT JOIN model_discovery AS d USING (provider_id, model_id)
+            WHERE m.provider_id = ? AND m.model_id = ? AND m.enabled = 1
+                AND (m.manual = 1 OR d.model_id IS NOT NULL)
+        )sql", uuid(model.provider), model.model);
+        if (!selected.next())
+            throw std::invalid_argument{"The inference model is unavailable."};
+        return InferenceTarget{read_provider(provider), read_record(selected), read_secret(provider)};
+    };
+    co_return co_await database_task(database_path, "resolve inference model", Access::Read, load);
+}
 
 std::unique_ptr<IModelService> make_model_service(QString database_path, IEventSource &events)
 {

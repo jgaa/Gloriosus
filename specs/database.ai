@@ -1,6 +1,6 @@
 # Gloriosus database changes — agent specification
 # Companion: architecture.ai. Scope: provider/model configuration and inference accounting.
-# Provider/model configuration uses schema v3. Inference accounting remains specified below.
+# Provider/model configuration uses schema v3. Inference accounting uses schema v4.
 
 [migrations]
 MUST use existing profile data/gloriosus.sqlite3 and storage worker.

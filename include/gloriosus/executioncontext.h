@@ -10,7 +10,8 @@ namespace gloriosus {
 
 /** @brief Backend-local execution control, never a frontend/RPC payload.
  *  Authorization is enforced by backend services using the execution ID;
- *  callers must not be able to grant themselves permissions.
+ *  callers must not be able to grant themselves permissions. The stop token
+ *  and deadline can narrow the execution lifetime established by the backend.
  */
 struct ExecutionContext {
     ExecutionId id;

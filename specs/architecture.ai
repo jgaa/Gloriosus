@@ -101,6 +101,14 @@ MUST leave GPU resource scheduling to llama-server; no independent scheduler.
 MAY add model leases when managed lifecycle requires them.
 DEFER other providers, automatic node scheduling, model repository browsing/downloads.
 
+[execution_registry]
+MUST backend-local, in-memory registry own execution lifecycle and authorization. Only trusted backend components register and retire executions.
+MUST reject unknown, expired, cancelled or retired execution IDs. ExecutionContext identifies an execution; its cancellation and deadline may narrow registry state.
+MUST authorized policy remain immutable: permitted model IDs, storage policy, permitted external destinations, budgets, purpose, optional conversation ID, and applicable task and conversation defaults.
+MUST keep cancellation and runtime consumption separate from policy. Milestone 3 bounds attempts, reserved output tokens, request/response bytes, inactivity, and elapsed time.
+MUST reserve one attempt and its output allowance at dispatch. Do not recover allowance from untrusted usage reports. Enforce the reply byte budget independently of the provider's token limit.
+MUST use one in-flight invocation per execution initially. Await work and terminal accounting before tearing down dependencies.
+
 [content_and_inference]
 MUST native ordered typed message content, not text-only or vendor-specific JSON.
 MUST represent text, image, audio, video, document, transcript, vector, structured result, tool call/result and reasoning.
@@ -150,7 +158,10 @@ MUST enforce deterministic authorization at actual inference, tool, storage and 
 MUST validate external data structurally, even for models configured as trusted; trust flags do not grant authority.
 MUST execution context carry identity, permissions, cancellation, deadline and budgets as needed.
 MUST child execution authority <= parent authority.
-MUST private local mode deny external transfer/network tools by default; cloud mode requires authorized endpoints and payloads.
+MUST authorize ordinary inference to enabled providers explicitly configured as private server infrastructure, including localhost and LAN. This requires neither provider credentials nor an extra execution endpoint grant.
+MUST deny external inference without an exact HTTPS inference URL authorized by trusted backend execution policy. The destination grant is independent of the execution's storage policy.
+MUST reload and revalidate the selected model and provider deployment, endpoint and path for every dispatch. An external destination grant is scoped to the authorized URL and does not transfer to a changed URL.
+MUST omit authentication headers for Generic OpenAI-compatible requests when credentials are absent.
 MUST check attachments, provider-native tools and final transmitted payload; retries/fallback must not bypass policy.
 MUST authorize canonical request and final encoded HTTP request through common controlled transport; validate destination, headers, redirects and credential scope before sending.
 MUST inject credentials only after validation; no provider extension may bypass protected fields.
@@ -182,13 +193,13 @@ MUST centralize accounting in inference service; adapters normalize and emit sta
 MUST persist eligible records in SQLite indexed by provider ID, native model ID and timestamp, independent of conversation history.
 MUST preserve unknown vs zero, exact reported decimal costs and currency; never calculate monetary cost from token usage.
 MUST expose incomplete cost coverage and aggregate by currency only.
-MUST keep temporary and memory-only statistics in RAM; no private content or raw provider payload in accounting.
+MUST keep temporary and memory-only statistics in a bounded in-memory history scoped to the open backend profile; no private content or raw provider payload in accounting.
 DEFER pricing catalogs, dashboards and billing reconciliation.
 
 [implementation_order]
-1. QCoro; shared content types; direct service contracts; typed events.
-2. Provider configuration, model registry, manual overrides and optional discovery.
-3. Common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence.
+v 1. QCoro; shared content types; direct service contracts; typed events.
+v 2. Provider configuration, model registry, manual overrides and optional discovery.
+v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 4. Streaming chat, reasoning display, cancellation.
 5. SQLite conversation history, temporary/private conversations.
 6. Local Whisper dictation and timestamped transcription.

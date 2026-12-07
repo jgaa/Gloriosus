@@ -64,6 +64,37 @@ constexpr std::array migrations{
                 REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE inference_statistics (
+            id TEXT PRIMARY KEY NOT NULL,
+            execution_id TEXT NOT NULL,
+            conversation_id TEXT,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            purpose TEXT,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER CHECK(duration_ms >= 0),
+            first_token_ms INTEGER CHECK(first_token_ms >= 0),
+            input_tokens INTEGER CHECK(input_tokens >= 0),
+            output_tokens INTEGER CHECK(output_tokens >= 0),
+            total_tokens INTEGER CHECK(total_tokens >= 0),
+            reasoning_tokens INTEGER CHECK(reasoning_tokens >= 0),
+            cached_input_tokens INTEGER CHECK(cached_input_tokens >= 0),
+            cache_write_tokens INTEGER CHECK(cache_write_tokens >= 0),
+            cost_amount TEXT,
+            cost_currency TEXT,
+            prompt_processing_ms INTEGER CHECK(prompt_processing_ms >= 0),
+            generation_ms INTEGER CHECK(generation_ms >= 0),
+            prompt_tokens_per_second REAL CHECK(prompt_tokens_per_second >= 0),
+            generation_tokens_per_second REAL CHECK(generation_tokens_per_second >= 0),
+            outcome INTEGER NOT NULL CHECK(outcome IN (0,1,2)),
+            metadata TEXT,
+            CHECK((cost_amount IS NULL) = (cost_currency IS NULL))
+        ) STRICT;
+        CREATE INDEX idx_inference_stats_model ON inference_statistics(provider_id, model_id, started_at);
+        CREATE INDEX idx_inference_stats_time ON inference_statistics(started_at);
+        CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id);
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

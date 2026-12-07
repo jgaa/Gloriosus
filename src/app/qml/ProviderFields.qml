@@ -139,7 +139,7 @@ ColumnLayout {
             id: deployment
             Layout.fillWidth: true
             Accessible.name: qsTr("Deployment")
-            model: [qsTr("Local server"), qsTr("Remote or LAN server"), qsTr("Cloud server")]
+            model: [qsTr("Private server (localhost or LAN)"), qsTr("External server"), qsTr("Cloud server")]
         }
 
         CheckBox {

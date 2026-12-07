@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 3;
+    constexpr int latest_version = 4;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -113,10 +113,16 @@ int main(int argc, char **argv)
         std::cerr << "Migration did not roll back and retry cleanly\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE model_discovery; UPDATE config SET value=2 WHERE key='schema_version'") ||
+    if (!run_sql(retry_path, "DROP TABLE inference_statistics; DROP TABLE model_discovery; UPDATE config SET value=2 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT descriptor FROM model_discovery")) {
         std::cerr << "Version 2 did not upgrade to the discovery schema\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, "DROP TABLE inference_statistics; UPDATE config SET value=3 WHERE key='schema_version'") ||
+        !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, "SELECT outcome, cost_amount FROM inference_statistics")) {
+        std::cerr << "Version 3 did not upgrade to the inference statistics schema\n";
         return 1;
     }
     return 0;
