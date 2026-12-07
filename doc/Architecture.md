@@ -149,6 +149,14 @@ Model identity combines provider instance ID and provider-specific model ID. A p
 
 Keep provider-specific options and metadata available through validated extensions. Normalize reasoning controls (effort, budget or toggle) where appropriate without assuming all providers implement identical controls. Do not silently drop requested capabilities or substitute a different model.
 
+### Provider selection and configuration
+
+The Add Provider dialog lists supported implementation types. The first implementation is **Generic OpenAI** (OpenAI-compatible), allowing a user to connect to an existing llama.cpp server. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events.
+
+A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
+
+The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`. Each interface has its own header. Shared values are separate from implementation-local execution controls. The event source is a Qt signal emitter; its implementation target must arrange MOC processing when it is first used.
+
 ### Phase 1 inference backends
 
 | Backend | Scope |

@@ -61,6 +61,11 @@ DEFER event sourcing, replay logs, revision synchronization and reconnect protoc
 MUST own native inference and content representation; isolate wire formats in adapters.
 MUST model identity = provider instance ID + provider-specific model ID.
 MUST allow multiple configured instances of same protocol.
+MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
+MUST first implementation type Generic OpenAI (OpenAI-compatible); allow multiple named instances with distinct IDs, endpoints and credentials.
+MUST main model picker only show models from enabled configured instances; never advertise unconfigured provider types there.
+MUST credentials write-only through configuration API; no plaintext in queries/events.
+FUTURE embedded llama.cpp is another provider adapter, potentially implemented in a dedicated library; no stable plugin ABI or general plugin framework required now.
 MUST separate modality, operation, feature, protocol and deployment.
 MUST describe supported operations with input/output modalities, combinations, features, constraints and typed parameters.
 MUST capabilities reflect actual deployment; unknown != supported.
@@ -155,6 +160,8 @@ MUST obey agents.md build and test-entry-point maintenance requirements.
 [source_layout]
 MUST keep the desktop application, QML, and its CMake target in src/app.
 MUST place shared headers in include/gloriosus and implementation headers beside their sources.
+MUST namespace gloriosus; one interface per header; scope interface-specific enums locally; common enums in gloriosus.h.
+MUST document public contracts with Doxygen comments.
 SHOULD introduce libraries incrementally in separate src subdirectories with module-local CMake targets.
 SHOULD backend subcomponents as needed: conversation, agent, inference, media, security, storage, tools.
 SHOULD inference adapters separate: openai, anthropic, openai-compatible, whisper.
