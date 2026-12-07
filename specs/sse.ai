@@ -1,0 +1,65 @@
+# Gloriosus SSE parser — agent specification
+# Status: agreed design; implementation deferred until required by inference.
+# Normative framing reference: https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream
+# Also obey architecture.ai and ../agents.md.
+
+[scope]
+MUST use Qt Network (Qt 6.8+) and QCoro for HTTP transport; no new SSE dependency.
+MUST implement a small native C++ incremental SSE framing parser using Qt Core byte containers.
+MUST keep parser synchronous, deterministic, transport-independent and independently testable.
+SHOULD locate implementation under src/backend/inference/http/; not a public API.
+MUST NOT implement HTTP, reconnection, timers, JSON parsing, provider semantics or tool execution in parser.
+MUST NOT interpret [DONE] or other provider-specific sentinel values.
+MUST NOT automatically reconnect or replay inference requests; retry is an explicit higher-level decision subject to authorization and accounting.
+
+[framing]
+MUST accept arbitrary byte fragmentation, including split UTF-8 code points, BOM and CRLF.
+MUST decode UTF-8 according to the SSE standard; ignore one leading UTF-8 BOM only.
+MUST recognize CR, LF and CRLF as line terminators, without treating split CRLF as two lines.
+MUST ignore comment lines beginning with ':' and unknown field names.
+MUST split fields at the first colon; remove at most one leading ASCII space from the value.
+MUST treat a line without a colon as a field name with an empty value.
+MUST accumulate data fields in order with LF separators; remove the final appended LF on dispatch.
+MUST dispatch only at a blank line and only if at least one data field was received (empty data is a valid event).
+MUST support event field; default event type is 'message'; reset event type and data after dispatch processing, including blank lines without data.
+MUST support id field; ignore values containing NUL; preserve last event ID across events, including empty ID reset.
+MUST recognize retry field only for ASCII decimal digits; handle overflow safely; no automatic reconnect or timer behavior.
+MUST discard incomplete, undispatched event at EOF; EOF is not an implicit blank line.
+MUST leave detection of truncated provider responses and missing terminal markers to provider decoder.
+
+[interface]
+SHOULD expose a small parser with feed(QByteArrayView), finish() and reset(), or equivalent.
+SHOULD return completed events containing event type, UTF-8 data and last event ID; retry metadata need not be exposed until a consumer exists.
+MUST define ownership/lifetime of returned bytes; no dangling views into mutable buffers.
+MUST distinguish normal EOF from parser failure; finish/reset semantics must be documented.
+MUST emit events in wire order regardless of fragmentation.
+MUST enter a defined failed state on limit violation; require reset before reuse.
+MUST avoid emitting a partial event on failure; document handling of already completed events in the same feed.
+
+[resource_limits]
+MUST enforce explicit finite limits on line size, accumulated event size, retained ID/type, input chunk size and output batch size.
+MUST check limits before allocation/append where practical; guard integer arithmetic and avoid quadratic concatenation.
+MUST bound retained state even for endless comments, unknown fields or events without blank lines.
+MUST reject oversized input/events with sanitized errors; do not silently truncate or resynchronize.
+MUST treat all incoming bytes as untrusted; no raw payload in ordinary logs.
+SHOULD use configurable limits with conservative defaults appropriate for model streams; no unbounded default.
+
+[transport_integration]
+MUST use QNetworkAccessManager/QNetworkReply via controlled HTTP transport.
+MUST validate HTTP status and expected content type before feeding SSE; provider-specific exceptions must be explicit.
+MUST read bounded chunks incrementally, not readAll on an unbounded stream.
+MUST await IInferenceEventSink for backpressure; limit Qt reply buffering and application buffers independently.
+MUST handle readyRead, finished, errors and cancellation without missed wakeups or hanging on EOF.
+MUST enforce inactivity timeout and independent overall deadline; abort reply on owning Qt thread and ensure cleanup.
+MUST preserve valid completed events before EOF; provider decoder decides whether termination was successful.
+MUST keep HTTP authorization, TLS, redirects, credentials and provider-specific terminal/error events outside parser.
+
+[tests]
+MUST unit-test framing independent of network and JSON.
+MUST test whole input, every single split position and byte-at-a-time feeds with identical results.
+MUST cover BOM, split UTF-8, invalid UTF-8 replacement, CR/LF/CRLF, comments, unknown fields, first colon, whitespace, empty/multiline data, default/custom event types, ID persistence/reset/NUL and retry digits/overflow.
+MUST cover blank lines without data, EOF without delimiter, multiple events per chunk, reset and failure recovery.
+MUST test each resource limit at boundary and above, including endless partial lines and multiline events.
+SHOULD fuzz arbitrary bytes and fragmentation with bounded allocations.
+MUST integration-test transport cancellation, deadline, premature disconnect, slow consumer/backpressure and provider termination separately.
+MUST register tests with CTest and maintain tests/run-all-tests.sh per agents.md.
