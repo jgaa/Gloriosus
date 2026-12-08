@@ -5,7 +5,11 @@
 #include "../models/catalog_values.h"
 #include "../models/model_service.h"
 
+#include <gloriosus/logging.h>
+
 #include <QDateTime>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QTimer>
 
 #include <algorithm>
@@ -19,6 +23,62 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 using Milliseconds = std::chrono::milliseconds;
+using Deadline = std::optional<Clock::time_point>;
+
+bool expired(Deadline deadline)
+{
+    return deadline && Clock::now() >= *deadline;
+}
+
+quint64 estimated_message_tokens(const Message &message)
+{
+    quint64 tokens = 8; // Message framing and role.
+    for (const auto &part : message.content) {
+        const auto *text = std::get_if<TextContent>(&part);
+        if (!text)
+            throw std::invalid_argument{"The chat context budget currently applies to text messages."};
+        tokens += (text->text.toUtf8().size() + 2) / 3;
+    }
+    return tokens;
+}
+
+void apply_chat_context(InferenceRequest &request, const InferenceTarget &target, quint64 context, bool explicit_output)
+{
+    quint64 input_limit = context;
+    const auto constrain = [&](const ModelDescriptor &model) {
+        context = std::min(context, model.contextTokens.value_or(context));
+        context = std::min(context, model.context_budget.value_or(context));
+        input_limit = std::min(input_limit, model.max_input_tokens.value_or(input_limit));
+    };
+    constrain(target.model.effective);
+    if (target.model.discovered)
+        constrain(*target.model.discovered);
+
+    auto &messages = request.messages;
+    const auto history_begin = !messages.empty() && messages.front().role == Message::Role::System ? 1u : 0u;
+    if (messages.size() <= history_begin)
+        throw std::invalid_argument{"A chat request has no user message."};
+    quint64 input = 4 + estimated_message_tokens(messages.back());
+    if (history_begin)
+        input += estimated_message_tokens(messages.front());
+    if (input >= context || input > input_limit)
+        throw std::invalid_argument{"The root prompt and new message exceed the estimated chat context budget."};
+
+    auto &output = *request.options.max_output_tokens;
+    output = std::min(output, context - input);
+    if (!explicit_output)
+        output = std::min(output, std::max<quint64>(1, context / 2));
+    input_limit = std::min(input_limit, context - output);
+    auto history = messages.size() - 1;
+    while (history >= history_begin + 2) {
+        const auto pair = estimated_message_tokens(messages[history - 2]) + estimated_message_tokens(messages[history - 1]);
+        if (pair > input_limit - input)
+            break;
+        input += pair;
+        history -= 2;
+    }
+    messages.erase(messages.begin() + history_begin, messages.begin() + history);
+}
 
 void merge_options(InferenceOptions &current, const InferenceOptions &next)
 {
@@ -87,17 +147,7 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
         check_feature(Feature::StreamingOutput, merged.streaming.value_or(false));
         check_feature(Feature::ToolCalling, !request.tools.empty());
         check_feature(Feature::Reasoning, merged.reasoning.has_value());
-        const auto text = Modality::Text;
-        if (!operation->combinations.empty() && std::ranges::none_of(operation->combinations, [&](const auto &mode) {
-            const bool text_input = std::ranges::find(mode.requiredInput, text) != mode.requiredInput.end() ||
-                std::ranges::find(mode.optionalInput, text) != mode.optionalInput.end();
-            const bool requires_other = std::ranges::any_of(mode.requiredInput, [text](Modality input) {
-                return input != text;
-            });
-            const bool text_output = mode.output.empty() || std::ranges::find(mode.output, text) != mode.output.end();
-            return !requires_other && text_output && (text_input ||
-                (mode.requiredInput.empty() && mode.optionalInput.empty()));
-        }))
+        if (!accepts_text_exchange(*operation))
             throw std::invalid_argument{"The model does not expose text input and output together."};
     }
     request.options = std::move(merged);
@@ -105,8 +155,10 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
 
 class AccountingSink final : public IInferenceEventSink {
 public:
-    AccountingSink(IInferenceEventSink &sink, Attempt &attempt, quint64 output_limit, Clock::time_point deadline)
-        : sink_{sink}, attempt_{attempt}, output_limit_{output_limit}, deadline_{deadline} {}
+    AccountingSink(IInferenceEventSink &sink, Attempt &attempt, quint64 output_limit, Deadline deadline,
+                   const SessionLog &session_log, bool streaming)
+        : sink_{sink}, attempt_{attempt}, output_limit_{output_limit}, deadline_{deadline},
+          session_log_{session_log}, streaming_{streaming} {}
 
     void start()
     {
@@ -146,9 +198,19 @@ public:
                     std::holds_alternative<InferenceEvent::ToolDelta>(event.payload) ||
                     std::holds_alternative<Content>(event.payload))) {
             statistics.time_to_first_token = elapsed();
+            LFLOG_TRACE << "Inference " << attempt_.id.value.toString(QUuid::WithoutBraces).toStdString()
+                        << " received first output after " << statistics.time_to_first_token->count() << " ms";
         }
-        if (cancellation.stop_requested() || Clock::now() >= deadline_)
+        if (cancellation.stop_requested() || expired(deadline_))
             throw std::runtime_error{"Inference was interrupted."};
+        const auto *delta = std::get_if<InferenceEvent::ReasoningDelta>(&event.payload);
+        const auto *content = !streaming_ ? std::get_if<Content>(&event.payload) : nullptr;
+        const auto *final_reasoning = content ? std::get_if<ReasoningContent>(content) : nullptr;
+        if ((delta || final_reasoning) && session_log_.tracePrivateData()) {
+            const auto &text = delta ? delta->text : final_reasoning->text;
+            session_log_.trace(QStringLiteral("Inference %1 reasoning").arg(attempt_.id.value.toString(QUuid::WithoutBraces)),
+                QString::fromUtf8(QJsonDocument(QJsonArray{text}).toJson(QJsonDocument::Compact)));
+        }
         co_await sink_.publish(std::move(event), cancellation);
     }
 
@@ -158,14 +220,17 @@ private:
     IInferenceEventSink &sink_;
     Attempt &attempt_;
     quint64 output_limit_;
-    Clock::time_point deadline_;
+    Deadline deadline_;
+    const SessionLog &session_log_;
+    bool streaming_;
     std::optional<Clock::time_point> start_;
 };
 
 class Service final : public IInferenceService {
 public:
-    Service(QString database_path, execution::Registry &registry, Accounting &accounting)
-        : database_path_{std::move(database_path)}, registry_{registry}, accounting_{accounting} {}
+    Service(QString database_path, execution::Registry &registry, Accounting &accounting, SessionLog session_log)
+        : database_path_{std::move(database_path)}, registry_{registry}, accounting_{accounting},
+          session_log_{std::move(session_log)} {}
 
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &events, ExecutionContext context) override
@@ -174,14 +239,16 @@ public:
             throw std::invalid_argument{"Invalid inference invocation ID."};
         auto lease = registry_.acquire(context.id, request.model);
         const auto &policy = lease.policy();
-        const auto deadline = std::min(lease.deadline(), context.deadline.value_or(lease.deadline()));
+        auto deadline = lease.deadline();
+        if (context.deadline && (!deadline || *context.deadline < *deadline))
+            deadline = context.deadline;
         const auto registry_stop = lease.cancellation();
         std::stop_source linked;
         const auto stop = [&linked] { linked.request_stop(); };
         const std::stop_callback registry_callback{registry_stop, stop};
         const std::stop_callback caller_callback{context.cancellation, stop};
         const auto stopped = [&] {
-            return linked.stop_requested() || Clock::now() >= deadline;
+            return linked.stop_requested() || expired(deadline);
         };
         if (stopped())
             throw std::runtime_error{"Inference was interrupted before dispatch."};
@@ -189,25 +256,39 @@ public:
         timer.setSingleShot(true);
         timer.setTimerType(Qt::PreciseTimer);
         QObject::connect(&timer, &QTimer::timeout, &timer, stop);
-        timer.start(std::max(Milliseconds::zero(), std::chrono::ceil<Milliseconds>(deadline - Clock::now())));
+        if (deadline)
+            timer.start(std::max(Milliseconds::zero(), std::chrono::ceil<Milliseconds>(*deadline - Clock::now())));
 
         // Resolve current settings once per actual request, including the
         // destination's classification and credentials. No caller-supplied URL.
         auto target = co_await load_inference_target(database_path_, request.model);
         if (stopped())
             throw std::runtime_error{"Inference was interrupted before dispatch."};
+        const bool explicit_output = request.options.max_output_tokens || policy.conversation_defaults.max_output_tokens;
         constrain_request(request, target, lease);
+        if (policy.purpose == execution::Purpose::Chat && policy.chat_context_tokens)
+            apply_chat_context(request, target, *policy.chat_context_tokens, explicit_output);
+        const auto streaming = request.options.streaming.value_or(false);
+        LFLOG_TRACE << "Inference " << id.value.toString(QUuid::WithoutBraces).toStdString()
+                    << " resolved provider type=" << target.provider.type.toStdString()
+                    << ", private deployment=" << (target.provider.deployment == ProviderConfig::Deployment::LocalServer)
+                    << ", streaming=" << request.options.streaming.value_or(false);
 
         Attempt attempt{id, context.id, request.model, policy.purpose, policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
-        AccountingSink sink(events, attempt, output_tokens, deadline);
+        AccountingSink sink(events, attempt, output_tokens, deadline, session_log_, streaming);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,
             policy.budget.inactivity,
-            [&] {
+            [&](const QByteArray &body) {
                 if (stopped())
                     throw std::runtime_error{"Inference was interrupted before dispatch."};
                 lease.charge(id, output_tokens);
                 sink.start();
+                LFLOG_DEBUG << "Dispatching inference " << id.value.toString(QUuid::WithoutBraces).toStdString()
+                            << " with " << output_tokens << " reserved output tokens";
+                if (session_log_.tracePrivateData())
+                    session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),
+                                       QString::fromUtf8(body));
             }};
         if (target.provider.type != QLatin1String(catalog::openai_compatible))
             throw std::invalid_argument{"The selected inference protocol is unavailable."};
@@ -248,14 +329,15 @@ private:
     QString database_path_;
     execution::Registry &registry_;
     Accounting &accounting_;
+    SessionLog session_log_;
 };
 
 } // namespace
 
 std::unique_ptr<IInferenceService> make_service(QString database_path, execution::Registry &registry,
-                                                Accounting &accounting)
+                                                Accounting &accounting, SessionLog session_log)
 {
-    return std::make_unique<Service>(std::move(database_path), registry, accounting);
+    return std::make_unique<Service>(std::move(database_path), registry, accounting, std::move(session_log));
 }
 
 } // namespace gloriosus::inference

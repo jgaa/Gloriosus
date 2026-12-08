@@ -29,6 +29,6 @@ using Consumer = std::function<QCoro::Task<void>(QByteArray)>;
  *  Called on an event-loop thread. Cancellation actively aborts the owned reply.
  */
 QCoro::Task<void> post(Request request, std::stop_token cancellation,
-                       const std::function<void()> &before_post, const Consumer &consume);
+                       const std::function<void(const QByteArray &)> &before_post, const Consumer &consume);
 
 } // namespace gloriosus::inference::http

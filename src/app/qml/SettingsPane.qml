@@ -30,6 +30,7 @@ Pane {
     readonly property var sections: [
         { heading: qsTr("Preferences"), pages: [
             { id: "general", icon: "settings", name: qsTr("General") },
+            { id: "inference", icon: "models", name: qsTr("Inference") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
@@ -62,6 +63,16 @@ Pane {
         property string fileLevel: "off"
         property string filePath: "run.log"
         property string internalLevel: pane.defaultInternalLevel
+    }
+
+    Settings {
+        id: inference
+        location: pane.preferencesUrl
+        category: "inference"
+        property int httpTimeoutSeconds: 300
+        property int answerTimeoutSeconds: 0
+        property bool logPrivateData: false
+        property bool logPrivateDataToFile: false
     }
 
     component LogLevelBox: ComboBox {
@@ -206,10 +217,91 @@ Pane {
                         Loader {
                             width: card.availableWidth
                             sourceComponent: pane.section === "logging" ? loggingPage
+                                : pane.section === "inference" ? inferencePage
                                 : pane.section === "appearance" ? appearancePage : emptyPage
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Component {
+        id: inferencePage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("HTTP inactivity timeout (seconds)")
+                wrapMode: Text.Wrap
+            }
+
+            SpinBox {
+                objectName: "httpTimeoutSeconds"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("HTTP inactivity timeout in seconds")
+                editable: true
+                from: 1
+                to: 3600
+                value: inference.httpTimeoutSeconds
+                onValueModified: {
+                    inference.httpTimeoutSeconds = value
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Overall answer timeout (seconds, 0 for no limit)")
+                wrapMode: Text.Wrap
+            }
+
+            SpinBox {
+                objectName: "answerTimeoutSeconds"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Overall answer timeout in seconds")
+                editable: true
+                from: 0
+                to: 3600
+                value: inference.answerTimeoutSeconds
+                onValueModified: {
+                    inference.answerTimeoutSeconds = value
+                    inference.sync()
+                }
+            }
+
+            CheckBox {
+                objectName: "logPrivateData"
+                text: qsTr("Log private data in app")
+                checked: inference.logPrivateData
+                onToggled: {
+                    inference.logPrivateData = checked
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Set the in-app log level to Trace to see outbound inference data and incoming reasoning in the Log view.")
+                wrapMode: Text.Wrap
+            }
+
+            CheckBox {
+                objectName: "logPrivateDataToFile"
+                text: qsTr("Log private data to file")
+                checked: inference.logPrivateDataToFile
+                onToggled: {
+                    inference.logPrivateDataToFile = checked
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("For development and testing. Enable a log file in Logging or with --log-file. Trace can record prompts, chat history and model reasoning. Debug includes chat names, usage and reported costs. Anyone with access to the file can read it. Turning this off stops new entries. Existing entries stay on disk.")
+                wrapMode: Text.Wrap
             }
         }
     }

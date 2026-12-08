@@ -12,9 +12,11 @@ qt_add_qml_module(gloriosus-ui
     URI Gloriosus
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
-    SOURCES qmltypes.h
+    SOURCES qmltypes.h chatmarkdown.cpp
     QML_FILES
         qml/Main.qml
+        qml/ChatPane.qml
+        qml/ChatSettingsDialog.qml
         qml/NavigationButton.qml
         qml/RoundedToolTip.qml
         qml/FeaturePane.qml

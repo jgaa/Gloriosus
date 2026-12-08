@@ -6,6 +6,7 @@
 
 #include <qcoro/core/qcorosignal.h>
 #include <QCoreApplication>
+#include <QFile>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QTcpServer>
@@ -13,9 +14,11 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <sstream>
 
 namespace {
 
@@ -153,7 +156,23 @@ QCoro::Task<void> check_inference(QString path)
 
     execution::Registry registry;
     inference::Accounting accounting(path);
-    auto service = inference::make_service(path, registry, accounting);
+    std::ostringstream private_trace;
+    logfault::StreamHandler trace_handler{private_trace, logfault::LogLevel::TRACE};
+    const auto trace_path = path + QStringLiteral(".trace");
+    std::ofstream trace_file{QFile::encodeName(trace_path).constData()};
+    expect(trace_file.good(), "Cannot open the fixture's private log file.");
+    logfault::StreamHandler trace_file_handler{trace_file, logfault::LogLevel::TRACE};
+    bool trace_private = false;
+    bool trace_to_file = false;
+    const inference::SessionLog session_log{&trace_handler, [&] { return trace_private; },
+        &trace_file_handler, [&] { return trace_to_file; }};
+    const auto read_file_trace = [&] {
+        trace_file.flush();
+        QFile log{trace_path};
+        expect(log.open(QIODevice::ReadOnly), "Cannot read the fixture's private log file.");
+        return log.readAll();
+    };
+    auto service = inference::make_service(path, registry, accounting, session_log);
     execution::Policy policy;
     policy.models = {first.id, second.id};
     policy.storage = StoragePolicy::Persistent;
@@ -306,7 +325,48 @@ QCoro::Task<void> check_inference(QString path)
                return content && std::holds_alternative<ToolCallContent>(*content);
            }), "An unfinished tool call was published as complete.");
 
+    expect(private_trace.str().empty(), "Private inference content was traced without opt-in.");
+    trace_private = true;
+    auto bounded_policy = policy;
+    bounded_policy.storage = StoragePolicy::MemoryOnly;
+    bounded_policy.budget.duration = std::nullopt;
+    bounded_policy.chat_context_tokens = 128;
+    const auto bounded = registry.registerExecution(bounded_policy);
+    auto bounded_request = make_request(first.id, true);
+    bounded_request.messages.insert(bounded_request.messages.begin(), {
+        {{}, Message::Role::System, {TextContent{QStringLiteral("root prompt")}}},
+        {{}, Message::Role::User, {TextContent{QString(500, u'o')}}},
+        {{}, Message::Role::Assistant, {TextContent{QStringLiteral("old answer")}}},
+        {{}, Message::Role::User, {TextContent{QStringLiteral("recent user")}}},
+        {{}, Message::Role::Assistant, {TextContent{QStringLiteral("recent answer")}}}
+    });
+    moved.on_request = [&](QTcpSocket &socket) { send(socket, stream, true); };
+    const ExecutionContext bounded_context{bounded, {}, {}};
+    co_await service->infer(next_id(), bounded_request, sink, bounded_context);
+    const auto traced = private_trace.str();
+    expect(traced.find("outbound JSON") != std::string::npos && traced.find("root prompt") != std::string::npos &&
+        traced.find("recent answer") != std::string::npos && traced.find("old answer") == std::string::npos &&
+        traced.find("reasoning [offset 0]: [\"think\"]") != std::string::npos &&
+        traced.find("fixture-key") == std::string::npos,
+        "The context budget or private inference trace did not match the authorized outbound request.");
+    expect(read_file_trace().isEmpty(), "In-app private tracing also wrote to disk.");
+    trace_private = false;
+    trace_to_file = true;
+    co_await service->infer(next_id(), bounded_request, sink, bounded_context);
+    expect(private_trace.str() == traced, "File opt-in also enabled in-app private tracing.");
+    session_log.write(logfault::LogLevel::DEBUGGING, QStringLiteral("Fixture completion summary"));
+    const auto traced_file = read_file_trace();
+    expect(traced_file.contains("outbound JSON") && traced_file.contains("root prompt") &&
+        traced_file.contains("reasoning [offset 0]: [\"think\"]") &&
+        traced_file.contains("Fixture completion summary") && !traced_file.contains("fixture-key"),
+        "File opt-in did not record private diagnostics or included credentials.");
+    trace_to_file = false;
+    co_await service->infer(next_id(), bounded_request, sink, bounded_context);
+    expect(read_file_trace() == traced_file, "Turning off private file logging did not stop new entries.");
+    registry.retire(bounded);
+
     // Inactivity is enforced separately from the invocation deadline.
+    policy.budget.duration = std::nullopt;
     policy.budget.inactivity = 40ms;
     const auto idle = registry.registerExecution(policy);
     const ExecutionContext idle_context{idle, {}, {}};

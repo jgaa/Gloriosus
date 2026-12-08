@@ -3,7 +3,18 @@
 #include "content.h"
 #include "inferenceoptions.h"
 
+#include <chrono>
+
 namespace gloriosus {
+
+inline constexpr std::chrono::seconds default_http_timeout{300};
+inline constexpr std::chrono::seconds max_inference_timeout{3600};
+
+/** Missing values inherit the profile. A zero answer timeout disables the overall deadline. */
+struct InferenceTimeouts {
+    std::optional<std::chrono::seconds> http;
+    std::optional<std::chrono::seconds> answer;
+};
 
 /** @brief Backend-authorized conversation defaults. */
 struct ConversationOptions {
@@ -12,6 +23,9 @@ struct ConversationOptions {
     StoragePolicy storage = StoragePolicy::Persistent;
     bool allowExternalTransfer = false; ///< A request, not an authorization grant.
     InferenceOptions defaults;
+    InferenceTimeouts timeouts;
+    QString root_prompt;
+    std::optional<quint64> context_tokens;
 };
 
 struct ConversationSummary {
@@ -19,9 +33,18 @@ struct ConversationSummary {
     ConversationOptions options;
 };
 
+struct ConversationExecution {
+    ExecutionId id;
+    MessageId reply;
+    std::optional<Outcome> outcome; ///< Absent while the backend owns active work.
+    bool cancellation_requested = false;
+    QString detail; ///< Safe status or diagnostic for the transcript.
+};
+
 struct Conversation {
     ConversationSummary summary;
     std::vector<Message> messages;
+    std::vector<ConversationExecution> executions;
 };
 
 /** @brief User message submission, optionally selecting a different model. */

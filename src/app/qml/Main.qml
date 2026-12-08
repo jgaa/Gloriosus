@@ -11,6 +11,7 @@ ApplicationWindow {
     required property real baseFontPointSize
     required property url preferencesUrl
     required property string qtVersion
+    required property ChatModel chatModel
     required property LogModel logModel
     required property ModelCatalog modelCatalog
     required property string defaultInternalLevel
@@ -21,13 +22,12 @@ ApplicationWindow {
     readonly property bool compact: narrow || appearance.sidebarCollapsed
     property string route: "chat"
     readonly property var featureDestinations: [
-        { route: "chat", label: qsTr("Chat"), description: qsTr("Chat with AI models. This feature is being developed.") },
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
         { route: "hub", label: qsTr("Hub"), description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.") },
         { route: "tools", label: qsTr("Tools"), description: qsTr("Manage the tools available to the agent. This feature is being developed.") }
     ]
-    readonly property var destinations: featureDestinations.concat([
+    readonly property var destinations: [{ route: "chat", label: qsTr("Chat") }].concat(featureDestinations, [
         { route: "models", label: qsTr("Models") },
         { route: "log", label: qsTr("Log") },
         { route: "settings", label: qsTr("Settings") }
@@ -287,6 +287,13 @@ ApplicationWindow {
             Layout.fillWidth: true
             Layout.fillHeight: true
             currentIndex: window.destinations.findIndex(destination => destination.route === window.route)
+
+            ChatPane {
+                objectName: "pane-chat"
+                chat: window.chatModel
+                uiScale: window.uiScale
+                onOpenModelsRequested: window.route = "models"
+            }
 
             Repeater {
                 model: window.featureDestinations

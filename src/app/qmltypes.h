@@ -1,12 +1,31 @@
 #pragma once
 
+#include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
 #include "themes.h"
 
+#include <QFont>
 #include <QtQml/qqmlregistration.h>
 
 namespace gloriosus {
+
+class ChatMarkdown : public QObject {
+    Q_OBJECT
+    QML_ELEMENT
+    QML_SINGLETON
+public:
+    using QObject::QObject;
+
+    Q_INVOKABLE QString render(const QString &source, const QFont &font) const;
+};
+
+struct ChatModelQml {
+    Q_GADGET
+    QML_FOREIGN(ChatModel)
+    QML_NAMED_ELEMENT(ChatModel)
+    QML_UNCREATABLE("The application owns the chat model")
+};
 
 struct LogModelQml {
     Q_GADGET

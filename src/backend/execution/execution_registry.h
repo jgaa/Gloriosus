@@ -15,7 +15,7 @@ namespace gloriosus::execution {
 enum class Purpose { Chat, Helper };
 
 struct Budget {
-    std::chrono::milliseconds duration{120'000};
+    std::optional<std::chrono::milliseconds> duration{std::chrono::seconds{120}};
     std::chrono::milliseconds inactivity{60'000};
     quint64 output_tokens = 4096; ///< Total output allowance, reserved at dispatch.
     qsizetype request_bytes = 256 * 1024;
@@ -30,6 +30,7 @@ struct Policy {
     Budget budget;
     InferenceOptions task_defaults;
     InferenceOptions conversation_defaults;
+    std::optional<quint64> chat_context_tokens;
     Purpose purpose = Purpose::Chat;
     std::optional<ConversationId> conversation;
 };
@@ -49,7 +50,7 @@ public:
 
         const Policy &policy() const;
         std::stop_token cancellation() const;
-        std::chrono::steady_clock::time_point deadline() const;
+        std::optional<std::chrono::steady_clock::time_point> deadline() const;
         quint64 remainingOutputTokens() const;
 
         /** @brief Reserve one attempt and its output allowance immediately before dispatch.
@@ -71,7 +72,7 @@ public:
 private:
     struct State {
         const Policy policy;
-        const std::chrono::steady_clock::time_point deadline;
+        const std::optional<std::chrono::steady_clock::time_point> deadline;
         std::stop_source stop{};
         QSet<QUuid> attempts{};
         quint64 remaining_tokens = policy.budget.output_tokens;

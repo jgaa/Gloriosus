@@ -34,7 +34,7 @@ MUST normalize token totals without double-counting reasoning/cache subsets; pre
 MUST collect cumulative streaming statistics in memory, merge supplied fields, finalize once; duplicate delivery of same invocation must not create another row.
 MUST record eligible terminal rows via storage worker even when original task cancellation has fired; use bounded backend-owned cleanup, not detached work.
 MUST report sanitized storage failure without replaying inference.
-MUST persist only Persistent executions; Temporary and MemoryOnly statistics remain in RAM, including metadata and IDs.
+MUST persist accounting records only for Persistent executions. Temporary and MemoryOnly accounting records remain in RAM, including metadata and IDs. The explicit private file logging opt-in is a separate diagnostics path.
 MUST no prompts, responses, raw provider payloads, credentials, endpoints, arbitrary labels or sensitive diagnostic strings in accounting rows.
 MUST respect explicit deletion and privacy policies; ordinary provider/model/conversation deletion does not automatically erase historical statistics.
 MUST aggregate costs separately by currency with exact decimal arithmetic and show coverage (reported count / invocation count); no zero substitution for missing cost.

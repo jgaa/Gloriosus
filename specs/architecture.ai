@@ -103,7 +103,7 @@ DEFER other providers, automatic node scheduling, model repository browsing/down
 
 [execution_registry]
 MUST backend-local, in-memory registry own execution lifecycle and authorization. Only trusted backend components register and retire executions.
-MUST reject unknown, expired, cancelled or retired execution IDs. ExecutionContext identifies an execution; its cancellation and deadline may narrow registry state.
+MUST reject unknown, expired, cancelled or retired execution IDs. Expiry applies only when the execution has an overall deadline. ExecutionContext identifies an execution; its cancellation and deadline may narrow registry state.
 MUST authorized policy remain immutable: permitted model IDs, storage policy, permitted external destinations, budgets, purpose, optional conversation ID, and applicable task and conversation defaults.
 MUST keep cancellation and runtime consumption separate from policy. Milestone 3 bounds attempts, reserved output tokens, request/response bytes, inactivity, and elapsed time.
 MUST reserve one attempt and its output allowance at dispatch. Do not recover allowance from untrusted usage reports. Enforce the reply byte budget independently of the provider's token limit.
@@ -142,6 +142,19 @@ MUST surface lossy modality substitutions; do not silently pretend extracted fra
 MUST apply original privacy policy to derived data and subprocess outputs.
 DEFER general native plugin infrastructure.
 
+[session_chat]
+MILESTONE4 backend session conversation service owns in-memory transcripts and one active turn per chat; different chats can stream independently.
+MUST submit return an accepted execution ID and register a memory-only, tool-free chat execution for the chosen model through the backend execution registry.
+MUST session chat use only enabled configured private providers; external transfer approval and SQLite chat history are outside this milestone.
+MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
+MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
+MUST send the configured root prompt as a system message. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.
+MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
+MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
+MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
+MUST build subsequent text history from completed user/answer pairs; do not resend readable reasoning, partial replies or continuation state in this milestone.
+MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
+
 [agent_runtime]
 MUST separate conversation (history) from execution (finite task, independent lifetime).
 MUST allow non-chat inference for helper/workflow executions from the beginning; no separate agent loop for stateless helpers.
@@ -156,7 +169,7 @@ DEFER advanced knowledge bases, workflow DSL, persistent autonomous agents.
 [security_privacy]
 MUST enforce deterministic authorization at actual inference, tool, storage and asset boundaries, not only in orchestrator.
 MUST validate external data structurally, even for models configured as trusted; trust flags do not grant authority.
-MUST execution context carry identity, permissions, cancellation, deadline and budgets as needed.
+MUST execution context identify the registry execution and optionally narrow cancellation and deadline; policy and budgets live in the registry.
 MUST child execution authority <= parent authority.
 MUST authorize ordinary inference to enabled providers explicitly configured as private server infrastructure, including localhost and LAN. This requires neither provider credentials nor an extra execution endpoint grant.
 MUST deny external inference without an exact HTTPS inference URL authorized by trusted backend execution policy. The destination grant is independent of the execution's storage policy.
@@ -182,7 +195,7 @@ MUST embed ordered forward migrations in the binary; keep released migrations an
 MUST serialize migration with a write transaction and commit schema and version changes together; reject unsupported or malformed versions without reset.
 MUST asset IDs not backend-local file paths at service boundary; use bounded access/streaming.
 MUST support persistent, temporary and memory-only policies as implemented.
-MUST memory-only data not intentionally enter persistent DB, caches, logs or temp files.
+MUST memory-only data stay out of persistent databases, caches, logs and temp files. The explicit private file logging opt-in is the sole exception for chat diagnostics.
 MUST account for subprocesses, swap, crash dumps; document actual guarantees.
 DEFER distributed filesystem, event store, vector DB, deduplication subsystem.
 MUST follow database.ai for provider/model configuration and inference statistics.
@@ -200,7 +213,7 @@ DEFER pricing catalogs, dashboards and billing reconciliation.
 v 1. QCoro; shared content types; direct service contracts; typed events.
 v 2. Provider configuration, model registry, manual overrides and optional discovery.
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
-4. Streaming chat, reasoning display, cancellation.
+v 4. In-memory streaming chat, reasoning display, cancellation.
 5. SQLite conversation history, temporary/private conversations.
 6. Local Whisper dictation and timestamped transcription.
 7. Anthropic Messages and OpenAI Responses adapters.

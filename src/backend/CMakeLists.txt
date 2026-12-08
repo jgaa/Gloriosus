@@ -1,4 +1,5 @@
 add_library(gloriosus-backend STATIC
+    conversation/conversation_service.cpp
     execution/execution_registry.cpp
     inference/accounting.cpp
     inference/http/http_transport.cpp
@@ -14,6 +15,6 @@ add_library(gloriosus-backend STATIC
 )
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend
-    PUBLIC gloriosus-api
-    PRIVATE SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network logfault::logfault
+    PUBLIC gloriosus-api logfault::logfault
+    PRIVATE SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
 )

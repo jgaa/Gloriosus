@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QStringList>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -39,6 +40,21 @@ struct OperationDescriptor {
     std::vector<ParameterDescriptor> parameters;
     QJsonObject limits; ///< Validated operation-specific constraints.
 };
+
+/** @brief Empty modality metadata leaves text compatibility unknown. */
+inline bool accepts_text_exchange(const OperationDescriptor &operation)
+{
+    return operation.combinations.empty() || std::ranges::any_of(operation.combinations, [](const auto &mode) {
+        const auto text = Modality::Text;
+        const bool text_input = (mode.requiredInput.empty() && mode.optionalInput.empty()) ||
+            std::ranges::find(mode.requiredInput, text) != mode.requiredInput.end() ||
+            std::ranges::find(mode.optionalInput, text) != mode.optionalInput.end();
+        const bool text_output = mode.output.empty() || std::ranges::find(mode.output, text) != mode.output.end();
+        return text_input && text_output && std::ranges::all_of(mode.requiredInput, [text](Modality input) {
+            return input == text;
+        });
+    });
+}
 
 /** @brief Discovered or configured model; absent capabilities are unknown.
  *  Do not assume that another deployment of the same model behaves identically.

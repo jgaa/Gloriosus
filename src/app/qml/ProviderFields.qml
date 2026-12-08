@@ -142,6 +142,13 @@ ColumnLayout {
             model: [qsTr("Private server (localhost or LAN)"), qsTr("External server"), qsTr("Cloud server")]
         }
 
+        Label {
+            visible: deployment.currentIndex > 0
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Chat lists models on private servers. Choose Private server only for infrastructure you trust with your chat data.")
+        }
+
         CheckBox {
             id: active
             text: qsTr("Provider enabled")

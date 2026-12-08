@@ -50,7 +50,7 @@ MUST validate HTTP status and expected content type before feeding SSE; provider
 MUST read bounded chunks incrementally, not readAll on an unbounded stream.
 MUST await IInferenceEventSink for backpressure; limit Qt reply buffering and application buffers independently.
 MUST handle readyRead, finished, errors and cancellation without missed wakeups or hanging on EOF.
-MUST enforce inactivity timeout and independent overall deadline; abort reply on owning Qt thread and ensure cleanup.
+MUST enforce an inactivity timeout and any independently configured overall deadline; abort reply on owning Qt thread and ensure cleanup.
 MUST preserve valid completed events before EOF; provider decoder decides whether termination was successful.
 MUST keep HTTP authorization, TLS, redirects, credentials and provider-specific terminal/error events outside parser.
 

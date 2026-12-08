@@ -13,12 +13,13 @@ ExecutionId Registry::registerExecution(Policy policy)
     using namespace std::chrono_literals;
     const auto &budget = policy.budget;
     if (policy.models.empty() || policy.models.size() > 256 || policy.external_endpoints.size() > 256 ||
-        budget.duration <= 0ms || budget.duration > 1h || budget.inactivity <= 0ms ||
+        (budget.duration && (*budget.duration <= 0ms || *budget.duration > 1h)) || budget.inactivity <= 0ms ||
         budget.inactivity > 1h || budget.attempts == 0 || budget.attempts > 256 ||
         budget.output_tokens == 0 || budget.output_tokens > 1'000'000 ||
         budget.request_bytes <= 0 || budget.request_bytes > 4 * 1024 * 1024 ||
         budget.response_bytes <= 0 || budget.response_bytes > 16 * 1024 * 1024 ||
         (policy.conversation && !policy.conversation->isValid()) ||
+        (policy.chat_context_tokens && (*policy.chat_context_tokens == 0 || *policy.chat_context_tokens > 1'000'000)) ||
         (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper) ||
         (policy.storage != StoragePolicy::Persistent && policy.storage != StoragePolicy::Temporary &&
          policy.storage != StoragePolicy::MemoryOnly))
@@ -33,7 +34,8 @@ ExecutionId Registry::registerExecution(Policy policy)
     }
 
     const ExecutionId id{QUuid::createUuid()};
-    const auto expires = std::chrono::steady_clock::now() + budget.duration;
+    const auto expires = budget.duration ? std::optional{std::chrono::steady_clock::now() + *budget.duration}
+                                         : std::nullopt;
     active_.emplace(id.value, std::make_shared<State>(State{std::move(policy), expires}));
     return id;
 }
@@ -44,7 +46,7 @@ Registry::Lease Registry::acquire(ExecutionId id, const ModelId &model)
     if (execution == active_.end())
         throw std::invalid_argument{"Unknown inference execution."};
     const auto &state = execution->second;
-    if (state->stop.stop_requested() || std::chrono::steady_clock::now() >= state->deadline)
+    if (state->stop.stop_requested() || (state->deadline && std::chrono::steady_clock::now() >= *state->deadline))
         throw std::invalid_argument{"The inference execution is inactive."};
     if (state->in_use || std::ranges::find(state->policy.models, model) == state->policy.models.end())
         throw std::invalid_argument{"The model is not authorized for this invocation."};
@@ -76,7 +78,7 @@ Registry::Lease::~Lease()
 
 const Policy &Registry::Lease::policy() const { return state_->policy; }
 std::stop_token Registry::Lease::cancellation() const { return state_->stop.get_token(); }
-std::chrono::steady_clock::time_point Registry::Lease::deadline() const { return state_->deadline; }
+std::optional<std::chrono::steady_clock::time_point> Registry::Lease::deadline() const { return state_->deadline; }
 quint64 Registry::Lease::remainingOutputTokens() const { return state_->remaining_tokens; }
 
 void Registry::Lease::charge(InferenceId id, quint64 output_tokens)

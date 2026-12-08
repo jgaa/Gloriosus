@@ -43,3 +43,12 @@ qt_add_executable(inference_test inference_test.cpp)
 target_link_libraries(inference_test PRIVATE gloriosus-backend Qt6::Network)
 add_test(NAME inference COMMAND inference_test)
 set_tests_properties(inference PROPERTIES TIMEOUT 15)
+
+qt_add_executable(conversation_test conversation_test.cpp)
+target_link_libraries(conversation_test PRIVATE
+    gloriosus-backend gloriosus-ui gloriosus-uiplugin QCoro6::Core Qt6::Quick Qt6::QuickControls2 logfault::logfault)
+add_test(NAME conversation COMMAND conversation_test)
+set_tests_properties(conversation PROPERTIES
+    TIMEOUT 10
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
+)

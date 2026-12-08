@@ -11,7 +11,7 @@ struct Dispatch {
     qsizetype max_request_bytes;
     qsizetype max_response_bytes;
     std::chrono::milliseconds inactivity;
-    std::function<void()> before_post;
+    std::function<void(const QByteArray &)> before_post;
 };
 
 class Provider final : public IModelProvider {

@@ -253,6 +253,14 @@ A model with image-only vision may receive selected frames plus transcript; a na
 
 ## 6. Agent runtime and tools
 
+The session conversation service owns chat transcripts in RAM. Submitting a text message registers a memory-only execution for one selected model and returns its execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. The conversation service grants no external destinations and sends no tool definitions. Different chats can stream independently, with one active reply per chat.
+
+Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens and reserves space for the reply. It preserves the root prompt and latest message and keeps as much recent completed history as fits. Chat settings apply to subsequent turns and stay in the session.
+
+The in-app log shows completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records authorized outbound JSON and readable reasoning as the adapter receives it. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private chat data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
+
+Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. The next request includes completed user and answer pairs. It excludes readable reasoning, interrupted or failed turns and opaque provider state. Closing the application cancels and joins chat executions before tearing down inference dependencies. SQLite conversation history is milestone 5.
+
 The agent runtime is independent of the UI, persistence and individual model adapters. A conversation is message history; an execution is a finite operation with its own lifetime, permissions and resource budget. Not every execution needs a visible conversation.
 
 ```mermaid
@@ -304,13 +312,13 @@ The database is `gloriosus.sqlite3` in the selected profile's data directory. Na
 
 Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Version 4 adds the independent inference statistics table.
 
-Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
+Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits chat diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
 ### Inference accounting
 
 Collect available provider-reported input/output/cache/reasoning token counts, costs and performance metrics for every inference attempt, including failed and cancelled attempts and helper invocations. Measure elapsed time and time to first token locally; keep these separate from provider-reported timings. Streaming statistics are cumulative snapshots, not additive updates.
 
-The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Temporary and memory-only statistics stay in a bounded in-memory history for the open profile. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
+The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Accounting records for Temporary and MemoryOnly executions stay in a bounded in-memory history for the open profile. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
 
 Costs are recorded only when explicitly reported by the provider, using exact decimal amounts and currency. No local price catalogs or estimated monetary costs. Summaries aggregate separately by currency and show incomplete coverage; reported cost is not necessarily the final invoice. See [database specification](../specs/database.ai) for the schema, migration and validation requirements. No analytics service or dashboard is required yet.
 
@@ -353,7 +361,7 @@ Respect current source/build conventions during migration. The existing `agents.
 | 1 | QCoro integration, shared content types, direct service interfaces and events |
 | 2 | Provider configuration, manual overrides and optional discovery |
 | 3 | Backend execution registry, common inference service, Generic OpenAI adapter and inference statistics |
-| 4 | Streaming chat, reasoning display and cancellation |
+| 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
 | 6 | Local Whisper dictation and timestamped transcription |
 | 7 | Anthropic Messages and OpenAI Responses adapters |

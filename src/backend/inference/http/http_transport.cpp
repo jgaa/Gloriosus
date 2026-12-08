@@ -63,7 +63,7 @@ void check_headers(const QNetworkReply &reply, bool stream)
 } // namespace
 
 QCoro::Task<void> post(Request request, std::stop_token cancellation,
-                       const std::function<void()> &before_post, const Consumer &consume)
+                       const std::function<void(const QByteArray &)> &before_post, const Consumer &consume)
 {
     check_cancelled(cancellation);
     authorize(request);
@@ -82,7 +82,7 @@ QCoro::Task<void> post(Request request, std::stop_token cancellation,
         outbound.setRawHeader("Authorization", "Bearer " + request.secret.toUtf8());
 
     check_cancelled(cancellation);
-    before_post();
+    before_post(request.encoded_body);
     auto *reply = network.post(outbound, request.encoded_body);
     reply->setReadBufferSize(64 * 1024);
     // The local manager owns the reply and outlives the callback. Queued
