@@ -47,3 +47,10 @@ flatpak run eu.lastviking.Gloriosus \
 ```
 
 Relative log paths resolve under the selected profile’s `data/logs/` directory, or under the app’s standard data location in the default profile. File logging appends to the selected file. Open Settings → Logging to configure stdout, file, and in-app log levels for the next launch. CLI overrides apply to the current process. Stdout defaults to Info, file logging defaults to None, and the in-app level defaults to Debug in debug builds and Info in other builds. The Log pane retains the latest 1,000 messages in memory for the current session.
+
+### MCP servers
+
+Open **Tools → Add MCP server**. Save the connection, enable the server, choose **Refresh tools**, and enable the tools you want to expose. Only tool-capable private chat models can see the enabled tools. Calls still go through the approval gateway.
+
+- **Network** requires a stateless MCP 2026-07-28 Streamable HTTP endpoint. Authentication supports X-API-Key, Bearer API key, or Basic on HTTPS. Unauthenticated HTTP is available for literal loopback addresses.
+- **Stdio** uses an absolute executable and arguments entered as a JSON string array. On Linux, Bubblewrap must be available to isolate the process. The sandbox exposes the selected executable and system runtime without network or home-directory access. Pass needed credentials through explicitly allowlisted environment variables. If the enclosing sandbox prevents Bubblewrap from establishing isolation, stdio is unavailable.

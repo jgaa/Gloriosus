@@ -1,8 +1,10 @@
 #pragma once
 
+#include "approvalmodel.h"
 #include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
+#include "mcpmodel.h"
 #include "themes.h"
 
 #include <QFont>
@@ -20,6 +22,13 @@ public:
     Q_INVOKABLE QString render(const QString &source, const QFont &font) const;
 };
 
+struct ApprovalModelQml {
+    Q_GADGET
+    QML_FOREIGN(ApprovalModel)
+    QML_NAMED_ELEMENT(ApprovalModel)
+    QML_UNCREATABLE("The application owns the approval model")
+};
+
 struct ChatModelQml {
     Q_GADGET
     QML_FOREIGN(ChatModel)
@@ -32,6 +41,13 @@ struct LogModelQml {
     QML_FOREIGN(LogModel)
     QML_NAMED_ELEMENT(LogModel)
     QML_UNCREATABLE("The application owns the log model")
+};
+
+struct McpModelQml {
+    Q_GADGET
+    QML_FOREIGN(McpModel)
+    QML_NAMED_ELEMENT(McpModel)
+    QML_UNCREATABLE("The application owns the MCP model")
 };
 
 struct ModelCatalogQml {

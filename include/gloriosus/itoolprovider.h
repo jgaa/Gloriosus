@@ -18,9 +18,12 @@ public:
     virtual QCoro::Task<std::vector<ToolDescriptor>> discover(
         ExecutionContext context) = 0;
 
+    /** @brief Prepare without I/O. Invalid arguments/configuration may throw. */
+    virtual ToolTarget prepare(const ToolId &, const QJsonObject &) const { return {}; }
+
     /** @brief Execute exact canonical tool and revision after gateway validation. */
     virtual QCoro::Task<ToolResult> invoke(
-        ToolId id, QString revision, ToolInvocation invocation,
+        ToolId id, QString revision, ToolTarget target, ToolInvocation invocation,
         ExecutionContext context) = 0;
 };
 

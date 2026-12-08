@@ -2,6 +2,10 @@
 
 #include <gloriosus/executioncontext.h>
 #include <gloriosus/inferenceoptions.h>
+#include <gloriosus/tools.h>
+
+#include <QTimeZone>
+#include <QStringList>
 
 #include <QSet>
 #include <QUrl>
@@ -18,9 +22,21 @@ struct Budget {
     std::optional<std::chrono::milliseconds> duration{std::chrono::seconds{120}};
     std::chrono::milliseconds inactivity{60'000};
     quint64 output_tokens = 4096; ///< Total output allowance, reserved at dispatch.
+    quint64 per_attempt_output_tokens = 1'000'000;
     qsizetype request_bytes = 256 * 1024;
     qsizetype response_bytes = 1024 * 1024;
     unsigned attempts = 1;
+    unsigned tool_calls = 0;
+    qsizetype tool_bytes = 128 * 1024; ///< Cumulative conservative cost of arguments and results.
+    std::chrono::milliseconds tool_duration{2000};
+};
+
+struct ToolPermission {
+    ToolId id;
+    quint32 effects = 0; ///< Allowed effect bits, assigned by trusted orchestration.
+    QStringList destinations; ///< Exact allowed destinations for this execution.
+    bool approval_required = false;
+    bool public_https = false; ///< Native web tools only; still requires approval of the concrete request.
 };
 
 struct Policy {
@@ -33,6 +49,8 @@ struct Policy {
     std::optional<quint64> chat_context_tokens;
     Purpose purpose = Purpose::Chat;
     std::optional<ConversationId> conversation;
+    std::vector<ToolPermission> tools;
+    QTimeZone tool_clock; ///< Invalid unless exact clock/time-zone information is allowed.
 };
 
 /** @brief Backend-owned authority, used on its owning event-loop thread.
@@ -64,7 +82,19 @@ public:
         std::shared_ptr<State> state_;
     };
 
+    struct ToolAccess {
+        std::vector<ToolPermission> permissions;
+        std::stop_token cancellation;
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        std::chrono::milliseconds tool_duration;
+        QTimeZone clock;
+        StoragePolicy storage;
+        std::optional<ConversationId> conversation;
+    };
+
     ExecutionId registerExecution(Policy policy);
+    std::optional<ToolAccess> toolAccess(ExecutionId id) const;
+    bool chargeTool(ExecutionId id, qsizetype bytes, bool begin);
     Lease acquire(ExecutionId id, const ModelId &model);
     void cancel(ExecutionId id);
     void retire(ExecutionId id);
@@ -77,6 +107,8 @@ private:
         QSet<QUuid> attempts{};
         quint64 remaining_tokens = policy.budget.output_tokens;
         bool in_use = false;
+        unsigned remaining_tool_calls = policy.budget.tool_calls;
+        qsizetype remaining_tool_bytes = policy.budget.tool_bytes;
     };
 
     std::map<QUuid, std::shared_ptr<State>> active_;

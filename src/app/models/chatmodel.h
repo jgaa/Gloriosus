@@ -3,6 +3,7 @@
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/iconversationservice.h>
 #include <gloriosus/imodelservice.h>
+#include <gloriosus/ipromptservice.h>
 
 #include <QAbstractListModel>
 #include <QHash>
@@ -28,7 +29,7 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(QString error READ error NOTIFY errorChanged FINAL)
 
 public:
-    ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events);
+    ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events, IPromptService *prompts = nullptr);
     QCoro::Task<void> shutdown();
 
     QVariantList chats() const { return chats_; }
@@ -55,6 +56,7 @@ public:
     Q_INVOKABLE void selectChat(const QString &id);
     Q_INVOKABLE void selectModel(const QString &key);
     Q_INVOKABLE void saveChatSettings(const QVariantMap &values);
+    Q_INVOKABLE void previewPrompt(int mode, const QString &text);
     Q_INVOKABLE void send();
     Q_INVOKABLE void stop();
 
@@ -65,6 +67,7 @@ signals:
     void currentModelChanged();
     void chatSettingsChanged();
     void chatSettingsSaved();
+    void promptPreviewReady(int mode, const QString &text, const QVariantMap &preview);
     void draftChanged();
     void executionChanged();
     void commandPendingChanged();
@@ -87,6 +90,7 @@ private:
     QCoro::Task<void> copy(ConversationId id);
     QCoro::Task<void> remove(ConversationId id);
     QCoro::Task<void> update(ConversationId id, QVariantMap values);
+    QCoro::Task<void> preview(ConversationId id, PromptMode mode, QString text);
     QCoro::Task<void> updateModel(ConversationId id, ModelId model);
     QCoro::Task<void> submit(ConversationId id, ModelId model, QString text);
     QCoro::Task<void> refresh();
@@ -99,6 +103,7 @@ private:
 
     IConversationService &conversations_;
     IModelService &model_service_;
+    IPromptService *prompts_;
     QVariantList chats_;
     QVariantList models_;
     QHash<QString, ModelId> model_ids_;

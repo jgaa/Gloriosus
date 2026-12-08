@@ -1,9 +1,13 @@
 add_library(gloriosus-ui-models STATIC
+    approvalmodel.cpp
+    approvalmodel.h
     chatmodel.cpp
     chatmodel.h
     logmodel.cpp
     logmodel.h
     modelcatalog.cpp
+    mcpmodel.cpp
+    mcpmodel.h
     modelcatalog.h
     themes.cpp
     themes.h

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <gloriosus/iconversationservice.h>
+#include <gloriosus/ipromptservice.h>
+#include <gloriosus/imodelservice.h>
 
 #include "../inference/session_log.h"
 
@@ -11,11 +13,13 @@ namespace gloriosus {
 class IEventSource;
 class IInferenceService;
 namespace execution { class Registry; }
+namespace tools { class Gateway; }
+namespace mcp { class Service; }
 
 namespace chat {
 
 /** Backend-local owner of session conversations and their inference tasks. */
-class Service : public IConversationService {
+class Service : public IConversationService, public IPromptService {
 public:
     /** Restore the persistent chat index before accepting commands. */
     virtual QCoro::Task<void> restore() = 0;
@@ -26,7 +30,9 @@ public:
 
 std::unique_ptr<Service> make_service(IInferenceService &inference, execution::Registry &registry,
                                       IEventSource &events, std::function<InferenceTimeouts()> profile_timeouts = {},
-                                      inference::SessionLog session_log = {}, QString database_path = {});
+                                      inference::SessionLog session_log = {}, QString database_path = {},
+                                      std::function<RootTemplate()> profile_prompt = {}, IModelService *models = nullptr,
+                                      tools::Gateway *tools = nullptr, std::function<bool()> web_enabled = {}, mcp::Service *mcp = nullptr);
 
 } // namespace chat
 } // namespace gloriosus

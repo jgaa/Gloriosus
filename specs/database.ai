@@ -1,6 +1,6 @@
 # Gloriosus database changes — agent specification
 # Companion: architecture.ai. Scope: provider/model configuration, inference accounting, and conversation history.
-# Provider/model configuration uses schema v3. Inference accounting uses schema v4. Conversation history uses schema v5.
+# Provider/model configuration uses schema v3. Inference accounting uses schema v4. Conversation history starts at v5. Root prompt modes use v6; complete tool rounds use v7.
 
 [migrations]
 MUST use existing profile data/gloriosus.sqlite3 and storage worker.
@@ -86,3 +86,12 @@ MUST commit the prompt and pending turn before dispatch, and commit terminal out
 MUST treat an unfinished turn from an earlier session as interrupted; never replay it automatically.
 MUST cascade transcript deletion when deleting a conversation. Do not cascade conversation deletion to inference accounting.
 MUST exclude Temporary and MemoryOnly contents, settings and identifiers from these tables. Never store provider continuation state, request payloads, or credentials in transcript storage.
+
+MUST store the conversation root template and explicit prompt mode. Upgrade v5 strings to Replace, including empty strings because v5 treated an empty root as no system message and did not store an unset marker.
+MUST checkpoint each complete tool round before continuing inference and include the completed rounds in the terminal turn transaction, including canonical tool identity, wire alias and original call ID. Never store opaque provider continuation or approval snapshots. Omit unfinished rounds from history; unsuccessful turns are excluded from inference replay.
+
+[tool_grants]
+MUST schema v8 store salted grant fingerprints and an optional conversation foreign key with cascading removal. Never store raw approval arguments, URLs or command lines in grant records. The reset epoch prevents an approval authorized before a reset from being saved after it. Reset grants and advance the epoch in one transaction.
+
+[mcp]
+MUST schema v9 store configured servers and sanitized cached catalogs separately from their write-only credentials. Deleting a server cascades to its credential. Display restored tool metadata as stale until successful discovery. Preserve tool switches by exact name across unchanged connections and invalidate approval revisions when connection or credential configuration changes.

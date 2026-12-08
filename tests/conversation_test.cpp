@@ -1,3 +1,8 @@
+#include "mcpmodel.h"
+#include "tools/gateway.h"
+#include "tools/mcp/service.h"
+#include "approvalmodel.h"
+#include "tools/approvals.h"
 #include "chatmodel.h"
 #include "conversation/conversation_service.h"
 #include "models/model_service.h"
@@ -199,7 +204,7 @@ QCoro::Task<void> check(chat::Service &service, IEventSource &events, Inference 
 
     co_await send(service, first, model, QStringLiteral("try again"));
     co_await until([&] { return finished.size() == 3; });
-    expect(inference.last_request.messages.size() == 1, "An interrupted turn was sent as context.");
+    expect(inference.last_request.messages.size() == 2, "An interrupted turn was sent as context.");
 
     inference.fail = true;
     co_await send(service, first, model, QStringLiteral("continue"));
@@ -209,9 +214,9 @@ QCoro::Task<void> check(chat::Service &service, IEventSource &events, Inference 
         snapshot.executions.back().detail == "Safe server failure." &&
         std::get<TextContent>(snapshot.messages.back().content.at(1)).text == "partial",
         "Failure lost its diagnostic or partial response.");
-    expect(inference.last_request.messages.size() == 3 &&
-        inference.last_request.messages.at(1).content.size() == 1 &&
-        std::get<TextContent>(inference.last_request.messages.at(1).content.front()).text == "final",
+    expect(inference.last_request.messages.size() == 4 &&
+        inference.last_request.messages.at(2).content.size() == 1 &&
+        std::get<TextContent>(inference.last_request.messages.at(2).content.front()).text == "final",
         "Completed context dropped answer text or retransmitted reasoning.");
 
     inference.hold = true;
@@ -233,11 +238,15 @@ QCoro::Task<void> check_profile_options()
     QTemporaryDir directory;
     expect(directory.isValid(), "Cannot create an inference settings test profile.");
     const auto path = directory.filePath("preferences.ini");
+    IEventSource source;
+    tools::Approvals approvals{source};
+    ApprovalModel approval_model{approvals, source};
     QQmlEngine engine;
     QQmlComponent component{&engine};
     component.loadFromModule("Gloriosus", "SettingsPane");
     std::unique_ptr<QQuickItem> pane{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
         {"preferencesUrl", QUrl::fromLocalFile(path)}, {"section", QStringLiteral("inference")},
+        {"approvals", QVariant::fromValue(&approval_model)},
         {"uiScale", 1.5}, {"defaultInternalLevel", QStringLiteral("trace")}, {"scales", QVariantList{100, 150}},
         {"scaleIndex", 1}, {"sidebarCollapsed", false}, {"themeId", QStringLiteral("Coffee")},
         {"colorMode", 1}, {"width", 480}, {"height", 540}
@@ -269,6 +278,22 @@ QCoro::Task<void> check_profile_options()
             settings.value("inference/logPrivateData").toBool() &&
             settings.value("inference/logPrivateDataToFile").toBool();
     });
+    pane->setProperty("section", QStringLiteral("built-in"));
+    auto *web = pane->findChild<QObject *>("enableWebFetch");
+    expect(web && !web->property("checked").toBool(), "Public web fetch was not opt-in.");
+    web->setProperty("checked", true);
+    QMetaObject::invokeMethod(web, "toggled");
+    settings.sync();
+    expect(settings.value("tools/webEnabled").toBool(), "Enabling public web fetch did not update the profile.");
+
+    pane->setProperty("section", QStringLiteral("data"));
+    auto *reset = pane->findChild<QObject *>("resetToolPermissions");
+    auto *confirm = pane->findChild<QObject *>("resetToolPermissionsDialog");
+    expect(reset && reset->property("enabled").toBool() && confirm, "Data settings did not expose the grant reset.");
+    QMetaObject::invokeMethod(confirm, "accepted");
+    expect(pane->property("permissionsReset").toBool(), "Resetting permissions did not report success.");
+    co_await approval_model.shutdown();
+
 }
 
 QQuickItem *find_item(QQuickItem &parent, const QString &name)
@@ -302,6 +327,7 @@ QCoro::Task<void> check_history(QString path, IEventSource &events, execution::R
     co_await session->restore();
     ConversationOptions normal;
     normal.title = QStringLiteral("Saved transcript");
+    normal.prompt_mode = PromptMode::Replace;
     normal.root_prompt = QStringLiteral("Saved instructions");
     normal.context_tokens = 4096;
     normal.defaults.temperature = 0.4;
@@ -340,7 +366,7 @@ QCoro::Task<void> check_history(QString path, IEventSource &events, execution::R
     expect(summaries.size() == 1 && summaries.front().id == saved, "Private or temporary history survived restart.");
     const auto snapshot = co_await reopened->get(saved);
     const auto &options = snapshot.summary.options;
-    expect(options.title == normal.title && options.root_prompt == normal.root_prompt &&
+    expect(options.title == normal.title && options.prompt_mode == normal.prompt_mode && options.root_prompt == normal.root_prompt &&
         options.model == model && options.context_tokens == 4096 &&
         options.defaults.temperature == 0.4 && options.timeouts.answer == 0s &&
         snapshot.executions.size() == 2 && snapshot.executions[0].outcome == Outcome::Completed &&
@@ -387,6 +413,8 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
     draft.id = co_await models.addProviderWithModel(draft, {}, model);
 
     ChatModel chat{service, models, events};
+    tools::Approvals approvals{events};
+    ApprovalModel approval_model{approvals, events};
     QQmlEngine engine;
     QQuickWindow window;
     Themes themes;
@@ -395,7 +423,7 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
     QQmlComponent component{&engine};
     component.loadFromModule("Gloriosus", "ChatPane");
     auto *pane = qobject_cast<QQuickItem *>(component.createWithInitialProperties({
-        {"chat", QVariant::fromValue(&chat)}, {"uiScale", 1.5},
+        {"chat", QVariant::fromValue(&chat)}, {"approvals", QVariant::fromValue(&approval_model)}, {"uiScale", 1.5},
         {"width", window.width()}, {"height", window.height()}
     }));
     std::unique_ptr<QQuickItem> root{pane};
@@ -458,6 +486,9 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         auto *save_settings = pane->findChild<QQuickItem *>("saveChatSettings");
         expect(name && root_prompt && save_settings && name->isVisible(), "The chat settings dialog did not open.");
         name->setProperty("text", QStringLiteral("Test chat name"));
+        auto *prompt_mode = pane->findChild<QQuickItem *>("chatPromptMode");
+        expect(prompt_mode, "The root prompt mode selector is missing.");
+        prompt_mode->setProperty("currentIndex", static_cast<int>(PromptMode::Replace));
         root_prompt->setProperty("text", QStringLiteral("Keep answers brief."));
         QMetaObject::invokeMethod(save_settings, "clicked");
         expect(chat.chatSettings().value("rootPrompt") == "Keep answers brief.", "The dialog did not save its root prompt.");
@@ -552,11 +583,126 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
             "Private and saved chats were not grouped in separate ordered sections.");
         expect(pane->property("composerHeight").toDouble() == 120,
             "Creating another chat reset the composer preference.");
+        const auto private_key = entries.first().toMap().value("key").toString();
+        const auto saved_key = chat.currentChat();
+        const auto queue = [&](const QString &key) {
+            const ExecutionId execution{QUuid::createUuid()};
+            return approvals.request({.execution = execution, .inference = {QUuid::createUuid()}, .call_id = "test",
+                .tool = {"native.web", "fetch"}, .revision = "1", .destination = "https://example.test",
+                .arguments = {{"url", "https://example.test/file"}}, .effects = quint32(ToolEffect::NetworkAccess),
+                .payload_disclosure = "GET https://example.test/file", .conversation = ConversationId{QUuid{key}},
+                .persistent_chat = key == saved_key}, {},
+                ExecutionContext{execution, {}, std::chrono::steady_clock::now() + 2s});
+        };
+        auto saved_approval = queue(saved_key);
+        auto private_approval = queue(private_key);
+        co_await until([&] { return approval_model.requests().size() == 2; });
+        const auto next = approval_model.nextChat();
+        const auto following = approval_model.nextChat();
+        auto *alarm = pane->findChild<QQuickItem *>("chatApprovalAlarm");
+        auto *sidebar_alarm = find_item(*list, QStringLiteral("sidebarApprovalAlarm"));
+        auto *dialog = pane->findChild<QObject *>("chatApprovalDialog");
+        const bool alarm_visible = alarm && alarm->isVisible() && sidebar_alarm && sidebar_alarm->isVisible();
+        if (alarm_visible)
+            QMetaObject::invokeMethod(alarm, "clicked");
+        auto *once = find_item(*window.contentItem(), QStringLiteral("approvalDecision1"));
+        const bool dialog_open = dialog && dialog->property("visible").toBool();
+        if (dialog_open && once && once->isEnabled())
+            QMetaObject::invokeMethod(once, "clicked");
+        const auto saved_decision = co_await saved_approval;
+        if (sidebar_alarm)
+            chat.selectChat(private_key);
+        co_await until([&] { return approval_model.requests().size() < 2; });
+        const bool private_pending = approval_model.requests().size() == 1;
+        if (dialog)
+            co_await until([&] { return !dialog->property("visible").toBool(); });
+        if (alarm && alarm->isVisible())
+            QMetaObject::invokeMethod(alarm, "clicked");
+        once = find_item(*window.contentItem(), QStringLiteral("approvalDecision1"));
+        auto *always = find_item(*window.contentItem(), QStringLiteral("approvalDecision3"));
+        const bool private_once = private_pending && once && once->isEnabled() && always && !always->isEnabled();
+        auto *deny = find_item(*window.contentItem(), QStringLiteral("approvalDecision0"));
+        if (deny && deny->isVisible())
+            QMetaObject::invokeMethod(deny, "clicked");
+        const auto private_decision = co_await private_approval;
+        co_await until([&] { return approval_model.requests().isEmpty(); });
+        expect(alarm_visible && dialog_open && next == private_key && following == saved_key &&
+               saved_decision.decision == ApprovalDecision::Once && private_once &&
+               private_decision.decision == ApprovalDecision::Deny && approval_model.nextChat().isEmpty(),
+               "Approval indicators, newest-first navigation, or dialog choices did not work.");
     } catch (...) {
         failure = std::current_exception();
     }
+    co_await approval_model.shutdown();
     co_await chat.shutdown();
     co_await service.shutdown();
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
+QCoro::Task<void> check_mcp_ui(const QString &path)
+{
+    IEventSource source;
+    execution::Registry registry;
+    tools::Approvals approvals{source};
+    tools::Gateway gateway{registry, approvals};
+    auto service = mcp::make_service(path, source, gateway);
+    co_await service->restore();
+    McpModel model{*service, source};
+
+    QQmlEngine engine;
+    QQuickWindow window;
+    window.resize(440, 590);
+    QQmlComponent component{&engine};
+    component.loadFromModule("Gloriosus", "McpPane");
+    std::unique_ptr<QQuickItem> pane{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+        {"mcp", QVariant::fromValue(&model)}, {"uiScale", 1.5},
+        {"width", window.width()}, {"height", window.height()}
+    }))};
+    if (!pane)
+        throw std::runtime_error{component.errorString().toStdString()};
+    pane->setParentItem(window.contentItem());
+    window.show();
+    std::exception_ptr failure;
+    try {
+        auto *add = pane->findChild<QQuickItem *>("addMcpServer");
+        auto *name = pane->findChild<QQuickItem *>("mcpServerName");
+        auto *transport = pane->findChild<QQuickItem *>("mcpTransport");
+        auto *endpoint = pane->findChild<QQuickItem *>("mcpEndpoint");
+        auto *save = pane->findChild<QQuickItem *>("saveMcpServer");
+        expect(add && add->isVisible() && name && transport && endpoint && save, "MCP configuration controls are missing.");
+        QMetaObject::invokeMethod(add, "clicked");
+        name->setProperty("text", QStringLiteral("Saved MCP fixture"));
+        transport->setProperty("currentIndex", 1);
+        endpoint->setProperty("text", QStringLiteral("http://127.0.0.1:8000/mcp"));
+        QMetaObject::invokeMethod(save, "clicked");
+        co_await until([&] { return !model.busy() && model.servers().size() == 1; });
+
+        auto *toggle = pane->findChild<QQuickItem *>("mcpServerEnabled");
+        expect(toggle && toggle->isVisible(), "The saved MCP server did not show its enable switch.");
+        toggle->setProperty("checked", true);
+        QMetaObject::invokeMethod(toggle, "clicked");
+        co_await until([&] { return model.servers().first().toMap().value("enabled").toBool(); });
+
+        auto *list = pane->findChild<QQuickItem *>("mcpServerList");
+        co_await until([&] { return list && find_item(*list, QStringLiteral("sidebarEntry")); });
+        auto *entry = find_item(*list, QStringLiteral("sidebarEntry"));
+        const auto icon = entry->property("typeIcon").toUrl();
+        expect(icon.fileName() == "network.svg", "The network server type icon was not shown.");
+        open_row_menu(window, *entry);
+        auto *menu = pane->findChild<QObject *>("mcpServerMenu");
+        auto *remove = pane->findChild<QObject *>("deleteMcpServer");
+        auto *confirm = pane->findChild<QObject *>("confirmDeleteMcpServer");
+        expect(menu && remove && confirm, "The MCP delete context menu is missing.");
+        co_await until([&] { return menu->property("visible").toBool(); });
+        QMetaObject::invokeMethod(remove, "triggered");
+        QMetaObject::invokeMethod(menu, "close");
+        QMetaObject::invokeMethod(confirm, "accepted");
+        co_await until([&] { return !model.busy() && model.servers().isEmpty(); });
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await model.shutdown();
     if (failure)
         std::rethrow_exception(failure);
 }
@@ -591,6 +737,7 @@ int main(int argc, char **argv)
             [] { return InferenceTimeouts{303s, 80s}; }, session_log, database_path);
         inference.fail = false;
         QCoro::waitFor(check_ui(*ui_service, events, *models, inference));
+        QCoro::waitFor(check_mcp_ui(database_path));
 
         const auto diagnostics = logs.str();
         const auto completed = session_logs.str();

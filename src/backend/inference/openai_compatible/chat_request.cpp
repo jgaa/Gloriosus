@@ -69,7 +69,11 @@ public:
         QString role;
         switch (message.role) {
         case Message::Role::System: role = QStringLiteral("system"); break;
-        case Message::Role::User: role = QStringLiteral("user"); break;
+        case Message::Role::User:
+            // Provider correlation IDs are unique within each user turn.
+            seen_ids_.clear();
+            role = QStringLiteral("user");
+            break;
         case Message::Role::Assistant: role = QStringLiteral("assistant"); break;
         default: throw std::invalid_argument{"Unsupported inference message role."};
         }

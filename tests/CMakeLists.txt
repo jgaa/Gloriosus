@@ -52,3 +52,23 @@ set_tests_properties(conversation PROPERTIES
     TIMEOUT 10
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software"
 )
+
+qt_add_executable(tools_test tools_test.cpp)
+target_link_libraries(tools_test PRIVATE gloriosus-backend QCoro6::Core SQLite::SQLite3 Qt6::Network)
+if(TARGET gloriosus-luau-worker)
+    add_dependencies(tools_test gloriosus-luau-worker)
+    add_test(NAME tools COMMAND tools_test "$<TARGET_FILE:gloriosus-luau-worker>")
+else()
+    add_test(NAME tools COMMAND tools_test)
+endif()
+set_tests_properties(tools PROPERTIES TIMEOUT 15)
+
+qt_add_executable(mcp_stdio_fixture mcp_stdio_fixture.cpp)
+target_link_libraries(mcp_stdio_fixture PRIVATE Qt6::Core)
+target_compile_features(mcp_stdio_fixture PRIVATE cxx_std_20)
+
+qt_add_executable(mcp_test mcp_test.cpp)
+target_link_libraries(mcp_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core)
+add_dependencies(mcp_test mcp_stdio_fixture)
+add_test(NAME mcp COMMAND mcp_test "$<TARGET_FILE:mcp_stdio_fixture>")
+set_tests_properties(mcp PROPERTIES TIMEOUT 20)

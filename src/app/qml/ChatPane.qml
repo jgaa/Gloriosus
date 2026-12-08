@@ -8,6 +8,8 @@ Pane {
     id: pane
 
     required property ChatModel chat
+    property ApprovalModel approvals
+    readonly property var approvalChatKeys: approvals ? approvals.requests.map(request => request.chat) : []
     required property real uiScale
     property real sidebarWidth: 250
     property real composerHeight: 90
@@ -17,6 +19,12 @@ Pane {
     signal openModelsRequested
 
     padding: 12 * uiScale
+
+    function openApprovals(key: string): void {
+        pendingSettings = ""
+        chat.selectChat(key)
+        approvalDialog.showChat(key)
+    }
 
     function editChat(key: string): void {
         pendingSettings = key
@@ -114,6 +122,8 @@ Pane {
                 selectedKey: pane.chat.currentChat
                 settingsLabel: qsTr("Chat settings")
                 settingsEnabled: !pane.chat.commandPending
+                approvalChatKeys: pane.approvalChatKeys
+                onApprovalRequested: key => pane.openApprovals(key)
                 onActivated: key => {
                     pane.pendingSettings = ""
                     pane.chat.selectChat(key)
@@ -148,6 +158,14 @@ Pane {
                     id: headerContent
                     width: chatHeader.availableWidth
                     spacing: 8 * pane.uiScale
+
+                    ApprovalAlarm {
+                        objectName: "chatApprovalAlarm"
+                        visible: pane.approvalChatKeys.includes(pane.chat.currentChat)
+                        uiScale: pane.uiScale
+                        description: qsTr("Review pending tool approvals")
+                        onClicked: pane.openApprovals(pane.chat.currentChat)
+                    }
 
                     ComboBox {
                         id: models
@@ -496,6 +514,16 @@ Pane {
                 }
             }
         }
+    }
+
+    ApprovalDialog {
+        id: approvalDialog
+        objectName: "chatApprovalDialog"
+        approvals: pane.approvals
+        uiScale: pane.uiScale
+        width: Math.min(pane.width, 540 * pane.uiScale)
+        height: Math.min(pane.height, 680 * pane.uiScale)
+        anchors.centerIn: parent
     }
 
     ChatSettingsDialog {

@@ -100,8 +100,8 @@ bool is_reasoning(const InferenceEvent &event)
 
 } // namespace
 
-ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events)
-    : conversations_{conversations}, model_service_{models}
+ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events, IPromptService *prompts)
+    : conversations_{conversations}, model_service_{models}, prompts_{prompts}
 {
     using namespace std::chrono_literals;
     update_.setSingleShot(true);
@@ -245,6 +245,25 @@ void ChatModel::saveChatSettings(const QVariantMap &values)
         command_task_ = run(update(selected_, values));
 }
 
+void ChatModel::previewPrompt(int mode, const QString &text)
+{
+    if (!shutting_down_ && !command_pending_ && selected_.isValid() && prompts_)
+        command_task_ = run(preview(selected_, static_cast<PromptMode>(mode), text));
+}
+
+QCoro::Task<void> ChatModel::preview(ConversationId id, PromptMode mode, QString text)
+{
+    ConversationOptions options;
+    options.prompt_mode = mode;
+    options.root_prompt = text;
+    const auto expanded = co_await prompts_->preview(id, std::move(options));
+    if (id == selected_)
+        emit promptPreviewReady(static_cast<int>(mode), text, {
+            {"template", expanded.effective_template}, {"text", expanded.text},
+            {"warnings", expanded.warnings}, {"context", expanded.context}
+        });
+}
+
 void ChatModel::send()
 {
     const auto model = model_ids_.constFind(currentModel());
@@ -330,7 +349,10 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
     if (name.isEmpty())
         throw std::invalid_argument{"Enter a chat name."};
     options.title = name;
-    options.root_prompt = values.value("rootPrompt").toString();
+    if (values.contains("rootPrompt"))
+        options.root_prompt = values.value("rootPrompt").toString();
+    if (values.contains("promptMode"))
+        options.prompt_mode = static_cast<PromptMode>(values.value("promptMode").toInt());
     options.context_tokens = integer_setting(values, "contextTokens");
     options.defaults.max_output_tokens = integer_setting(values, "maxOutputTokens");
     options.defaults.temperature = real_setting(values, "temperature");
@@ -523,7 +545,7 @@ void ChatModel::show(Conversation snapshot)
 {
     const auto &options = snapshot.summary.options;
     setChatSettings({
-        {"name", options.title}, {"rootPrompt", options.root_prompt},
+        {"name", options.title}, {"rootPrompt", options.root_prompt}, {"promptMode", static_cast<int>(options.prompt_mode)},
         {"httpTimeout", seconds_text(options.timeouts.http)}, {"answerTimeout", seconds_text(options.timeouts.answer)},
         {"contextTokens", number_text(options.context_tokens)},
         {"maxOutputTokens", number_text(options.defaults.max_output_tokens)},

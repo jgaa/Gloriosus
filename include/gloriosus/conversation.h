@@ -3,6 +3,7 @@
 #include "content.h"
 #include "inferenceoptions.h"
 #include "prompt.h"
+#include "tools.h"
 
 #include <chrono>
 
@@ -42,6 +43,7 @@ struct ConversationExecution {
     std::optional<Outcome> outcome; ///< Absent while the backend owns active work.
     bool cancellation_requested = false;
     QString detail; ///< Safe status or diagnostic for the transcript.
+    std::vector<ToolRound> tool_rounds;
 };
 
 struct Conversation {

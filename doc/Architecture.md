@@ -257,15 +257,15 @@ A model with image-only vision may receive selected frames plus transcript; a na
 
 ## 6. Agent runtime and tools
 
-The conversation service owns transcripts and registers one execution for the selected model using the conversation’s storage policy. Submitting a text message returns the execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. Before milestone 6, the conversation service grants no external destinations and sends no tool definitions. Milestone 6 replaces this tool-free path with the policy-controlled agent runtime. Different chats can stream independently, with one active reply per chat.
+The conversation service owns transcripts and registers one execution for the selected model using the conversation’s storage policy. Submitting a text message returns the execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. The conversation service grants no external destinations for desktop chat. It exposes safe native tools through the gateway only when the effective model on a configured private server supports tool calling. Different chats can stream independently, with one active reply per chat.
 
-Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens and reserves space for the reply. It preserves the root prompt and latest message and keeps as much recent completed history as fits. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
+Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens, including the expanded root and tool schemas, and reserves space for the reply. It preserves the root prompt and latest message and keeps as much recent completed history as fits. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
 
 The in-app log shows completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records authorized outbound JSON and readable reasoning as the adapter receives it. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private chat data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
 
-Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. The next request includes completed user and answer pairs. Before milestone 6 it excludes readable reasoning, interrupted or failed turns and opaque provider state. With tools, preserve complete correlated tool exchanges and compatible continuation during the active execution; never replay interrupted calls. Closing the application cancels and joins chat executions before tearing down inference dependencies.
+Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. Later turns include completed prompts, replies, and complete correlated tool exchanges. Readable reasoning and compatible opaque provider state can support the active turn. Interrupted and failed turns are excluded from later inference. Closing the application cancels and joins chat executions before tearing down inference dependencies.
 
-Saved chats use the profile SQLite database through the storage worker. The service restores the index at startup and loads transcripts on demand. It saves the prompt before inference, then commits the terminal outcome and readable reply together, including partial output from a stopped reply. After an abrupt exit, a pending turn is shown as interrupted and is never rerun automatically. Private chats use MemoryOnly storage. Both MemoryOnly and Temporary chats expire with the backend session and keep their settings and history in RAM. The storage mode is fixed when the chat is created. Deleting a saved chat removes its transcript and leaves inference accounting independent.
+Saved chats use the profile SQLite database through the storage worker. The service restores the index at startup and loads transcripts on demand. It saves the prompt before inference, then commits the terminal outcome, readable reply, and complete tool rounds together. Each complete tool round is checkpointed before the next inference. The saved exchange metadata includes the canonical tool identity and original call ID. Partial readable output from a stopped reply is retained. After an abrupt exit, a pending turn is shown as interrupted and is never rerun automatically. Private chats use MemoryOnly storage. Both MemoryOnly and Temporary chats expire with the backend session and keep their settings and history in RAM. The storage mode is fixed when the chat is created. Deleting a saved chat removes its transcript and leaves inference accounting independent.
 
 The agent runtime is independent of the UI, persistence and individual model adapters. A conversation is message history; an execution is a finite operation with its own lifetime, permissions and resource budget. Not every execution needs a visible conversation.
 
@@ -282,7 +282,7 @@ graph TD
     TOOL --> CTX
 ```
 
-Implement the agent loop as a readable coroutine. Bound steps, tokens, time, tool calls and other resources. Stream output into the authoritative conversation state and publish events. Tool results are untrusted data. A tool request from a model is not authorization. Native and MCP tools and explicit approval are part of phase 1; provider-native tools require their own policy checks before the provider receives permission to use them.
+The agent loop is a coroutine. Desktop chat allows up to four inference attempts and eight sequential tool calls per turn and applies the execution registry’s token, time, and byte budgets. Stream output into the authoritative conversation state and publish events. Tool results are untrusted data. A tool request from a model is not authorization. Native and MCP tools and explicit approval are part of phase 1; provider-native tools require their own policy checks before the provider receives permission to use them.
 
 ### Tool gateway and namespaces
 
@@ -298,17 +298,18 @@ graph TD
     REG --> MCP[MCP providers]
     NAT --> LUA[Isolated Luau worker]
     MCP --> PIPE[Stdio pipes]
-    MCP --> SSE[Legacy HTTP SSE]
-    MCP --> HTTP[Streamable HTTP]
+    MCP --> HTTP[Stateless Streamable HTTP]
 ```
 
-Start with calculator, clock, calendar arithmetic, time-zone conversion and restricted Luau computation. Luau is a pinned submodule under externals/; link its compiler and VM into an isolated worker, use a fresh bounded VM per call, accept only source and JSON data, and expose no IO or system capabilities. Enforce OS isolation, external deadlines and resource ceilings; do not enable it by default until the restrictions are verified. Python is a later unsafe tool requiring a separate OS sandbox and authorization.
+Start with calculator, clock, calendar arithmetic, time-zone conversion and restricted Luau computation. Luau is a pinned submodule under externals/; link its compiler and VM into an isolated worker, use a fresh bounded VM per call, accept only source and JSON data, and expose no IO or system capabilities. Enforce OS isolation, external deadlines and resource ceilings; do not enable it by default until the restrictions are verified. Python is a later unsafe tool requiring a separate OS sandbox and authorization. See the [Luau worker limits and platform constraints](LuauWorker.md).
 
-Network search and fetch are separately authorized, disabled by default, with controlled destinations, no implicit credentials, strict resource limits and untrusted results. MCP uses explicit configured server instances, stable namespaces and bounded catalogs. Server annotations are hints, not authority. All calls are checked at execution time, with approval bound to the exact validated payload and destination. Native computation is not permission to invoke other tools.
+Network search and fetch are separately authorized, disabled by default, with controlled destinations, no implicit credentials, strict resource limits and untrusted results. MCP uses explicit configured server instances, stable namespaces and bounded catalogs. Server annotations are hints, not authority. All calls are checked at execution time. One-shot approval binds the execution, invocation, canonical tool, revision, destination and validated payload. A user can remember an exact request or canonical tool for a saved chat or the profile. Saved grants use salted fingerprints, and Settings / Data resets them. Private chat grants stay in memory and apply only to the same chat. Public fetch can request approval after explicit enablement in Settings / Built-in. Initial web responses are limited to uncompressed UTF-8 plain text and JSON, and requests use a pinned, validated public address with HTTPS certificate verification for the approved host. Native computation is not permission to invoke other tools.
+
+The **Tools** page lists saved MCP servers by name and shows each server's transport, configuration, and discovered tool switches. A saved catalog is display-only until refreshed in the current app session. Gateway dispatch revalidates the live tool definition and requires approval. Stdio uses a fresh Bubblewrap-isolated Linux process and checks the live catalog in the same process that executes the approved call. The network client uses the [MCP 2026-07-28 stateless Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), including request-scoped SSE responses. Network credentials are scoped to one saved HTTPS endpoint.
 
 ### User-owned root prompt
 
-The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile default and chat settings support inherit, extend and replace, including an explicitly empty root. The factory default is:
+The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template and a chat inherits from its profile. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
 
 ```text
 You are a helpful AI assistant.
@@ -318,7 +319,7 @@ You are a helpful AI assistant.
 {current-timeinfo}
 ```
 
-Macros supply only authorized runtime information and describe tools actually available. The root template and expansion are snapshotted for the turn, stable across tool/inference iterations to preserve prefix caching. Users may remove every macro; tool availability and authorization remain independent. Show a preview with expansion warnings. Provider/model chat templates and mandatory provider instructions are distinct from the user-controlled application root. Later runtime-message injection and project/workflow inheritance are deferred.
+Macros supply only authorized runtime information and describe tools actually available. The root template and expansion are snapshotted for the turn, stable across tool/inference iterations to preserve prefix caching. Users may remove every macro; tool availability and authorization remain independent. The chat settings preview shows the composed template, expanded text, warnings and the available context without running inference. Chat clock values use UTC until users can choose an authorized time zone. Provider/model chat templates and mandatory provider instructions are distinct from the user-controlled application root. Later runtime-message injection and project/workflow inheritance are deferred.
 
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
 
@@ -405,7 +406,7 @@ Respect current source/build conventions during migration. The existing `agents.
 | 3 | Backend execution registry, common inference service, Generic OpenAI adapter and inference statistics |
 | 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
-| 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; controlled network tools; MCP stdio, legacy SSE and Streamable HTTP clients; agent loop and UI |
+| 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP clients last |
 | 7 | Simple helper model assignments and structured inference |
 | 8 | Local Whisper dictation and timestamped transcription |
 | 9 | Anthropic Messages and OpenAI Responses adapters |

@@ -10,9 +10,12 @@ ListView {
     property string selectedKey
     property string settingsLabel: qsTr("Settings")
     property bool settingsEnabled: true
+    property bool settingsVisible: true
+    property var approvalChatKeys: []
 
     signal activated(string key)
     signal settingsRequested(string key)
+    signal approvalRequested(string key)
     signal menuRequested(string key, string label, point position)
 
     clip: true
@@ -44,6 +47,10 @@ ListView {
             selected: row.modelData.key === sidebar.selectedKey
             settingsLabel: sidebar.settingsLabel
             settingsEnabled: sidebar.settingsEnabled
+            settingsVisible: sidebar.settingsVisible
+            typeIcon: row.modelData.icon ? Qt.resolvedUrl("icons/" + row.modelData.icon + ".svg") : ""
+            approvalPending: sidebar.approvalChatKeys.includes(row.modelData.key)
+            onApprovalRequested: sidebar.approvalRequested(row.modelData.key)
             onActivated: sidebar.activated(row.modelData.key)
             onSettingsRequested: sidebar.settingsRequested(row.modelData.key)
             onMenuRequested: (x, y) => sidebar.menuRequested(row.modelData.key, label, mapToItem(sidebar, x, y))

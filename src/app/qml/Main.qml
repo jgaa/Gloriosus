@@ -8,12 +8,15 @@ import QtCore
 ApplicationWindow {
     id: window
 
+    required property string factoryRootPrompt
     required property real baseFontPointSize
     required property url preferencesUrl
     required property string qtVersion
     required property ChatModel chatModel
+    required property ApprovalModel approvalModel
     required property LogModel logModel
     required property ModelCatalog modelCatalog
+    required property McpModel mcpModel
     required property string defaultInternalLevel
     readonly property var scales: [75, 100, 125, 150, 200]
     readonly property int scaleIndex: scales.includes(appearance.scale) ? scales.indexOf(appearance.scale) : 1
@@ -24,10 +27,10 @@ ApplicationWindow {
     readonly property var featureDestinations: [
         { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
-        { route: "hub", label: qsTr("Hub"), description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.") },
-        { route: "tools", label: qsTr("Tools"), description: qsTr("Manage the tools available to the agent. This feature is being developed.") }
+        { route: "hub", label: qsTr("Hub"), description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.") }
     ]
     readonly property var destinations: [{ route: "chat", label: qsTr("Chat") }].concat(featureDestinations, [
+        { route: "tools", label: qsTr("Tools") },
         { route: "models", label: qsTr("Models") },
         { route: "log", label: qsTr("Log") },
         { route: "settings", label: qsTr("Settings") }
@@ -68,6 +71,13 @@ ApplicationWindow {
         category: "chat"
         property real sidebarWidth: 250
         property alias composerHeight: chatPane.composerHeight
+    }
+
+    Settings {
+        id: mcpLayout
+        location: window.preferencesUrl
+        category: "mcp"
+        property real sidebarWidth: 250
     }
 
     Action {
@@ -155,6 +165,20 @@ ApplicationWindow {
             anchors.rightMargin: 6 * window.uiScale
             spacing: 2 * window.uiScale
 
+            ApprovalAlarm {
+                objectName: "statusApprovalAlarm"
+                visible: window.approvalModel.requests.length > 0
+                uiScale: window.uiScale
+                Layout.fillHeight: true
+                description: qsTr("%n pending tool approval(s). Go to the next chat.", "", window.approvalModel.requests.length)
+                onClicked: {
+                    const next = window.approvalModel.nextChat()
+                    if (next.length > 0) {
+                        window.route = "chat"
+                        window.chatModel.selectChat(next)
+                    }
+                }
+            }
             Item { Layout.fillWidth: true }
             ToolButton {
                 action: zoomOut
@@ -308,6 +332,7 @@ ApplicationWindow {
                 enterToSend: general.enterToSend
                 objectName: "pane-chat"
                 chat: window.chatModel
+                approvals: window.approvalModel
                 sidebarWidth: chatLayout.sidebarWidth
                 onSidebarWidthAdjusted: width => chatLayout.sidebarWidth = width
                 uiScale: window.uiScale
@@ -326,6 +351,14 @@ ApplicationWindow {
                 }
             }
 
+            McpPane {
+                objectName: "pane-tools"
+                mcp: window.mcpModel
+                uiScale: window.uiScale
+                sidebarWidth: mcpLayout.sidebarWidth
+                onSidebarWidthAdjusted: width => mcpLayout.sidebarWidth = width
+            }
+
             ModelsPane {
                 objectName: "pane-models"
                 uiScale: window.uiScale
@@ -339,6 +372,8 @@ ApplicationWindow {
             }
 
             SettingsPane {
+                approvals: window.approvalModel
+                factoryRootPrompt: window.factoryRootPrompt
                 enterToSend: general.enterToSend
                 onEnterToSendRequested: enabled => general.enterToSend = enabled
                 objectName: "settingsPane"
@@ -361,6 +396,7 @@ ApplicationWindow {
                 onScaleRequested: value => appearance.scale = value
                 onSidebarRequested: collapsed => appearance.sidebarCollapsed = collapsed
                 onLogRequested: window.route = "log"
+                onMcpRequested: window.route = "tools"
             }
         }
     }

@@ -1,4 +1,7 @@
+add_subdirectory(tools/luau)
+
 add_library(gloriosus-backend STATIC
+    agent/runtime.cpp
     conversation/conversation_service.cpp
     conversation/history.cpp
     execution/execution_registry.cpp
@@ -12,7 +15,17 @@ add_library(gloriosus-backend STATIC
     inference/openai_compatible/openai_provider.cpp
     models/catalog_values.cpp
     models/model_service.cpp
+    prompts/expansion.cpp
     storage/database.cpp
+    tools/approvals.cpp
+    tools/call_log.cpp
+    tools/gateway.cpp
+    tools/luau_provider.cpp
+    tools/mcp/client.cpp
+    tools/mcp/service.cpp
+    tools/native.cpp
+    tools/schema.cpp
+    tools/web.cpp
 )
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend

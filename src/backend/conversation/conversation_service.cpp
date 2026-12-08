@@ -2,6 +2,10 @@
 #include "history.h"
 
 #include "../execution/execution_registry.h"
+#include "../agent/runtime.h"
+#include "../tools/gateway.h"
+#include "../tools/mcp/service.h"
+#include "../prompts/expansion.h"
 #include "../models/catalog_values.h"
 
 #include <gloriosus/ieventsource.h>
@@ -12,6 +16,8 @@
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QScopedValueRollback>
+#include <QScopeGuard>
+#include <QJsonArray>
 #include <QCoroTimer>
 #include <QTimer>
 
@@ -74,6 +80,9 @@ void validate(const ConversationOptions &options)
     if ((options.timeouts.http && (*options.timeouts.http <= 0s || *options.timeouts.http > max_inference_timeout)) ||
         (options.timeouts.answer && (*options.timeouts.answer < 0s || *options.timeouts.answer > max_inference_timeout)))
         throw std::invalid_argument{"Invalid chat timeout."};
+    if (options.prompt_mode != PromptMode::Inherit && options.prompt_mode != PromptMode::Extend &&
+        options.prompt_mode != PromptMode::Replace)
+        throw std::invalid_argument{"Invalid root prompt mode."};
     if (options.root_prompt.size() > max_prompt)
         throw std::invalid_argument{"The root prompt exceeds 16384 characters."};
     if (options.context_tokens && (*options.context_tokens == 0 || *options.context_tokens > 1'000'000))
@@ -102,6 +111,19 @@ qsizetype transcript_size(const Conversation &conversation)
                 size += reasoning->text.size();
         }
     }
+    for (const auto &execution : conversation.executions) {
+        for (const auto &round : execution.tool_rounds) {
+            for (const auto &exchange : round.exchanges) {
+                size += QJsonDocument(exchange.call.arguments).toJson(QJsonDocument::Compact).size();
+                for (const auto &part : exchange.result.result.content) {
+                    if (const auto *text = std::get_if<TextContent>(&part))
+                        size += text->text.size();
+                    if (const auto *data = std::get_if<StructuredContent>(&part))
+                        size += QJsonDocument(QJsonArray{data->value}).toJson(QJsonDocument::Compact).size();
+                }
+            }
+        }
+    }
     return size;
 }
 
@@ -109,16 +131,20 @@ std::vector<Message> text_history(const Conversation &conversation)
 {
     std::vector<Message> messages;
     for (std::size_t turn = 0; turn < conversation.executions.size(); ++turn) {
-        if (conversation.executions[turn].outcome != Outcome::Completed)
+        const auto &execution = conversation.executions[turn];
+        if (execution.outcome != Outcome::Completed)
             continue;
         auto reply = conversation.messages[turn * 2 + 1];
         std::erase_if(reply.content, [](const Content &part) {
             return !std::holds_alternative<TextContent>(part);
         });
-        if (!reply.content.empty()) {
-            messages.push_back(conversation.messages[turn * 2]);
+        if (reply.content.empty() && execution.tool_rounds.empty())
+            continue;
+        messages.push_back(conversation.messages[turn * 2]);
+        for (const auto &round : execution.tool_rounds)
+            agent::appendRound(messages, round, false);
+        if (!reply.content.empty())
             messages.push_back(std::move(reply));
-        }
     }
     return messages;
 }
@@ -206,9 +232,12 @@ void log_completion(const inference::SessionLog &log, InferenceId id, const Conv
 class Session final : public Service {
 public:
     Session(IInferenceService &inference, execution::Registry &registry, IEventSource &events,
-            std::function<InferenceTimeouts()> profile_timeouts, inference::SessionLog session_log, QString path)
+            std::function<InferenceTimeouts()> profile_timeouts, inference::SessionLog session_log, QString path,
+            std::function<RootTemplate()> profile_prompt, IModelService *models, tools::Gateway *tools,
+            std::function<bool()> web_enabled, mcp::Service *mcp)
         : inference_{inference}, registry_{registry}, events_{events},
-          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)}, history_{std::move(path)} {}
+          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)}, history_{std::move(path)},
+          profile_prompt_{std::move(profile_prompt)}, models_{models}, tools_{tools}, web_enabled_{std::move(web_enabled)}, mcp_{mcp} {}
 
     QCoro::Task<void> restore() override
     {
@@ -300,6 +329,26 @@ public:
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
     }
 
+    QCoro::Task<ExpandedPrompt> preview(ConversationId id, ConversationOptions options) override
+    {
+        accept();
+        validate(options);
+        const auto &stored = find(id)->conversation.summary.options;
+        options.storage = stored.storage;
+        const auto model_id = stored.model;
+        const auto model = co_await authorized_model(model_id);
+        std::vector<AdvertisedTool> tools;
+        if (tools_ && model && supports_tools(*model)) {
+            const auto scope = registry_.registerExecution({
+                .storage = options.storage, .models = {model->id}, .purpose = execution::Purpose::Chat, .conversation = id,
+                .tools = tool_permissions(), .tool_clock = QTimeZone::UTC
+            });
+            const auto release = qScopeGuard([&] { retire(scope); });
+            tools = co_await tools_->advertise(InferenceId{QUuid::createUuid()}, ExecutionContext{scope, {}, {}});
+        }
+        co_return expand_root(options, model, tools);
+    }
+
     QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) override
     {
         accept();
@@ -327,22 +376,23 @@ public:
         const auto model = message.model ? message.model : options.model;
         if (!model)
             throw std::invalid_argument{"Select a chat model first."};
-        const MessageId prompt{QUuid::createUuid()};
-        const MessageId reply{QUuid::createUuid()};
-        auto history = text_history(previous);
-        if (!options.root_prompt.trimmed().isEmpty())
-            history.insert(history.begin(), Message{{QUuid::createUuid()}, Message::Role::System,
-                                                    {TextContent{options.root_prompt}}});
-        history.push_back({prompt, Message::Role::User, std::move(message.content)});
-        message.options.streaming = true;
-        InferenceRequest request{*model, Operation::Generate, std::move(history), {Modality::Text},
-            {}, std::move(message.options), {}};
-
+        const auto descriptor = co_await authorized_model(model);
+        const bool enable_tools = tools_ && descriptor && supports_tools(*descriptor);
         const auto profile = profile_timeouts_ ? profile_timeouts_() : InferenceTimeouts{};
         const auto answer = options.timeouts.answer.value_or(profile.answer.value_or(0s));
+        auto permissions = enable_tools ? tool_permissions() : std::vector<execution::ToolPermission>{};
         execution::Budget budget;
         budget.duration = answer > 0s ? std::optional<std::chrono::milliseconds>{answer} : std::nullopt;
         budget.inactivity = options.timeouts.http.value_or(profile.http.value_or(default_http_timeout));
+        if (enable_tools) {
+            budget.attempts = agent::inference_steps;
+            budget.per_attempt_output_tokens = budget.output_tokens;
+            budget.output_tokens *= budget.attempts;
+            budget.tool_calls = agent::max_tool_calls;
+            budget.tool_bytes = 1152 * 1024;
+            if (std::ranges::any_of(permissions, [](const auto &tool) { return tool.id.name_space.startsWith("mcp."); }))
+                budget.tool_duration = 20s;
+        }
         const auto execution = registry_.registerExecution({
             .storage = options.storage,
             .models = {*model},
@@ -350,19 +400,34 @@ public:
             .conversation_defaults = options.defaults,
             .chat_context_tokens = options.context_tokens,
             .purpose = execution::Purpose::Chat,
-            .conversation = id
+            .conversation = id,
+            .tools = std::move(permissions),
+            .tool_clock = QTimeZone::UTC
         });
+        auto release = qScopeGuard([&] { retire(execution); });
+        std::vector<AdvertisedTool> catalog;
+        if (enable_tools) {
+            catalog = co_await tools_->advertise(InferenceId{QUuid::createUuid()}, ExecutionContext{execution, {}, {}});
+            message.options.parallel_tool_calls = false;
+        }
+        const MessageId prompt{QUuid::createUuid()};
+        const MessageId reply{QUuid::createUuid()};
+        auto history = text_history(previous);
+        auto root = expand_root(options, descriptor, catalog);
+        if (!root.text.isEmpty())
+            history.insert(history.begin(), Message{{QUuid::createUuid()}, Message::Role::System,
+                                                    {TextContent{std::move(root.text)}}});
+        history.push_back({prompt, Message::Role::User, std::move(message.content)});
+        message.options.streaming = true;
+        InferenceRequest request{*model, Operation::Generate, std::move(history), {Modality::Text},
+            {}, std::move(message.options), {}};
+
         auto summary = previous.summary;
         summary.options.model = *model;
         summary.updated_at = QDateTime::currentMSecsSinceEpoch();
         ConversationExecution state{execution, reply, {}, false, {}};
         if (chat.persistent()) {
-            try {
-                co_await history_.begin(summary, int(previous.executions.size()), request.messages.back(), state);
-            } catch (...) {
-                registry_.retire(execution);
-                throw;
-            }
+            co_await history_.begin(summary, int(previous.executions.size()), request.messages.back(), state);
             conversation = std::move(stored);
         }
         conversation.summary = std::move(summary);
@@ -374,7 +439,8 @@ public:
                     << " in conversation " << log_id(id, chat.persistent())
                     << ", provider=" << log_id(model->provider) << ", model=" << model->model.toStdString()
                     << ", context messages=" << request.messages.size();
-        chat.task = run(chat, std::move(request));
+        chat.task = run(chat, std::move(request), std::move(catalog));
+        release.dismiss();
         emit events_.eventReceived({BackendEvent::ExecutionStarted{execution, id}});
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
         co_return execution;
@@ -415,6 +481,8 @@ public:
         }
         LFLOG_TRACE << "Deleted chat " << log_id(id, it->persistent());
         chats_.erase(it);
+        if (tools_)
+            tools_->forgetConversation(id);
         emit events_.eventReceived({BackendEvent::ConversationRemoved{id}});
         co_return;
     }
@@ -450,6 +518,70 @@ private:
         return it;
     }
 
+    static bool supports_tools(const ModelDescriptor &model)
+    {
+        const auto operation = std::ranges::find(model.operations, Operation::Generate, &OperationDescriptor::operation);
+        return operation != model.operations.end() && accepts_text_exchange(*operation) &&
+            std::ranges::any_of(operation->features, [](const auto &feature) {
+                return feature.feature == OperationDescriptor::Feature::ToolCalling && feature.support == Support::Supported;
+            });
+    }
+
+    std::vector<execution::ToolPermission> tool_permissions() const
+    {
+        std::vector<execution::ToolPermission> permissions{
+            {{QStringLiteral("native.math"), QStringLiteral("calculate")}},
+            {{QStringLiteral("native.time"), QStringLiteral("get_current_time")}},
+            {{QStringLiteral("native.time"), QStringLiteral("date_calculate")}},
+            {{QStringLiteral("native.time"), QStringLiteral("convert_timezone")}},
+            {{QStringLiteral("native.compute"), QStringLiteral("execute_luau")},
+                static_cast<quint32>(ToolEffect::RestrictedComputation)}
+        };
+        if (web_enabled_ && web_enabled_())
+            permissions.push_back({{QStringLiteral("native.web"), QStringLiteral("fetch")},
+                static_cast<quint32>(ToolEffect::NetworkAccess), {}, true, true});
+        if (mcp_) {
+            auto configured = mcp_->permissions();
+            permissions.insert(permissions.end(), std::make_move_iterator(configured.begin()),
+                               std::make_move_iterator(configured.end()));
+        }
+        return permissions;
+    }
+
+    QCoro::Task<std::optional<ModelDescriptor>> authorized_model(std::optional<ModelId> id)
+    {
+        if (models_ && id) {
+            const auto providers = co_await models_->providers();
+            const auto provider = std::ranges::find(providers, id->provider, &ProviderConfig::id);
+            if (provider != providers.end() && provider->enabled &&
+                provider->deployment == ProviderConfig::Deployment::LocalServer) {
+                const auto models = co_await models_->models();
+                const auto model = std::ranges::find(models, *id, &ModelDescriptor::id);
+                if (model != models.end())
+                    co_return *model;
+            }
+        }
+        co_return std::nullopt;
+    }
+
+    ExpandedPrompt expand_root(const ConversationOptions &options, const std::optional<ModelDescriptor> &model,
+                               std::span<const AdvertisedTool> tools) const
+    {
+        const auto profile = profile_prompt_ ? profile_prompt_() : RootTemplate{};
+        if (profile.text.size() > max_prompt)
+            throw std::invalid_argument{"The profile root prompt exceeds 16384 characters."};
+        auto root = prompts::compose(prompts::compose(factory_root_prompt, profile),
+                                     {options.prompt_mode, options.root_prompt});
+        return prompts::expand(std::move(root), {QDateTime::currentDateTimeUtc(), model, tools});
+    }
+
+    void retire(ExecutionId execution)
+    {
+        if (tools_)
+            tools_->forget(execution);
+        registry_.retire(execution);
+    }
+
     QCoro::Task<void> save_reply(Chat &chat)
     {
         auto &conversation = chat.conversation;
@@ -458,7 +590,7 @@ private:
         chat.unsaved_reply = false;
     }
 
-    QCoro::Task<void> run(Chat &chat, InferenceRequest request)
+    QCoro::Task<void> run(Chat &chat, InferenceRequest request, std::vector<AdvertisedTool> catalog)
     {
         // Submit returns the accepted ID and stores the owned task before it can finish.
         QTimer start;
@@ -471,27 +603,48 @@ private:
         auto &reply = conversation.messages.back();
         const auto conversation_id = conversation.summary.id;
         const auto model = request.model;
-        const InferenceId invocation{QUuid::createUuid()};
-        ReplySink sink{conversation_id, state.id, invocation, model, reply, events_};
         const auto execution_log_id = log_id(state.id, chat.persistent());
-        const auto inference_log_id = log_id(invocation, chat.persistent());
+        const agent::Infer infer = [&](InferenceId invocation, InferenceRequest request) -> QCoro::Task<InferenceResult> {
+            LFLOG_TRACE << "Chat execution " << execution_log_id << " starting inference " << log_id(invocation, chat.persistent());
+            reply.content.clear();
+            emit events_.eventReceived({BackendEvent::MessageChanged{conversation_id, reply.id}});
+            ReplySink sink{conversation_id, state.id, invocation, model, reply, events_};
+            const auto started_at = QDateTime::currentDateTimeUtc();
+            const auto start = std::chrono::steady_clock::now();
+            auto result = co_await inference_.infer(invocation, std::move(request), sink, ExecutionContext{state.id, {}, {}});
+            log_completion(session_log_, invocation, state, conversation.summary.options.title, started_at,
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start),
+                result.statistics);
+            co_return result;
+        };
 
         QString error;
         try {
             if (state.cancellation_requested) {
                 state.outcome = Outcome::Cancelled;
             } else {
-                LFLOG_TRACE << "Chat execution " << execution_log_id << " starting inference " << inference_log_id;
-                const auto started_at = QDateTime::currentDateTimeUtc();
-                const auto start = std::chrono::steady_clock::now();
-                auto result = co_await inference_.infer(invocation, std::move(request), sink,
-                    ExecutionContext{state.id, {}, {}});
+                InferenceResult result;
+                if (!catalog.empty()) {
+                    const auto access = registry_.toolAccess(state.id);
+                    if (!access)
+                        throw std::runtime_error{"The chat execution is inactive."};
+                    agent::Checkpoint checkpoint;
+                    if (chat.persistent()) {
+                        checkpoint = [&] {
+                            return history_.checkpointRounds(conversation_id, int(conversation.executions.size() - 1),
+                                                             state.id, state.tool_rounds);
+                        };
+                    }
+                    result = co_await agent::run(*tools_, ExecutionContext{state.id, access->cancellation, access->deadline},
+                        std::move(request), std::move(catalog), state.tool_rounds, infer, std::move(checkpoint), session_log_);
+                } else {
+                    result = co_await infer(InferenceId{QUuid::createUuid()}, std::move(request));
+                    if (result.finish_reason == InferenceResult::FinishReason::ToolCalls)
+                        throw std::runtime_error{"The model requested tools without an advertised catalog."};
+                }
                 std::erase_if(result.content, [](const Content &part) { return !readable(part); });
                 reply.content = std::move(result.content);
                 state.outcome = Outcome::Completed;
-                log_completion(session_log_, invocation, state, conversation.summary.options.title, started_at,
-                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start),
-                    result.statistics);
                 if (result.finish_reason == InferenceResult::FinishReason::OutputLimit) {
                     LFLOG_INFO << "Chat execution " << execution_log_id << " reached its output limit";
                     state.detail = status("Output limit reached.");
@@ -504,8 +657,7 @@ private:
             state.outcome = state.cancellation_requested ? Outcome::Cancelled : Outcome::Failed;
             if (state.outcome == Outcome::Failed) {
                 // Inference errors contain validation or transport diagnostics, never server response text.
-                LFLOG_ERROR << "Chat execution " << execution_log_id << ", inference " << inference_log_id
-                            << " failed: " << exception.what();
+                LFLOG_ERROR << "Chat execution " << execution_log_id << " failed: " << exception.what();
                 error = QString::fromUtf8(exception.what());
                 state.detail = error;
             }
@@ -517,7 +669,7 @@ private:
             LFLOG_DEBUG << "Chat execution " << execution_log_id << " completed with "
                         << reply.content.size() << " readable content parts";
         }
-        registry_.retire(state.id);
+        retire(state.id);
         conversation.summary.updated_at = QDateTime::currentMSecsSinceEpoch();
         if (chat.persistent()) {
             try {
@@ -544,6 +696,11 @@ private:
     std::function<InferenceTimeouts()> profile_timeouts_;
     inference::SessionLog session_log_;
     History history_;
+    std::function<RootTemplate()> profile_prompt_;
+    IModelService *models_;
+    tools::Gateway *tools_;
+    std::function<bool()> web_enabled_;
+    mcp::Service *mcp_;
     std::list<Chat> chats_;
     bool stopping_ = false;
 };
@@ -552,10 +709,13 @@ private:
 
 std::unique_ptr<Service> make_service(IInferenceService &inference, execution::Registry &registry,
                                       IEventSource &events, std::function<InferenceTimeouts()> profile_timeouts,
-                                      inference::SessionLog session_log, QString database_path)
+                                      inference::SessionLog session_log, QString database_path,
+                                      std::function<RootTemplate()> profile_prompt, IModelService *models, tools::Gateway *tools,
+                                      std::function<bool()> web_enabled, mcp::Service *mcp)
 {
     return std::make_unique<Session>(inference, registry, events, std::move(profile_timeouts),
-                                     std::move(session_log), std::move(database_path));
+                                     std::move(session_log), std::move(database_path),
+                                     std::move(profile_prompt), models, tools, std::move(web_enabled), mcp);
 }
 
 } // namespace gloriosus::chat

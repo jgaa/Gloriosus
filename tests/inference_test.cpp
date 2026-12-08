@@ -1,4 +1,7 @@
+#include "conversation/conversation_service.h"
 #include "execution/execution_registry.h"
+#include "tools/gateway.h"
+#include "tools/native.h"
 #include "inference/accounting.h"
 #include "inference/inference_service.h"
 #include "models/model_service.h"
@@ -8,6 +11,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -172,7 +176,13 @@ QCoro::Task<void> check_inference(QString path)
         expect(log.open(QIODevice::ReadOnly), "Cannot read the fixture's private log file.");
         return log.readAll();
     };
-    auto service = inference::make_service(path, registry, accounting, session_log);
+    InferenceId allowed_tool_invocation;
+    ExecutionId allowed_tool_execution;
+    auto service = inference::make_service(path, registry, accounting, session_log,
+        [&](ExecutionId execution, InferenceId invocation, const auto &definitions) {
+            return execution == allowed_tool_execution && invocation == allowed_tool_invocation &&
+                definitions.size() == 1 && definitions.front().name == "lookup";
+        });
     execution::Policy policy;
     policy.models = {first.id, second.id};
     policy.storage = StoragePolicy::Persistent;
@@ -313,13 +323,18 @@ QCoro::Task<void> check_inference(QString path)
     const QByteArray tool_finish =
         "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
     moved.on_request = [&](QTcpSocket &socket) { send(socket, tool_header + tool_finish, true); };
-    const auto tools = co_await service->infer(next_id(), tool_request, sink, temporary_context);
+    expect(co_await rejected(*service, temporary_context, tool_request, sink),
+           "Unadvertised tools reached the inference transport.");
+    allowed_tool_execution = temporary_context.id;
+    allowed_tool_invocation = next_id();
+    const auto tools = co_await service->infer(allowed_tool_invocation, tool_request, sink, temporary_context);
     expect(tools.finish_reason == InferenceResult::FinishReason::ToolCalls &&
            tools.content.size() == 1 && std::get<ToolCallContent>(tools.content.front()).callId == QStringLiteral("call_1"),
            "A complete fragmented tool call was not reconstructed.");
     moved.on_request = [&](QTcpSocket &socket) { send(socket, tool_header + "data: [DONE]\n\n", true); };
     sink.seen.clear();
-    expect(co_await rejected(*service, temporary_context, tool_request, sink) &&
+    allowed_tool_invocation = next_id();
+    expect(co_await rejected(*service, temporary_context, tool_request, sink, allowed_tool_invocation) &&
            std::ranges::none_of(sink.seen, [](const InferenceEvent &event) {
                const auto *content = std::get_if<Content>(&event.payload);
                return content && std::holds_alternative<ToolCallContent>(*content);
@@ -408,6 +423,101 @@ QCoro::Task<void> check_inference(QString path)
     registry.retire(execution);
 }
 
+QCoro::Task<void> check_agent_chat(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize the agent fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("Agent fixture");
+    config.overrides.generation_features = std::vector<OperationDescriptor::FeatureSupport>{
+        {OperationDescriptor::Feature::ToolCalling, Support::Supported}};
+    ProviderConfig provider;
+    provider.type = QStringLiteral("openai-compatible");
+    provider.deployment = ProviderConfig::Deployment::LocalServer;
+    provider.name = QStringLiteral("Agent fixture");
+    provider.endpoint = server.endpoint();
+    config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
+
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    tools::Approvals approvals{source};
+    tools::Gateway gateway{registry, approvals};
+    gateway.addProvider("native.math", tools::calculator());
+    const auto inference = inference::make_service(path, registry, accounting, {},
+        [&gateway](auto execution, auto invocation, const auto &definitions) {
+            return gateway.matches(execution, invocation, definitions);
+        });
+    const auto make_chat = [&] {
+        return chat::make_service(*inference, registry, source, {}, {}, path, {}, models.get(), &gateway);
+    };
+    auto chat = make_chat();
+    co_await chat->restore();
+    ConversationOptions options;
+    options.model = config.id;
+    options.context_tokens = 4096;
+    const auto id = co_await chat->create(options);
+    options.prompt_mode = PromptMode::Extend;
+    options.root_prompt = QStringLiteral("Use the configured calculation tool.");
+    const auto preview = co_await chat->preview(id, options);
+    expect(preview.text.contains("native_math__calculate") &&
+           preview.text.endsWith(options.root_prompt) && server.requests == 0,
+           "Prompt preview omitted the authorized catalog or performed inference.");
+    co_await chat->update(id, options);
+
+    QString root;
+    bool correct_followup = false;
+    bool surviving_history = false;
+    server.on_request = [&](QTcpSocket &socket) {
+        const auto messages = server.request.value("messages").toArray();
+        const auto system = messages.first().toObject().value("content").toString();
+        if (server.requests == 1) {
+            root = system;
+            send(socket, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"calc\","
+                         "\"function\":{\"name\":\"native_math__calculate\",\"arguments\":\"{\\\"expression\\\":\\\"2+3\\\"}\"}}]},"
+                         "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", true);
+            return;
+        }
+        const auto tool = messages.at(3).toObject();
+        const bool content = tool.value("role") == QStringLiteral("tool") &&
+            tool.value("tool_call_id") == QStringLiteral("calc") &&
+            QJsonDocument::fromJson(tool.value("content").toString().toUtf8()).object().value("value").toInt() == 5;
+        if (server.requests == 2)
+            correct_followup = root == system && messages.size() == 4 && content;
+        if (server.requests == 3)
+            surviving_history = messages.size() == 6 && content;
+        send(socket, "data: {\"choices\":[{\"delta\":{\"content\":\"Five.\"},\"finish_reason\":\"stop\"}]}\n\n"
+                     "data: [DONE]\n\n", true);
+    };
+    const auto run_turn = [&](QString prompt) -> QCoro::Task<void> {
+        co_await chat->submit(id, {{TextContent{std::move(prompt)}}, {}, {}});
+        QTimer poll;
+        poll.setSingleShot(true);
+        for (int attempt = 0; attempt < 100; ++attempt) {
+            const auto snapshot = co_await chat->get(id);
+            if (!snapshot.executions.empty() && snapshot.executions.back().outcome)
+                co_return;
+            poll.start(10ms);
+            co_await qCoro(&poll, &QTimer::timeout);
+        }
+        throw std::runtime_error{"The agent fixture turn did not finish."};
+    };
+    co_await run_turn(QStringLiteral("What is 2 + 3?"));
+    co_await chat->shutdown();
+    expect(correct_followup && server.requests == 2, "The agent did not complete the first tool round over Chat Completions.");
+    chat = make_chat();
+    co_await chat->restore();
+    const auto stored = co_await chat->get(id);
+    const auto &rounds = stored.executions.front().tool_rounds;
+    expect(rounds.size() == 1 && rounds.front().exchanges.front().result.tool == ToolId{"native.math", "calculate"} &&
+           rounds.front().exchanges.front().call.callId == "calc", "Tool exchange lost canonical identity on reopen.");
+    co_await run_turn(QStringLiteral("Repeat the result."));
+    co_await chat->shutdown();
+    expect(surviving_history && server.requests == 3, "The complete tool exchange was not available after restart.");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -417,6 +527,7 @@ int main(int argc, char **argv)
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
+        QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

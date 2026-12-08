@@ -16,6 +16,8 @@ Dialog {
     onAboutToShow: {
         const values = chat.chatSettings
         nameField.text = values.name ?? ""
+        promptMode.currentIndex = values.promptMode ?? 0
+        preview.text = ""
         rootPrompt.text = values.rootPrompt ?? ""
         httpTimeout.text = values.httpTimeout ?? ""
         answerTimeout.text = values.answerTimeout ?? ""
@@ -31,6 +33,13 @@ Dialog {
 
     Connections {
         target: dialog.chat
+        function onPromptPreviewReady(mode: int, text: string, result: var) {
+            if (dialog.opened && mode === promptMode.currentIndex && text === rootPrompt.text) {
+                preview.text = qsTr("Effective template") + "\n" + result.template + "\n\n"
+                    + qsTr("Expanded prompt") + "\n" + result.text + "\n\n"
+                    + result.context.join("\n") + "\n" + result.warnings.join("\n")
+            }
+        }
         function onChatSettingsSaved() { dialog.close() }
         function onCurrentChatChanged() { dialog.close() }
     }
@@ -61,9 +70,20 @@ Dialog {
             }
 
             Label { text: qsTr("Root prompt") }
+            ComboBox {
+                id: promptMode
+                objectName: "chatPromptMode"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Root prompt mode")
+                model: [qsTr("Inherit profile prompt"), qsTr("Extend profile prompt"), qsTr("Replace profile prompt")]
+                onCurrentIndexChanged: preview.text = ""
+            }
+
             TextArea {
                 id: rootPrompt
                 objectName: "chatRootPrompt"
+                visible: promptMode.currentIndex !== 0
+                onTextChanged: preview.text = ""
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.max(72 * dialog.uiScale, implicitHeight)
                 Accessible.name: qsTr("Root prompt")
@@ -71,6 +91,26 @@ Dialog {
                 textFormat: TextEdit.PlainText
                 wrapMode: TextEdit.Wrap
                 selectByMouse: true
+            }
+
+            Button {
+                text: qsTr("Preview root prompt")
+                enabled: !dialog.chat.commandPending
+                onClicked: {
+                    dialog.saveAttempted = true
+                    dialog.chat.previewPrompt(promptMode.currentIndex, rootPrompt.text)
+                }
+            }
+
+            TextArea {
+                id: preview
+                visible: text.length > 0
+                Layout.fillWidth: true
+                readOnly: true
+                selectByMouse: true
+                wrapMode: TextEdit.Wrap
+                textFormat: TextEdit.PlainText
+                Accessible.name: qsTr("Root prompt preview")
             }
 
             Label {
@@ -161,7 +201,7 @@ Dialog {
                 onClicked: {
                     dialog.saveAttempted = true
                     dialog.chat.saveChatSettings({
-                        name: nameField.text, rootPrompt: rootPrompt.text,
+                        name: nameField.text, rootPrompt: rootPrompt.text, promptMode: promptMode.currentIndex,
                         httpTimeout: httpTimeout.text, answerTimeout: answerTimeout.text,
                         contextTokens: contextTokens.text, maxOutputTokens: outputTokens.text,
                         temperature: temperature.text, topP: topP.text, topK: topK.text

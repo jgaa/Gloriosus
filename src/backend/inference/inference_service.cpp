@@ -13,6 +13,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <ranges>
 #include <exception>
 #include <limits>
 #include <stdexcept>
@@ -30,14 +31,39 @@ bool expired(Deadline deadline)
     return deadline && Clock::now() >= *deadline;
 }
 
+quint64 estimated_tokens(const QString &text)
+{
+    return (text.toUtf8().size() + 2) / 3;
+}
+
+quint64 estimated_tokens(const QJsonValue &value)
+{
+    return (QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact).size() + 2) / 3;
+}
+
 quint64 estimated_message_tokens(const Message &message)
 {
     quint64 tokens = 8; // Message framing and role.
     for (const auto &part : message.content) {
-        const auto *text = std::get_if<TextContent>(&part);
-        if (!text)
-            throw std::invalid_argument{"The chat context budget currently applies to text messages."};
-        tokens += (text->text.toUtf8().size() + 2) / 3;
+        if (const auto *text = std::get_if<TextContent>(&part)) {
+            tokens += estimated_tokens(text->text);
+        } else if (const auto *reasoning = std::get_if<ReasoningContent>(&part)) {
+            tokens += estimated_tokens(reasoning->text);
+        } else if (const auto *call = std::get_if<ToolCallContent>(&part)) {
+            tokens += 8 + estimated_tokens(call->callId) + estimated_tokens(call->name) + estimated_tokens(call->arguments);
+        } else if (const auto *result = std::get_if<ToolResultContent>(&part)) {
+            tokens += 8 + estimated_tokens(result->callId);
+            for (const auto &content : result->content) {
+                if (const auto *text = std::get_if<TextContent>(&content))
+                    tokens += estimated_tokens(text->text);
+                else if (const auto *structured = std::get_if<StructuredContent>(&content))
+                    tokens += estimated_tokens(structured->value);
+                else
+                    throw std::invalid_argument{"The chat context cannot estimate this tool result modality."};
+            }
+        } else {
+            throw std::invalid_argument{"The chat context cannot estimate this message part."};
+        }
     }
     return tokens;
 }
@@ -56,28 +82,41 @@ void apply_chat_context(InferenceRequest &request, const InferenceTarget &target
 
     auto &messages = request.messages;
     const auto history_begin = !messages.empty() && messages.front().role == Message::Role::System ? 1u : 0u;
-    if (messages.size() <= history_begin)
+    const auto first = messages.begin() + history_begin;
+    const auto active = std::ranges::find(messages | std::views::reverse, Message::Role::User, &Message::role);
+    if (active == messages.rend())
         throw std::invalid_argument{"A chat request has no user message."};
-    quint64 input = 4 + estimated_message_tokens(messages.back());
+    auto history = active.base() - 1;
+    quint64 input = 4;
+    for (const auto &tool : request.tools)
+        input += 8 + estimated_tokens(tool.name) + estimated_tokens(tool.description) + estimated_tokens(tool.inputSchema);
+    for (const auto &state : request.continuation)
+        input += 8 + (state.data.size() + 2) / 3;
+    for (auto message = history; message != messages.end(); ++message)
+        input += estimated_message_tokens(*message);
     if (history_begin)
         input += estimated_message_tokens(messages.front());
     if (input >= context || input > input_limit)
-        throw std::invalid_argument{"The root prompt and new message exceed the estimated chat context budget."};
+        throw std::invalid_argument{"The root prompt, tools, and active turn exceed the estimated chat context budget."};
 
     auto &output = *request.options.max_output_tokens;
     output = std::min(output, context - input);
     if (!explicit_output)
         output = std::min(output, std::max<quint64>(1, context / 2));
     input_limit = std::min(input_limit, context - output);
-    auto history = messages.size() - 1;
-    while (history >= history_begin + 2) {
-        const auto pair = estimated_message_tokens(messages[history - 2]) + estimated_message_tokens(messages[history - 1]);
-        if (pair > input_limit - input)
+    while (history != first) {
+        auto begin = history;
+        quint64 turn = 0;
+        do {
+            --begin;
+            turn += estimated_message_tokens(*begin);
+        } while (begin != first && begin->role != Message::Role::User);
+        if (begin->role != Message::Role::User || turn > input_limit - input)
             break;
-        input += pair;
-        history -= 2;
+        input += turn;
+        history = begin;
     }
-    messages.erase(messages.begin() + history_begin, messages.begin() + history);
+    messages.erase(first, history);
 }
 
 void merge_options(InferenceOptions &current, const InferenceOptions &next)
@@ -119,7 +158,7 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
         merge_options(merged, *defaults);
 
     // Deployment constraints still apply if a catalog override raises a value.
-    auto output_limit = lease.remainingOutputTokens();
+    auto output_limit = std::min(lease.remainingOutputTokens(), policy.budget.per_attempt_output_tokens);
     auto constrain = [&](const ModelDescriptor &model) {
         for (const auto limit : {model.max_output_tokens, model.contextTokens, model.context_budget}) {
             if (limit)
@@ -229,9 +268,10 @@ private:
 
 class Service final : public IInferenceService {
 public:
-    Service(QString database_path, execution::Registry &registry, Accounting &accounting, SessionLog session_log)
+    Service(QString database_path, execution::Registry &registry, Accounting &accounting, SessionLog session_log,
+            CatalogAuthorization catalog)
         : database_path_{std::move(database_path)}, registry_{registry}, accounting_{accounting},
-          session_log_{std::move(session_log)} {}
+          session_log_{std::move(session_log)}, catalog_{std::move(catalog)} {}
 
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &events, ExecutionContext context) override
@@ -265,10 +305,25 @@ public:
         auto target = co_await load_inference_target(database_path_, request.model);
         if (stopped())
             throw std::runtime_error{"Inference was interrupted before dispatch."};
+        if (!request.tools.empty() && (!catalog_ || !catalog_(context.id, id, request.tools)))
+            throw std::invalid_argument{"Inference tools do not match the authorized invocation catalog."};
+        const bool tool_content = std::ranges::any_of(request.messages, [](const auto &message) {
+            return message.role == Message::Role::Tool ||
+                std::ranges::any_of(message.content, [](const auto &part) {
+                    return std::holds_alternative<ToolCallContent>(part) || std::holds_alternative<ToolResultContent>(part);
+                });
+        });
+        if ((!request.tools.empty() || tool_content) && target.provider.deployment != ProviderConfig::Deployment::LocalServer)
+            throw std::invalid_argument{"The execution does not authorize external transfer of tool declarations or exchanges."};
         const bool explicit_output = request.options.max_output_tokens || policy.conversation_defaults.max_output_tokens;
         constrain_request(request, target, lease);
-        if (policy.purpose == execution::Purpose::Chat && policy.chat_context_tokens)
-            apply_chat_context(request, target, *policy.chat_context_tokens, explicit_output);
+        const auto has_context_limit = [](const ModelDescriptor &model) {
+            return model.contextTokens || model.context_budget || model.max_input_tokens;
+        };
+        if (policy.purpose == execution::Purpose::Chat &&
+            (policy.chat_context_tokens || has_context_limit(target.model.effective) ||
+             (target.model.discovered && has_context_limit(*target.model.discovered))))
+            apply_chat_context(request, target, policy.chat_context_tokens.value_or(1'000'000), explicit_output);
         const auto streaming = request.options.streaming.value_or(false);
         const std::string log_id = policy.storage == StoragePolicy::Persistent
             ? id.value.toString(QUuid::WithoutBraces).toStdString() : "[private]";
@@ -333,14 +388,15 @@ private:
     execution::Registry &registry_;
     Accounting &accounting_;
     SessionLog session_log_;
+    CatalogAuthorization catalog_;
 };
 
 } // namespace
 
 std::unique_ptr<IInferenceService> make_service(QString database_path, execution::Registry &registry,
-                                                Accounting &accounting, SessionLog session_log)
+                                                Accounting &accounting, SessionLog session_log, CatalogAuthorization catalog)
 {
-    return std::make_unique<Service>(std::move(database_path), registry, accounting, std::move(session_log));
+    return std::make_unique<Service>(std::move(database_path), registry, accounting, std::move(session_log), std::move(catalog));
 }
 
 } // namespace gloriosus::inference

@@ -131,6 +131,31 @@ constexpr std::array migrations{
             FOREIGN KEY(conversation_id, turn) REFERENCES conversation_turns ON DELETE CASCADE
         ) STRICT;
     )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN prompt_mode INTEGER NOT NULL DEFAULT 2
+            CHECK(prompt_mode IN (0, 1, 2));
+    )sql",
+    R"sql(
+        ALTER TABLE conversation_turns ADD COLUMN tool_rounds TEXT NOT NULL DEFAULT '[]';
+    )sql",
+    R"sql(
+        CREATE TABLE tool_grants (
+            digest TEXT PRIMARY KEY NOT NULL CHECK(length(digest) = 64),
+            conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE
+        ) STRICT;
+        INSERT INTO config (key, value) VALUES ('tool_grant_epoch', 0), ('tool_grant_salt', lower(hex(randomblob(32))));
+    )sql",
+    R"sql(
+        CREATE TABLE mcp_servers (
+            id TEXT PRIMARY KEY NOT NULL,
+            config TEXT NOT NULL,
+            catalog TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE mcp_credentials (
+            server_id TEXT PRIMARY KEY NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+            secret TEXT NOT NULL
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

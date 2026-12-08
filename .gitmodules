@@ -10,3 +10,6 @@
 [submodule "externals/qcoro"]
 	path = externals/qcoro
 	url = https://github.com/danvratil/qcoro.git
+[submodule "externals/luau"]
+	path = externals/luau
+	url = https://github.com/luau-lang/luau.git

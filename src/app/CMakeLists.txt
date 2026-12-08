@@ -16,6 +16,8 @@ qt_add_qml_module(gloriosus-ui
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
+        qml/ApprovalAlarm.qml
+        qml/ApprovalDialog.qml
         qml/ResizableSidebar.qml
         qml/SidebarEntry.qml
         qml/SidebarList.qml
@@ -27,6 +29,7 @@ qt_add_qml_module(gloriosus-ui
         qml/SettingsPane.qml
         qml/LogPane.qml
         qml/ModelsPane.qml
+        qml/McpPane.qml
         qml/ProviderFields.qml
         qml/ModelFields.qml
         qml/ModelDefaultsFields.qml
@@ -51,6 +54,8 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/events.svg
         qml/icons/data.svg
         qml/icons/mcp.svg
+        qml/icons/terminal.svg
+        qml/icons/network.svg
         qml/icons/skills.svg
 )
 target_link_libraries(gloriosus-ui
@@ -75,3 +80,7 @@ target_link_libraries(gloriosus PRIVATE
 set_target_properties(gloriosus PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 install(TARGETS gloriosus RUNTIME DESTINATION bin)
 install(FILES "${PROJECT_SOURCE_DIR}/eu.lastviking.Gloriosus.desktop" DESTINATION share/applications)
+
+if(TARGET gloriosus-luau-worker)
+    add_dependencies(gloriosus gloriosus-luau-worker)
+endif()

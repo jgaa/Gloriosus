@@ -15,9 +15,12 @@ ExecutionId Registry::registerExecution(Policy policy)
     if (policy.models.empty() || policy.models.size() > 256 || policy.external_endpoints.size() > 256 ||
         (budget.duration && (*budget.duration <= 0ms || *budget.duration > 1h)) || budget.inactivity <= 0ms ||
         budget.inactivity > 1h || budget.attempts == 0 || budget.attempts > 256 ||
+        budget.per_attempt_output_tokens == 0 || budget.per_attempt_output_tokens > 1'000'000 ||
         budget.output_tokens == 0 || budget.output_tokens > 1'000'000 ||
         budget.request_bytes <= 0 || budget.request_bytes > 4 * 1024 * 1024 ||
         budget.response_bytes <= 0 || budget.response_bytes > 16 * 1024 * 1024 ||
+        budget.tool_calls > 64 || budget.tool_bytes < 0 || budget.tool_bytes > 4 * 1024 * 1024 ||
+        budget.tool_duration <= 0ms || budget.tool_duration > 60s || policy.tools.size() > 32 ||
         (policy.conversation && !policy.conversation->isValid()) ||
         (policy.chat_context_tokens && (*policy.chat_context_tokens == 0 || *policy.chat_context_tokens > 1'000'000)) ||
         (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper) ||
@@ -53,6 +56,30 @@ Registry::Lease Registry::acquire(ExecutionId id, const ModelId &model)
     return Lease(state);
 }
 
+std::optional<Registry::ToolAccess> Registry::toolAccess(ExecutionId id) const
+{
+    const auto execution = active_.find(id.value);
+    if (execution == active_.end())
+        return std::nullopt;
+    const auto &state = *execution->second;
+    if (state.stop.stop_requested() || (state.deadline && std::chrono::steady_clock::now() >= *state.deadline))
+        return std::nullopt;
+    return ToolAccess{state.policy.tools, state.stop.get_token(), state.deadline, state.policy.budget.tool_duration,
+                      state.policy.tool_clock, state.policy.storage, state.policy.conversation};
+}
+
+bool Registry::chargeTool(ExecutionId id, qsizetype bytes, bool begin)
+{
+    if (!toolAccess(id))
+        return false;
+    auto &state = *active_.at(id.value);
+    if (bytes < 0 || bytes > state.remaining_tool_bytes || (begin && !state.remaining_tool_calls))
+        return false;
+    state.remaining_tool_calls -= begin;
+    state.remaining_tool_bytes -= bytes;
+    return true;
+}
+
 void Registry::cancel(ExecutionId id)
 {
     if (auto execution = active_.find(id.value); execution != active_.end())
@@ -85,7 +112,8 @@ void Registry::Lease::charge(InferenceId id, quint64 output_tokens)
 {
     if (!id.isValid() || state_->attempts.contains(id.value) ||
         std::cmp_greater_equal(state_->attempts.size(), policy().budget.attempts) ||
-        output_tokens == 0 || output_tokens > state_->remaining_tokens)
+        output_tokens == 0 || output_tokens > state_->remaining_tokens ||
+        output_tokens > policy().budget.per_attempt_output_tokens)
         throw std::invalid_argument{"Duplicate invocation or exhausted inference budget."};
     state_->attempts.insert(id.value);
     state_->remaining_tokens -= output_tokens;

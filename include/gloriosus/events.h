@@ -29,6 +29,7 @@ struct BackendEvent {
     };
     /** @brief Query current pending approvals after this notification. */
     struct ApprovalsChanged { ExecutionId execution; };
+    struct McpChanged {};
     struct ExecutionFinished {
         ExecutionId id;
         Outcome outcome;
@@ -36,7 +37,7 @@ struct BackendEvent {
     };
     using Payload = std::variant<ConversationChanged, ConversationRemoved,
         ProvidersChanged, ModelsChanged, ExecutionStarted, MessageChanged,
-        Output, ExecutionFinished, ModelAvailabilityChanged, ApprovalsChanged>;
+        Output, ExecutionFinished, ModelAvailabilityChanged, ApprovalsChanged, McpChanged>;
     Payload payload;
 };
 

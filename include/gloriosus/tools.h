@@ -36,6 +36,16 @@ struct AdvertisedTool {
     ToolDefinition definition;
 };
 
+/** @brief Prepared boundary information, derived by a trusted provider from validated arguments.
+ *  Disclosure contains every byte of user data sent across the boundary, excluding scoped secrets.
+ *  The provider must dispatch the same request and enforce policy again at its actual boundary.
+ */
+struct ToolTarget {
+    QString destination;
+    QString payload_disclosure;
+    bool operator==(const ToolTarget &) const = default;
+};
+
 /** @brief A validated call candidate, not an authorization grant. */
 struct ToolInvocation {
     InferenceId inference;
@@ -48,6 +58,18 @@ struct ToolResult {
     ToolResultContent result;
     Status status = Status::Failed;
     QString detail;
+    std::optional<ToolId> tool; ///< Gateway-assigned audit identity.
+};
+
+/** @brief A whole correlated tool exchange, retained under the conversation's storage policy. */
+struct ToolExchange {
+    ToolCallContent call;
+    ToolResult result;
+};
+
+struct ToolRound {
+    std::vector<Content> assistant; ///< Readable context before calls. Opaque continuation is never stored here.
+    std::vector<ToolExchange> exchanges;
 };
 
 } // namespace gloriosus

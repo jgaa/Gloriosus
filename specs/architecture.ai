@@ -145,7 +145,7 @@ DEFER general native plugin infrastructure.
 
 [session_chat]
 MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
-MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Before milestone 6 this is tool-free; milestone 6 uses the authorized tool gateway.
+MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Use the authorized tool gateway for models with supported tool calling on configured private inference servers.
 MUST chats use only enabled configured private providers. Storage policy does not grant external transfer.
 MUST ordinary chats persist settings and history via the profile SQLite storage worker. Restore the conversation index on startup and load transcripts on demand.
 MUST private (MemoryOnly) and Temporary chats and their metadata stay in RAM and expire with the backend session. Their storage mode is fixed on creation. The separate private diagnostic file opt-in still applies.
@@ -157,7 +157,7 @@ MUST send the user-owned expanded root prompt as a system message when nonempty;
 MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
 MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
-MUST before milestone 6 build subsequent text history from completed user/answer pairs; do not resend readable reasoning, partial replies or continuation state. From milestone 6 preserve complete correlated tool exchanges, and retain compatible provider continuation within the active execution as required by tools.ai. Never replay incomplete calls after restart.
+MUST build subsequent history from completed turns with complete correlated tool exchanges. Retain compatible provider continuation only within the active execution as required by tools.ai. Never replay readable reasoning across turns, partial replies or incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
 
 [agent_runtime]
@@ -186,7 +186,7 @@ MUST check attachments, provider-native tools and final transmitted payload; ret
 MUST authorize canonical request and final encoded HTTP request through common controlled transport; validate destination, headers, redirects and credential scope before sending.
 MUST inject credentials only after validation; no provider extension may bypass protected fields.
 MUST distinguish deployment from trusted authorization boundary; LAN/loopback is not proof of trust.
-MUST no model-generated approval; verify actual approval independently.
+MUST no model-generated approval. Verify one-shot and remembered user approvals independently at dispatch. Follow tools.ai for scope, chat privacy and reset.
 MUST no secrets in logs; private-data TRACE only with explicit configured opt-in and existing logging restrictions.
 MUST verify TLS normally; keep credentials out of exports and normal content.
 MUST not claim same-process interface is sandbox/security isolation.
@@ -222,7 +222,7 @@ v 2. Provider configuration, model registry, manual overrides and optional disco
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
-6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; controlled network tools; MCP stdio, legacy SSE and Streamable HTTP; agent loop and UI. Follow tools.ai and prompts.ai.
+6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
 7. Simple helper model assignments and structured inference.
 8. Local Whisper dictation and timestamped transcription.
 9. Anthropic Messages and OpenAI Responses adapters.
