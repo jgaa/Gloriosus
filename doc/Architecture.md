@@ -406,9 +406,9 @@ Respect current source/build conventions during migration. The existing `agents.
 | 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
 | 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; controlled network tools; MCP stdio, legacy SSE and Streamable HTTP clients; agent loop and UI |
-| 7 | Local Whisper dictation and timestamped transcription |
-| 8 | Anthropic Messages and OpenAI Responses adapters |
-| 9 | Simple helper model assignments and structured inference |
+| 7 | Simple helper model assignments and structured inference |
+| 8 | Local Whisper dictation and timestamped transcription |
+| 9 | Anthropic Messages and OpenAI Responses adapters |
 | 10 | Image, audio and attachment inputs; media adaptation where needed |
 | 11 | Managed llama-server lifecycle |
 
