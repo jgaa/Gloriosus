@@ -179,6 +179,10 @@ graph TD
 
 Use shared HTTP facilities and native C++ specialization for actual protocol differences. The Generic OpenAI adapter uses the bounded SSE parser and controlled HTTP transport under `src/backend/inference/http`, following `specs/sse.ai`. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
 
+### Model profiles and output conventions
+
+Model profiles distinguish capabilities, native model conventions and the effective output representation exposed by a provider. Initially, the llama.cpp adapter discovers available model-specific metadata and falls back to deterministic model-name matching for unknown fields. Guesses retain their provenance. The Chat properties allow explicit overrides, while specialized helper invocations can supply their own known conventions independently of the chat. The inference layer snapshots the effective profile for each invocation and prefers provider-normalized structured events over parsing raw text. Further discovery methods are added with providers; active inference probes come last. See [model-profiles.ai](../specs/model-profiles.ai) for the detailed requirements.
+
 ### Common inference service
 
 Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. The inference service loads the current catalog entry for the selected, enabled model and resolves defaults before validating the request. The provider adapter encodes the request and parses JSON or SSE replies. It reports cumulative usage and performance snapshots through the backpressured sink. The inference service owns accounting and awaits terminal storage before returning. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
