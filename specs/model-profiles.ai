@@ -1,0 +1,68 @@
+# Model profiles — agent specification
+# Follow architecture.ai and ../agents.md. MUST/SHOULD/DEFER have the same meaning.
+# Scope: model discovery, effective output conventions and compatibility overrides.
+
+[principles]
+MUST distinguish model capabilities, native model conventions and effective provider output representation.
+MUST identify deployment by provider instance ID + native model ID; aliases are not globally unique.
+MUST use one common inference service for chat and helper calls; no model-family branches in UI or agent loop.
+MUST prefer provider-normalized structured events over parsing model-native text.
+MUST distinguish Unknown, Unsupported and Supported capabilities; a name guess is not proof of support.
+MUST retain source per resolved field (provider metadata, name heuristic, explicit configuration; future sources as added).
+MUST keep profile data separate from credentials, permissions, execution policy and ordinary generation parameters.
+MUST use small typed C++ value types compatible with future service boundaries; no general plugin or transformation DSL.
+
+[phase1_discovery]
+MUST first support external llama.cpp server via Generic OpenAI Compatible adapter.
+MUST discover model-specific metadata from available llama-server APIs, including /props chat_template and chat_template_caps where exposed, and existing model discovery.
+MUST verify API behavior for single-model and router deployments against supported llama.cpp versions; never attribute active model metadata to a different model.
+MUST tolerate absent endpoints, missing fields, unsupported versions and malformed metadata; preserve manual configuration.
+MUST use async QCoro for network discovery, with cancellation, deadlines and bounded response sizes; no blocking UI.
+MUST not load/switch an unloaded model solely to classify it automatically; use available metadata or fallback.
+SHOULD resolve cheaply at discovery/first use; cache by deployment identity and invalidate on configuration or observed model/template changes.
+MUST not send chat content or private data in discovery; obey existing transport/privacy policy.
+
+[name_fallback]
+MUST when metadata does not establish a field, use deterministic pattern matching on native model ID/name to guess likely conventions.
+SHOULD normalize case and common path/quantization suffixes for matching only; preserve exact native ID for inference.
+MUST keep ordered, testable rules in one backend location, specific variants before broad families; ambiguous or unmatched names remain Unknown.
+SHOULD recognize relevant common families/variants (Yi-Coder, Qwen, GLM, DeepSeek, Llama, Gemma, GPT-OSS) only where conventions are established.
+MUST distinguish base/chat/instruct variants when identifiable; never assume a quantized file is chat tuned.
+MUST mark heuristic values as guesses; do not infer authorization, tool reliability or supported modalities from family name.
+MUST not infer raw output solely from a native template when provider already returns normalized fields.
+
+[profile_and_overrides]
+MUST represent effective output format independently for text, reasoning, tool calls and termination as needed.
+MUST support automatic/unknown and plain text modes, provider-structured output and explicitly supported raw conventions.
+MUST support configurable stop strings and reasoning delimiters for supported raw formats; distinguish unset/inherit from explicit empty/disabled.
+MUST distinguish native prompt template from output parsing; only expose template override where adapter supports it.
+MUST resolve per field: adapter defaults < name heuristic < discovered metadata < explicit model defaults < task/helper configuration < chat properties < explicit invocation override, subject to adapter constraints and execution policy.
+MUST chat overrides apply only to the chat's selected model invocation; unrelated helper calls use their own explicit profiles, not inherited chat format.
+MUST allow trusted application code configuring a specialized helper to supply explicit output conventions and structured response contract per invocation, without discovery or a chat object; model output itself cannot supply overrides.
+MUST snapshot effective profile at invocation start; configuration changes apply to subsequent invocations, not in-flight parsers.
+MUST expose Chat properties with Auto (resolved value and source), supported format selectors, stop strings and relevant advanced controls; allow reset to inherited defaults.
+MUST make chat overrides easy to access without changing global model configuration; retain them under existing conversation storage policy, including RAM-only chats.
+MUST reject unsupported explicit settings with actionable errors rather than silently ignoring them.
+
+[normalization]
+MUST adapters normalize provider-structured reasoning, tool calls, text and finish reasons to existing native inference events.
+MUST pass stop strings to provider when supported; for explicitly configured raw modes, bounded incremental parsing may handle delimiters split across chunks and cancel upstream on a local stop.
+MUST avoid double parsing structured provider fields; ordinary text resembling markers is not automatically a protocol event.
+MUST treat raw protocol delimiters only in the selected convention and valid parser state; unknown format defaults to conservative text handling, no guessed tool execution.
+MUST never allow generated role markers to create user/system messages, or generated content to select a parser mid-invocation.
+MUST validate complete tool calls against schema and existing policy/approval rules; no partial calls executed after truncation, error or cancellation.
+MUST preserve distinct finish outcomes including output limit, local stop, provider stop, cancellation and error as applicable; preserve native reason when available.
+MUST enforce independent execution budgets, bounded buffering and cancellation regardless of profile.
+SHOULD expose protocol anomalies without logging private payloads.
+
+[implementation_order]
+1. Typed profile/overrides, llama-server metadata discovery, deterministic name fallback, Chat properties, explicit helper invocation override, minimal necessary normalization and stop handling.
+2. Add provider-specific metadata and normalization as each additional provider is implemented; add GGUF inspection/template analysis when concrete provider needs justify it.
+3. DEFER active inference probing until passive discovery and provider support are mature. Future probes use synthetic data, explicit bounded requests, no executable tools, no private content, and report observations rather than proof.
+DEFER external profile catalogs, automatic remote rule downloads and generic parser DSL.
+
+[tests]
+MUST test missing/malformed metadata, single-model/router identity, unknown/ambiguous names, specific rule precedence, per-field overrides/reset, helper isolation, snapshot behavior and private storage policy.
+MUST test structured output not double parsed, raw delimiters split across chunks, literal marker handling, runaway generation/stop behavior, output-limit finish, cancellation and incomplete tool calls.
+MUST regression test Yi-Coder-like response containing fake user/assistant turns after a configured stop marker; only original assistant answer is emitted.
+MUST follow existing test registration and test-entry-point maintenance rules.
