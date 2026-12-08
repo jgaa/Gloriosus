@@ -145,7 +145,7 @@ DEFER general native plugin infrastructure.
 
 [session_chat]
 MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
-MUST submit return an accepted execution ID and register a tool-free chat execution using the conversation storage policy for the chosen model through the backend execution registry.
+MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Before milestone 6 this is tool-free; milestone 6 uses the authorized tool gateway.
 MUST chats use only enabled configured private providers. Storage policy does not grant external transfer.
 MUST ordinary chats persist settings and history via the profile SQLite storage worker. Restore the conversation index on startup and load transcripts on demand.
 MUST private (MemoryOnly) and Temporary chats and their metadata stay in RAM and expire with the backend session. Their storage mode is fixed on creation. The separate private diagnostic file opt-in still applies.
@@ -153,11 +153,11 @@ MUST checkpoint the user prompt before persistent inference and save terminal ou
 MUST deletion remove a chat and its transcript, resolve active work first and leave historical accounting independent.
 MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
 MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
-MUST send the configured root prompt as a system message. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.
+MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.
 MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
 MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
-MUST build subsequent text history from completed user/answer pairs; do not resend readable reasoning, partial replies or continuation state in this milestone.
+MUST before milestone 6 build subsequent text history from completed user/answer pairs; do not resend readable reasoning, partial replies or continuation state. From milestone 6 preserve complete correlated tool exchanges, and retain compatible provider continuation within the active execution as required by tools.ai. Never replay incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
 
 [agent_runtime]
@@ -168,7 +168,9 @@ MUST coroutine loop: build context -> authorize actual inference payload -> infe
 MUST bound execution steps, tokens, time, tool calls and resources.
 MUST use normalized model results; no provider-specific control flow in agent loop.
 MUST treat tool outputs and model requests as untrusted.
-PHASE1 MCP tools with explicit policy and approval enforcement.
+MUST follow tools.ai for canonical namespaced tool identity, common gateway, native and network tools, MCP transports, approval and agent loop integration.
+MUST follow prompts.ai for user-owned root templates, inheritance, authorized macro expansion and execution snapshots.
+PHASE1 native and MCP tools with explicit policy and approval enforcement.
 DEFER advanced knowledge bases, workflow DSL, persistent autonomous agents.
 
 [security_privacy]
@@ -220,7 +222,7 @@ v 2. Provider configuration, model registry, manual overrides and optional disco
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
-6. MCP, agent loop and approvals.
+6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; controlled network tools; MCP stdio, legacy SSE and Streamable HTTP; agent loop and UI. Follow tools.ai and prompts.ai.
 7. Simple helper model assignments and structured inference.
 8. Local Whisper dictation and timestamped transcription.
 9. Anthropic Messages and OpenAI Responses adapters.

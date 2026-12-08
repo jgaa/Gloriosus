@@ -27,6 +27,8 @@ struct BackendEvent {
         InferenceId invocation; ///< Distinguishes calls within one execution.
         ModelId model;
     };
+    /** @brief Query current pending approvals after this notification. */
+    struct ApprovalsChanged { ExecutionId execution; };
     struct ExecutionFinished {
         ExecutionId id;
         Outcome outcome;
@@ -34,7 +36,7 @@ struct BackendEvent {
     };
     using Payload = std::variant<ConversationChanged, ConversationRemoved,
         ProvidersChanged, ModelsChanged, ExecutionStarted, MessageChanged,
-        Output, ExecutionFinished, ModelAvailabilityChanged>;
+        Output, ExecutionFinished, ModelAvailabilityChanged, ApprovalsChanged>;
     Payload payload;
 };
 

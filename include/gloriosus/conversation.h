@@ -2,6 +2,7 @@
 
 #include "content.h"
 #include "inferenceoptions.h"
+#include "prompt.h"
 
 #include <chrono>
 
@@ -24,7 +25,8 @@ struct ConversationOptions {
     bool allowExternalTransfer = false; ///< A request, not an authorization grant.
     InferenceOptions defaults;
     InferenceTimeouts timeouts;
-    QString root_prompt;
+    QString root_prompt; ///< User template, never expanded runtime text.
+    PromptMode prompt_mode = PromptMode::Inherit;
     std::optional<quint64> context_tokens;
 };
 

@@ -6,7 +6,7 @@
 
 namespace gloriosus {
 
-/** @brief Tool declaration, not permission to execute a tool. */
+/** @brief Tool declaration with provider-compatible alias in name; not permission to execute a tool. */
 struct ToolDefinition {
     QString name;
     QString description;
