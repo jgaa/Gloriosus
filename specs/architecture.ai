@@ -219,11 +219,11 @@ v 1. QCoro; shared content types; direct service contracts; typed events.
 v 2. Provider configuration, model registry, manual overrides and optional discovery.
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
-5. SQLite conversation history, temporary/private conversations.
-6. Local Whisper dictation and timestamped transcription.
-7. Anthropic Messages and OpenAI Responses adapters.
-8. MCP, agent loop and approvals.
-9. Simple helper model assignments and structured inference.
+v 5. SQLite conversation history, temporary/private conversations.
+6. MCP, agent loop and approvals.
+7. Simple helper model assignments and structured inference.
+8. Local Whisper dictation and timestamped transcription.
+9. Anthropic Messages and OpenAI Responses adapters.
 10. Image/audio/attachment input and necessary media adaptation.
 11. Managed llama-server lifecycle.
 MUST security/privacy, validation and applicable tests accompany every milestone.
