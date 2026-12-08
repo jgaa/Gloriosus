@@ -20,6 +20,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Keep both documents consistent when architectural decisions change.
 - Read `specs/sse.ai` only when implementing, modifying, reviewing or testing SSE parsing or its HTTP streaming integration. Do not load it for unrelated tasks.
 
+- Read `specs/model-profiles.ai` when implementing, modifying, reviewing or testing model discovery, capability classification, output normalization, compatibility overrides or chat-specific inference configuration. Do not load it for unrelated tasks.
+
 ## State
 
 - New project. No backwards compatibility.
