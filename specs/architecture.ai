@@ -62,6 +62,7 @@ SHOULD local event source use ordinary Qt signals and direct delivery where safe
 DEFER event sourcing, replay logs, revision synchronization and reconnect protocols.
 
 [models]
+MUST follow model-profiles.ai for runtime model classification, effective provider output conventions, per-chat and per-invocation overrides, and incremental provider support.
 MUST own native inference and content representation; isolate wire formats in adapters.
 MUST model identity = provider instance ID + provider-specific model ID.
 MUST allow multiple configured instances of same protocol.
