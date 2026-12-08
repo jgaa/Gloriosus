@@ -49,8 +49,9 @@ public:
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    Q_INVOKABLE void newChat();
-    Q_INVOKABLE void closeChat();
+    Q_INVOKABLE void newChat(bool privateChat);
+    Q_INVOKABLE void deleteChat(const QString &id);
+    Q_INVOKABLE void copyChat(const QString &id);
     Q_INVOKABLE void selectChat(const QString &id);
     Q_INVOKABLE void selectModel(const QString &key);
     Q_INVOKABLE void saveChatSettings(const QVariantMap &values);
@@ -82,9 +83,11 @@ private:
     };
 
     QCoro::Task<void> run(QCoro::Task<void> command);
-    QCoro::Task<void> create();
+    QCoro::Task<void> create(StoragePolicy storage);
+    QCoro::Task<void> copy(ConversationId id);
     QCoro::Task<void> remove(ConversationId id);
     QCoro::Task<void> update(ConversationId id, QVariantMap values);
+    QCoro::Task<void> updateModel(ConversationId id, ModelId model);
     QCoro::Task<void> submit(ConversationId id, ModelId model, QString text);
     QCoro::Task<void> refresh();
     QCoro::Task<void> loadModels();

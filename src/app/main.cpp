@@ -260,7 +260,13 @@ int main(int argc, char **argv)
             read_timeout("inference/answerTimeoutSeconds", std::chrono::seconds::zero(), std::chrono::seconds::zero())
         };
     };
-    const auto conversations = gloriosus::chat::make_service(*inference, executions, events, profile_timeouts, session_log);
+    const auto conversations = gloriosus::chat::make_service(*inference, executions, events, profile_timeouts, session_log, database_path);
+    try {
+        QCoro::waitFor(conversations->restore());
+    } catch (const std::exception &exception) {
+        LFLOG_ERROR << "Cannot restore conversation history: " << exception.what();
+        return fail("Cannot restore conversation history. See the log for details.");
+    }
     gloriosus::ChatModel chat_model{*conversations, *model_service, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
 

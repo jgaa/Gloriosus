@@ -1,6 +1,8 @@
 #include "conversation_service.h"
+#include "history.h"
 
 #include "../execution/execution_registry.h"
+#include "../models/catalog_values.h"
 
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/iinferenceservice.h>
@@ -9,6 +11,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonDocument>
+#include <QScopedValueRollback>
 #include <QCoroTimer>
 #include <QTimer>
 
@@ -35,22 +38,37 @@ QString status(const char *source)
 }
 
 template<class Tag>
-std::string log_id(Id<Tag> id)
+std::string log_id(Id<Tag> id, bool disclose = true)
 {
-    return id.value.toString(QUuid::WithoutBraces).toStdString();
+    return disclose ? id.value.toString(QUuid::WithoutBraces).toStdString() : "[private]";
 }
 
 struct Chat {
     Conversation conversation;
     std::optional<QCoro::Task<void>> task;
 
-    bool busy() const { return task && !task->isReady(); }
+    bool writing = false;
+    bool unsaved_reply = false;
+
+    bool busy() const { return writing || (task && !task->isReady()); }
+    bool persistent() const { return conversation.summary.options.storage == StoragePolicy::Persistent; }
+
 };
 
 void validate(const ConversationOptions &options)
 {
-    if (options.storage != StoragePolicy::MemoryOnly || options.allowExternalTransfer)
-        throw std::invalid_argument{"Session chat supports memory-only storage and private providers."};
+    if (options.allowExternalTransfer)
+        throw std::invalid_argument{"Chats use configured private providers."};
+    switch (options.storage) {
+        case StoragePolicy::Persistent:
+        case StoragePolicy::Temporary:
+        case StoragePolicy::MemoryOnly:
+            break;
+        default:
+            throw std::invalid_argument{"Invalid conversation storage policy."};
+    }
+    if (options.model)
+        catalog::validate(*options.model);
     if (options.title.size() > 120)
         throw std::invalid_argument{"The chat name exceeds 120 characters."};
     if ((options.timeouts.http && (*options.timeouts.http <= 0s || *options.timeouts.http > max_inference_timeout)) ||
@@ -188,34 +206,79 @@ void log_completion(const inference::SessionLog &log, InferenceId id, const Conv
 class Session final : public Service {
 public:
     Session(IInferenceService &inference, execution::Registry &registry, IEventSource &events,
-            std::function<InferenceTimeouts()> profile_timeouts, inference::SessionLog session_log)
+            std::function<InferenceTimeouts()> profile_timeouts, inference::SessionLog session_log, QString path)
         : inference_{inference}, registry_{registry}, events_{events},
-          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)} {}
+          profile_timeouts_{std::move(profile_timeouts)}, session_log_{std::move(session_log)}, history_{std::move(path)} {}
+
+    QCoro::Task<void> restore() override
+    {
+        if (!history_.available())
+            co_return;
+        auto summaries = co_await history_.list();
+        for (auto &summary : summaries) {
+            validate(summary.options);
+            chats_.push_back(Chat{Conversation{std::move(summary), {}, {}}, {}});
+        }
+    }
 
     QCoro::Task<std::vector<ConversationSummary>> list() override
     {
         std::vector<ConversationSummary> result;
         for (const auto &chat : chats_)
             result.push_back(chat.conversation.summary);
+        std::stable_sort(result.begin(), result.end(), [](const auto &left, const auto &right) {
+            if (left.updated_at != right.updated_at)
+                return left.updated_at > right.updated_at;
+            return left.id.value > right.id.value;
+        });
         co_return result;
     }
 
     QCoro::Task<Conversation> get(ConversationId id) override
     {
-        co_return Conversation{find(id)->conversation};
+        const auto chat = find(id);
+        if (!chat->persistent() || !chat->conversation.executions.empty()) {
+            auto snapshot = chat->conversation;
+            if (chat->unsaved_reply) {
+                auto &detail = snapshot.executions.back().detail;
+                if (!detail.isEmpty())
+                    detail += u' ';
+                detail += status("Reply could not be saved to history.");
+            }
+            co_return snapshot;
+        }
+        auto snapshot = co_await history_.load(id);
+        const auto current = find(id);
+        if (!current->conversation.executions.empty())
+            co_return current->conversation;
+        co_return snapshot;
     }
 
     QCoro::Task<ConversationId> create(ConversationOptions options) override
     {
         accept();
         validate(options);
-        if (chats_.size() == max_chats)
-            throw std::invalid_argument{"Close an existing chat before starting another."};
+        const bool persistent = options.storage == StoragePolicy::Persistent;
+        if (!persistent && std::ranges::count_if(chats_, [](const Chat &chat) { return !chat.persistent(); }) >= max_chats)
+            throw std::invalid_argument{"Delete an existing private chat before starting another."};
         const ConversationId id{QUuid::createUuid()};
-        if (options.title.trimmed().isEmpty())
-            options.title = status("Chat %1").arg(next_chat_++);
-        chats_.emplace_back(Conversation{{id, std::move(options)}, {}, {}}, std::nullopt);
-        LFLOG_TRACE << "Created session chat " << log_id(id);
+        if (options.title.trimmed().isEmpty()) {
+            const auto title = persistent ? status("New chat") : status("New private chat");
+            std::set<QString> titles;
+            for (const auto &chat : chats_)
+                titles.insert(chat.conversation.summary.options.title);
+            options.title = title;
+            for (unsigned number = 2; titles.contains(options.title); ++number)
+                options.title = status("%1 %2").arg(title).arg(number);
+        }
+        ConversationSummary summary{id, std::move(options), QDateTime::currentMSecsSinceEpoch()};
+        if (persistent) {
+            if (!history_.available())
+                throw std::runtime_error{"Conversation history is unavailable."};
+            co_await history_.create(summary);
+        }
+        chats_.push_front(Chat{Conversation{std::move(summary), {}, {}}, {}});
+        LFLOG_TRACE << "Created chat " << log_id(id, persistent);
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
         co_return id;
     }
@@ -226,10 +289,15 @@ public:
         validate(options);
         auto &chat = *find(id);
         if (chat.busy())
-            throw std::invalid_argument{"Wait for the current reply before changing chat settings."};
-        chat.conversation.summary.options = std::move(options);
+            throw std::invalid_argument{"Wait for the current chat operation before changing settings."};
+        if (options.storage != chat.conversation.summary.options.storage)
+            throw std::invalid_argument{"Chat storage policy cannot be changed."};
+        QScopedValueRollback writing{chat.writing, true};
+        ConversationSummary summary{id, std::move(options), QDateTime::currentMSecsSinceEpoch()};
+        if (chat.persistent())
+            co_await history_.update(summary);
+        chat.conversation.summary = std::move(summary);
         emit events_.eventReceived({BackendEvent::ConversationChanged{id}});
-        co_return;
     }
 
     QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) override
@@ -239,7 +307,15 @@ public:
         auto &conversation = chat.conversation;
         if (chat.busy())
             throw std::invalid_argument{"This chat is already generating a reply."};
-        if (conversation.executions.size() >= max_turns || transcript_size(conversation) >= max_transcript)
+        QScopedValueRollback writing{chat.writing, true};
+        Conversation stored;
+        if (chat.persistent()) {
+            if (chat.unsaved_reply)
+                co_await save_reply(chat);
+            stored = co_await history_.load(id);
+        }
+        const auto &previous = chat.persistent() ? stored : conversation;
+        if (previous.executions.size() >= max_turns || transcript_size(previous) >= max_transcript)
             throw std::invalid_argument{"This chat has reached its session limit. Start a new chat to continue."};
 
         const auto *text = message.content.size() == 1
@@ -247,13 +323,13 @@ public:
         if (!text || text->text.size() > max_prompt || text->text.trimmed().isEmpty())
             throw std::invalid_argument{"Enter a text message of up to 16384 characters."};
 
-        const auto &options = conversation.summary.options;
+        const auto &options = previous.summary.options;
         const auto model = message.model ? message.model : options.model;
         if (!model)
             throw std::invalid_argument{"Select a chat model first."};
         const MessageId prompt{QUuid::createUuid()};
         const MessageId reply{QUuid::createUuid()};
-        auto history = text_history(conversation);
+        auto history = text_history(previous);
         if (!options.root_prompt.trimmed().isEmpty())
             history.insert(history.begin(), Message{{QUuid::createUuid()}, Message::Role::System,
                                                     {TextContent{options.root_prompt}}});
@@ -276,12 +352,26 @@ public:
             .purpose = execution::Purpose::Chat,
             .conversation = id
         });
-        conversation.summary.options.model = *model;
+        auto summary = previous.summary;
+        summary.options.model = *model;
+        summary.updated_at = QDateTime::currentMSecsSinceEpoch();
+        ConversationExecution state{execution, reply, {}, false, {}};
+        if (chat.persistent()) {
+            try {
+                co_await history_.begin(summary, int(previous.executions.size()), request.messages.back(), state);
+            } catch (...) {
+                registry_.retire(execution);
+                throw;
+            }
+            conversation = std::move(stored);
+        }
+        conversation.summary = std::move(summary);
         conversation.messages.push_back(request.messages.back());
         conversation.messages.push_back({reply, Message::Role::Assistant, {}});
-        conversation.executions.push_back({execution, reply, {}, false, {}});
+        conversation.executions.push_back(std::move(state));
 
-        LFLOG_TRACE << "Starting chat execution " << log_id(execution) << " in conversation " << log_id(id)
+        LFLOG_TRACE << "Starting chat execution " << log_id(execution, chat.persistent())
+                    << " in conversation " << log_id(id, chat.persistent())
                     << ", provider=" << log_id(model->provider) << ", model=" << model->model.toStdString()
                     << ", context messages=" << request.messages.size();
         chat.task = run(chat, std::move(request));
@@ -293,12 +383,12 @@ public:
     QCoro::Task<void> cancel(ExecutionId id) override
     {
         for (auto &chat : chats_) {
-            if (!chat.busy())
+            if (!chat.task || chat.task->isReady() || chat.conversation.executions.empty())
                 continue;
             auto &state = chat.conversation.executions.back();
             if (state.id == id && !state.outcome && !state.cancellation_requested) {
                 state.cancellation_requested = true;
-                LFLOG_DEBUG << "Cancellation requested for chat execution " << log_id(id);
+                LFLOG_DEBUG << "Cancellation requested for chat execution " << log_id(id, chat.persistent());
                 registry_.cancel(id);
                 emit events_.eventReceived({BackendEvent::ConversationChanged{chat.conversation.summary.id}});
                 break;
@@ -311,10 +401,20 @@ public:
     {
         accept();
         auto it = find(id);
-        if (it->busy())
-            throw std::invalid_argument{"Stop and wait for the current reply before closing this chat."};
+        if (it->writing)
+            throw std::invalid_argument{"Wait for the current chat operation before deleting this chat."};
+        {
+            QScopedValueRollback writing{it->writing, true};
+            if (it->task && !it->task->isReady()) {
+                if (!it->conversation.executions.empty())
+                    co_await cancel(it->conversation.executions.back().id);
+                co_await *it->task;
+            }
+            if (it->persistent())
+                co_await history_.remove(id);
+        }
+        LFLOG_TRACE << "Deleted chat " << log_id(id, it->persistent());
         chats_.erase(it);
-        LFLOG_TRACE << "Closed session chat " << log_id(id);
         emit events_.eventReceived({BackendEvent::ConversationRemoved{id}});
         co_return;
     }
@@ -324,7 +424,7 @@ public:
         stopping_ = true;
         LFLOG_DEBUG << "Shutting down chat service with " << chats_.size() << " open conversations";
         for (auto &chat : chats_) {
-            if (chat.busy())
+            if (chat.task && !chat.task->isReady() && !chat.conversation.executions.empty())
                 co_await cancel(chat.conversation.executions.back().id);
         }
         for (auto &chat : chats_) {
@@ -350,6 +450,14 @@ private:
         return it;
     }
 
+    QCoro::Task<void> save_reply(Chat &chat)
+    {
+        auto &conversation = chat.conversation;
+        co_await history_.finish(conversation.summary, int(conversation.executions.size() - 1),
+                                 conversation.messages.back(), conversation.executions.back());
+        chat.unsaved_reply = false;
+    }
+
     QCoro::Task<void> run(Chat &chat, InferenceRequest request)
     {
         // Submit returns the accepted ID and stores the owned task before it can finish.
@@ -365,13 +473,15 @@ private:
         const auto model = request.model;
         const InferenceId invocation{QUuid::createUuid()};
         ReplySink sink{conversation_id, state.id, invocation, model, reply, events_};
+        const auto execution_log_id = log_id(state.id, chat.persistent());
+        const auto inference_log_id = log_id(invocation, chat.persistent());
 
         QString error;
         try {
             if (state.cancellation_requested) {
                 state.outcome = Outcome::Cancelled;
             } else {
-                LFLOG_TRACE << "Chat execution " << log_id(state.id) << " starting inference " << log_id(invocation);
+                LFLOG_TRACE << "Chat execution " << execution_log_id << " starting inference " << inference_log_id;
                 const auto started_at = QDateTime::currentDateTimeUtc();
                 const auto start = std::chrono::steady_clock::now();
                 auto result = co_await inference_.infer(invocation, std::move(request), sink,
@@ -383,10 +493,10 @@ private:
                     std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start),
                     result.statistics);
                 if (result.finish_reason == InferenceResult::FinishReason::OutputLimit) {
-                    LFLOG_INFO << "Chat execution " << log_id(state.id) << " reached its output limit";
+                    LFLOG_INFO << "Chat execution " << execution_log_id << " reached its output limit";
                     state.detail = status("Output limit reached.");
                 } else if (result.finish_reason == InferenceResult::FinishReason::ContentFiltered) {
-                    LFLOG_WARN << "The provider filtered chat execution " << log_id(state.id);
+                    LFLOG_WARN << "The provider filtered chat execution " << execution_log_id;
                     state.detail = status("The provider filtered this reply.");
                 }
             }
@@ -394,22 +504,38 @@ private:
             state.outcome = state.cancellation_requested ? Outcome::Cancelled : Outcome::Failed;
             if (state.outcome == Outcome::Failed) {
                 // Inference errors contain validation or transport diagnostics, never server response text.
-                LFLOG_ERROR << "Chat execution " << log_id(state.id) << ", inference " << log_id(invocation)
+                LFLOG_ERROR << "Chat execution " << execution_log_id << ", inference " << inference_log_id
                             << " failed: " << exception.what();
                 error = QString::fromUtf8(exception.what());
                 state.detail = error;
             }
         }
         if (state.outcome == Outcome::Cancelled) {
-            LFLOG_INFO << "Chat execution " << log_id(state.id) << " cancelled";
+            LFLOG_INFO << "Chat execution " << execution_log_id << " cancelled";
             state.detail = status("Reply stopped.");
         } else if (state.outcome == Outcome::Completed) {
-            LFLOG_DEBUG << "Chat execution " << log_id(state.id) << " completed with "
+            LFLOG_DEBUG << "Chat execution " << execution_log_id << " completed with "
                         << reply.content.size() << " readable content parts";
         }
         registry_.retire(state.id);
-        emit events_.eventReceived({BackendEvent::MessageChanged{conversation_id, reply.id}});
-        emit events_.eventReceived({BackendEvent::ExecutionFinished{state.id, *state.outcome, std::move(error)}});
+        conversation.summary.updated_at = QDateTime::currentMSecsSinceEpoch();
+        if (chat.persistent()) {
+            try {
+                co_await save_reply(chat);
+            } catch (const std::exception &exception) {
+                chat.unsaved_reply = true;
+                LFLOG_ERROR << "Could not save terminal chat reply: " << exception.what();
+            }
+        }
+        const BackendEvent changed{BackendEvent::MessageChanged{conversation_id, reply.id}};
+        const BackendEvent finished{BackendEvent::ExecutionFinished{state.id, *state.outcome, std::move(error)}};
+        if (chat.persistent() && !chat.unsaved_reply) {
+            conversation.messages.clear();
+            conversation.executions.clear();
+        }
+        emit events_.eventReceived(changed);
+        emit events_.eventReceived(finished);
+        emit events_.eventReceived({BackendEvent::ConversationChanged{conversation_id}});
     }
 
     IInferenceService &inference_;
@@ -417,8 +543,8 @@ private:
     IEventSource &events_;
     std::function<InferenceTimeouts()> profile_timeouts_;
     inference::SessionLog session_log_;
+    History history_;
     std::list<Chat> chats_;
-    unsigned next_chat_ = 1;
     bool stopping_ = false;
 };
 
@@ -426,9 +552,10 @@ private:
 
 std::unique_ptr<Service> make_service(IInferenceService &inference, execution::Registry &registry,
                                       IEventSource &events, std::function<InferenceTimeouts()> profile_timeouts,
-                                      inference::SessionLog session_log)
+                                      inference::SessionLog session_log, QString database_path)
 {
-    return std::make_unique<Session>(inference, registry, events, std::move(profile_timeouts), std::move(session_log));
+    return std::make_unique<Session>(inference, registry, events, std::move(profile_timeouts),
+                                     std::move(session_log), std::move(database_path));
 }
 
 } // namespace gloriosus::chat

@@ -156,9 +156,9 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
 class AccountingSink final : public IInferenceEventSink {
 public:
     AccountingSink(IInferenceEventSink &sink, Attempt &attempt, quint64 output_limit, Deadline deadline,
-                   const SessionLog &session_log, bool streaming)
+                   const SessionLog &session_log, bool streaming, const std::string &log_id)
         : sink_{sink}, attempt_{attempt}, output_limit_{output_limit}, deadline_{deadline},
-          session_log_{session_log}, streaming_{streaming} {}
+          session_log_{session_log}, streaming_{streaming}, log_id_{log_id} {}
 
     void start()
     {
@@ -198,7 +198,7 @@ public:
                     std::holds_alternative<InferenceEvent::ToolDelta>(event.payload) ||
                     std::holds_alternative<Content>(event.payload))) {
             statistics.time_to_first_token = elapsed();
-            LFLOG_TRACE << "Inference " << attempt_.id.value.toString(QUuid::WithoutBraces).toStdString()
+            LFLOG_TRACE << "Inference " << log_id_
                         << " received first output after " << statistics.time_to_first_token->count() << " ms";
         }
         if (cancellation.stop_requested() || expired(deadline_))
@@ -223,6 +223,7 @@ private:
     Deadline deadline_;
     const SessionLog &session_log_;
     bool streaming_;
+    const std::string &log_id_;
     std::optional<Clock::time_point> start_;
 };
 
@@ -269,14 +270,16 @@ public:
         if (policy.purpose == execution::Purpose::Chat && policy.chat_context_tokens)
             apply_chat_context(request, target, *policy.chat_context_tokens, explicit_output);
         const auto streaming = request.options.streaming.value_or(false);
-        LFLOG_TRACE << "Inference " << id.value.toString(QUuid::WithoutBraces).toStdString()
+        const std::string log_id = policy.storage == StoragePolicy::Persistent
+            ? id.value.toString(QUuid::WithoutBraces).toStdString() : "[private]";
+        LFLOG_TRACE << "Inference " << log_id
                     << " resolved provider type=" << target.provider.type.toStdString()
                     << ", private deployment=" << (target.provider.deployment == ProviderConfig::Deployment::LocalServer)
                     << ", streaming=" << request.options.streaming.value_or(false);
 
         Attempt attempt{id, context.id, request.model, policy.purpose, policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
-        AccountingSink sink(events, attempt, output_tokens, deadline, session_log_, streaming);
+        AccountingSink sink(events, attempt, output_tokens, deadline, session_log_, streaming, log_id);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,
             policy.budget.inactivity,
             [&](const QByteArray &body) {
@@ -284,7 +287,7 @@ public:
                     throw std::runtime_error{"Inference was interrupted before dispatch."};
                 lease.charge(id, output_tokens);
                 sink.start();
-                LFLOG_DEBUG << "Dispatching inference " << id.value.toString(QUuid::WithoutBraces).toStdString()
+                LFLOG_DEBUG << "Dispatching inference " << log_id
                             << " with " << output_tokens << " reserved output tokens";
                 if (session_log_.tracePrivateData())
                     session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),

@@ -143,9 +143,13 @@ MUST apply original privacy policy to derived data and subprocess outputs.
 DEFER general native plugin infrastructure.
 
 [session_chat]
-MILESTONE4 backend session conversation service owns in-memory transcripts and one active turn per chat; different chats can stream independently.
-MUST submit return an accepted execution ID and register a memory-only, tool-free chat execution for the chosen model through the backend execution registry.
-MUST session chat use only enabled configured private providers; external transfer approval and SQLite chat history are outside this milestone.
+MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
+MUST submit return an accepted execution ID and register a tool-free chat execution using the conversation storage policy for the chosen model through the backend execution registry.
+MUST chats use only enabled configured private providers. Storage policy does not grant external transfer.
+MUST ordinary chats persist settings and history via the profile SQLite storage worker. Restore the conversation index on startup and load transcripts on demand.
+MUST private (MemoryOnly) and Temporary chats and their metadata stay in RAM and expire with the backend session. Their storage mode is fixed on creation. The separate private diagnostic file opt-in still applies.
+MUST checkpoint the user prompt before persistent inference and save terminal outcome, answer and readable reasoning together. Recover a pending turn from a prior session as interrupted without rerunning inference.
+MUST deletion remove a chat and its transcript, resolve active work first and leave historical accounting independent.
 MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
 MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
 MUST send the configured root prompt as a system message. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.

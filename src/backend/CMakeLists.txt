@@ -1,5 +1,6 @@
 add_library(gloriosus-backend STATIC
     conversation/conversation_service.cpp
+    conversation/history.cpp
     execution/execution_registry.cpp
     inference/accounting.cpp
     inference/http/http_transport.cpp

@@ -95,6 +95,42 @@ constexpr std::array migrations{
         CREATE INDEX idx_inference_stats_time ON inference_statistics(started_at);
         CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id);
     )sql",
+    R"sql(
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            provider_id TEXT,
+            model_id TEXT,
+            defaults TEXT NOT NULL,
+            root_prompt TEXT NOT NULL,
+            context_tokens INTEGER CHECK(context_tokens BETWEEN 1 AND 1000000),
+            http_seconds INTEGER CHECK(http_seconds BETWEEN 1 AND 3600),
+            answer_seconds INTEGER CHECK(answer_seconds BETWEEN 0 AND 3600),
+            CHECK((provider_id IS NULL) = (model_id IS NULL))
+        ) STRICT;
+        CREATE INDEX idx_conversations_updated ON conversations(updated_at DESC);
+        CREATE TABLE conversation_turns (
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 63),
+            execution_id TEXT NOT NULL,
+            prompt_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            reply_id TEXT NOT NULL,
+            outcome INTEGER CHECK(outcome IN (0, 1, 2)),
+            detail TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(conversation_id, position)
+        ) STRICT;
+        CREATE TABLE conversation_reply_parts (
+            conversation_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            position INTEGER NOT NULL CHECK(position >= 0),
+            reasoning INTEGER NOT NULL CHECK(reasoning IN (0, 1)),
+            text TEXT NOT NULL,
+            PRIMARY KEY(conversation_id, turn, position),
+            FOREIGN KEY(conversation_id, turn) REFERENCES conversation_turns ON DELETE CASCADE
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

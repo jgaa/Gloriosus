@@ -2,6 +2,9 @@
 
 #include <gloriosus/logging.h>
 
+#include <QClipboard>
+#include <QGuiApplication>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -201,16 +204,22 @@ QHash<int, QByteArray> ChatModel::roleNames() const
     return {{User, "userMessage"}, {Answer, "answer"}, {Reasoning, "reasoning"}, {Status, "statusText"}};
 }
 
-void ChatModel::newChat()
+void ChatModel::newChat(bool privateChat)
 {
     if (!shutting_down_ && !command_pending_)
-        command_task_ = run(create());
+        command_task_ = run(create(privateChat ? StoragePolicy::MemoryOnly : StoragePolicy::Persistent));
 }
 
-void ChatModel::closeChat()
+void ChatModel::deleteChat(const QString &id)
 {
-    if (!shutting_down_ && !command_pending_ && selected_.isValid() && !generating())
-        command_task_ = run(remove(selected_));
+    if (!shutting_down_ && !command_pending_)
+        command_task_ = run(remove({QUuid{id}}));
+}
+
+void ChatModel::copyChat(const QString &id)
+{
+    if (!shutting_down_ && !command_pending_)
+        command_task_ = run(copy({QUuid{id}}));
 }
 
 void ChatModel::selectChat(const QString &id)
@@ -224,12 +233,10 @@ void ChatModel::selectChat(const QString &id)
 
 void ChatModel::selectModel(const QString &key)
 {
-    if (selected_.isValid() && model_ids_.contains(key)) {
-        LFLOG_TRACE << "Chat selected model " << key.toStdString()
-                    << " for conversation " << currentChat().toStdString();
-        model_choices_.insert(selected_.value, key);
-        emit currentModelChanged();
-    }
+    const auto model = model_ids_.constFind(key);
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
+        model != model_ids_.cend() && model_choices_.value(selected_.value) != key)
+        command_task_ = run(updateModel(selected_, *model));
 }
 
 void ChatModel::saveChatSettings(const QVariantMap &values)
@@ -268,11 +275,42 @@ QCoro::Task<void> ChatModel::run(QCoro::Task<void> command)
     refreshSoon();
 }
 
-QCoro::Task<void> ChatModel::create()
+QCoro::Task<void> ChatModel::create(StoragePolicy storage)
 {
     ConversationOptions options;
-    options.storage = StoragePolicy::MemoryOnly;
+    options.storage = storage;
     setChat(co_await conversations_.create(std::move(options)));
+}
+
+QCoro::Task<void> ChatModel::copy(ConversationId id)
+{
+    const auto conversation = co_await conversations_.get(id);
+    auto title = conversation.summary.options.title.simplified();
+    title.replace(u'\\', QStringLiteral("\\\\")).replace(u'#', QStringLiteral("\\#"));
+    QString markdown = QStringLiteral("# ") + title + QStringLiteral("\n\n");
+    for (const auto &message : conversation.messages) {
+        markdown += (message.role == Message::Role::User ? tr("## You") : tr("## Assistant"))
+            + QStringLiteral("\n\n");
+        QString answer;
+        QString reasoning;
+        for (const auto &part : message.content) {
+            if (const auto *text = std::get_if<TextContent>(&part))
+                answer += text->text;
+            else if (const auto *thought = std::get_if<ReasoningContent>(&part))
+                reasoning += thought->text;
+        }
+        if (!reasoning.isEmpty()) {
+            reasoning.replace(u'\n', QStringLiteral("\n> "));
+            markdown += QStringLiteral("> **") + tr("Reasoning") + QStringLiteral("**\n>\n> ")
+                + reasoning + QStringLiteral("\n\n");
+        }
+        if (!answer.isEmpty())
+            markdown += answer + QStringLiteral("\n\n");
+        const auto execution = std::ranges::find(conversation.executions, message.id, &ConversationExecution::reply);
+        if (execution != conversation.executions.end() && !execution->detail.isEmpty())
+            markdown += QStringLiteral("> ") + execution->detail.simplified() + QStringLiteral("\n\n");
+    }
+    QGuiApplication::clipboard()->setText(markdown);
 }
 
 QCoro::Task<void> ChatModel::remove(ConversationId id)
@@ -314,6 +352,19 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
     emit chatSettingsSaved();
 }
 
+QCoro::Task<void> ChatModel::updateModel(ConversationId id, ModelId model)
+{
+    auto snapshot = co_await conversations_.get(id);
+    auto options = std::move(snapshot.summary.options);
+    options.model = model;
+    co_await conversations_.update(id, std::move(options));
+    const auto model_key = key(model);
+    LFLOG_TRACE << "Chat selected model " << model_key.toStdString();
+    model_choices_.insert(id.value, model_key);
+    if (selected_ == id)
+        emit currentModelChanged();
+}
+
 QCoro::Task<void> ChatModel::submit(ConversationId id, ModelId model, QString text)
 {
     SubmitMessage message{{TextContent{text}}, model, {}};
@@ -341,8 +392,13 @@ QCoro::Task<void> ChatModel::refresh()
             QVariantList chats;
             const auto summaries = co_await conversations_.list();
             bool selected_exists = false;
-            for (const auto &chat : summaries) {
-                chats.append(QVariantMap{{"key", key(chat.id)}, {"label", chat.options.title}});
+            auto grouped = summaries;
+            std::stable_partition(grouped.begin(), grouped.end(), [](const ConversationSummary &chat) {
+                return chat.options.storage != StoragePolicy::Persistent;
+            });
+            for (const auto &chat : grouped) {
+                chats.append(QVariantMap{{"key", key(chat.id)}, {"label", chat.options.title},
+                    {"section", chat.options.storage == StoragePolicy::Persistent ? tr("Saved chats") : tr("Private chats")}});
                 if (chat.options.model && !model_choices_.contains(chat.id.value))
                     model_choices_.insert(chat.id.value, key(*chat.options.model));
                 selected_exists |= chat.id == selected_;
@@ -352,13 +408,18 @@ QCoro::Task<void> ChatModel::refresh()
                 emit chatsChanged();
             }
             if (!selected_exists)
-                setChat(summaries.empty() ? ConversationId{} : summaries.back().id);
+                setChat(summaries.empty() ? ConversationId{} : summaries.front().id);
         }
         if (selected_.isValid()) {
             const auto id = selected_;
-            auto snapshot = co_await conversations_.get(id);
-            if (id == selected_)
-                show(std::move(snapshot));
+            try {
+                auto snapshot = co_await conversations_.get(id);
+                if (id == selected_)
+                    show(std::move(snapshot));
+            } catch (...) {
+                if (id == selected_ && !list_dirty_)
+                    throw;
+            }
         }
         if (std::exchange(models_dirty_, false)) {
             loading_models_ = true;

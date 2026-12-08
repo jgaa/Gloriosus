@@ -31,6 +31,7 @@ struct ConversationOptions {
 struct ConversationSummary {
     ConversationId id;
     ConversationOptions options;
+    qint64 updated_at = 0; ///< UTC Unix milliseconds.
 };
 
 struct ConversationExecution {

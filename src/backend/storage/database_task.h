@@ -95,7 +95,7 @@ public:
         const auto value = QString::fromUtf8(bytes);
         if (!data || value.toUtf8() != bytes) {
             LFLOG_TRACE << "SQLite backend storage: " << operation_ << ", invalid text in result column " << column;
-            throw std::runtime_error{"Invalid model catalog text."};
+            throw std::runtime_error{"Invalid profile database text."};
         }
         return value;
     }
@@ -103,6 +103,11 @@ public:
     int integer(int column) const
     {
         return sqlite3_column_int(statement_.get(), column);
+    }
+
+    qint64 integer64(int column) const
+    {
+        return sqlite3_column_int64(statement_.get(), column);
     }
 
     bool isNull(int column) const { return sqlite3_column_type(statement_.get(), column) == SQLITE_NULL; }

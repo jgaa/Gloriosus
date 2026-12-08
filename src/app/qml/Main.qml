@@ -55,6 +55,21 @@ ApplicationWindow {
         onModeChanged: Themes.apply(theme, mode)
     }
 
+    Settings {
+        id: general
+        location: window.preferencesUrl
+        category: "general"
+        property bool enterToSend: true
+    }
+
+    Settings {
+        id: chatLayout
+        location: window.preferencesUrl
+        category: "chat"
+        property real sidebarWidth: 250
+        property alias composerHeight: chatPane.composerHeight
+    }
+
     Action {
         id: settingsAction
         text: qsTr("Settings")
@@ -289,8 +304,12 @@ ApplicationWindow {
             currentIndex: window.destinations.findIndex(destination => destination.route === window.route)
 
             ChatPane {
+                id: chatPane
+                enterToSend: general.enterToSend
                 objectName: "pane-chat"
                 chat: window.chatModel
+                sidebarWidth: chatLayout.sidebarWidth
+                onSidebarWidthAdjusted: width => chatLayout.sidebarWidth = width
                 uiScale: window.uiScale
                 onOpenModelsRequested: window.route = "models"
             }
@@ -320,6 +339,8 @@ ApplicationWindow {
             }
 
             SettingsPane {
+                enterToSend: general.enterToSend
+                onEnterToSendRequested: enabled => general.enterToSend = enabled
                 objectName: "settingsPane"
                 uiScale: window.uiScale
                 preferencesUrl: window.preferencesUrl

@@ -157,7 +157,7 @@ Dialog {
                 objectName: "saveChatSettings"
                 text: qsTr("Save")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
-                enabled: !dialog.chat.commandPending && nameField.text.trim().length > 0
+                enabled: !dialog.chat.commandPending && !dialog.chat.generating && nameField.text.trim().length > 0
                 onClicked: {
                     dialog.saveAttempted = true
                     dialog.chat.saveChatSettings({

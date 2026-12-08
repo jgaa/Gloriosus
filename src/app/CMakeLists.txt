@@ -16,6 +16,9 @@ qt_add_qml_module(gloriosus-ui
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
+        qml/ResizableSidebar.qml
+        qml/SidebarEntry.qml
+        qml/SidebarList.qml
         qml/ChatSettingsDialog.qml
         qml/NavigationButton.qml
         qml/RoundedToolTip.qml
@@ -29,6 +32,10 @@ qt_add_qml_module(gloriosus-ui
         qml/ModelDefaultsFields.qml
     RESOURCES
         qml/icons/chat.svg
+        qml/icons/new-chat.svg
+        qml/icons/private-chat.svg
+        qml/icons/send.svg
+        qml/icons/stop.svg
         qml/icons/translate.svg
         qml/icons/image.svg
         qml/icons/video.svg

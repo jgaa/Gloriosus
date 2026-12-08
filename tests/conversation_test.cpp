@@ -25,6 +25,7 @@
 
 #include <chrono>
 #include <iostream>
+#include <source_location>
 #include <sstream>
 #include <stdexcept>
 
@@ -49,7 +50,7 @@ public:
         IInferenceEventSink &sink, ExecutionContext context) override
     {
         auto lease = registry_.acquire(context.id, request.model);
-        expect(lease.policy().storage == StoragePolicy::MemoryOnly &&
+        expect(lease.policy().storage == expected_storage &&
             lease.policy().external_endpoints.empty() && lease.policy().conversation.has_value(),
             "Chat did not register a private session execution.");
         expect(request.options.streaming == true && request.tools.empty(), "Chat did not force tool-free streaming.");
@@ -107,6 +108,7 @@ public:
             throw std::runtime_error{"Cancelled by test."};
     }
 
+    StoragePolicy expected_storage = StoragePolicy::MemoryOnly;
     bool paced = false;
     int next_stage = 0;
     execution::Registry &registry_;
@@ -120,7 +122,8 @@ public:
     int calls = 0;
 };
 
-QCoro::Task<void> until(auto test, std::chrono::milliseconds timeout = 800ms)
+QCoro::Task<void> until(auto test, std::chrono::milliseconds timeout = 800ms,
+                       std::source_location caller = std::source_location::current())
 {
     QTimer tick;
     tick.setSingleShot(true);
@@ -129,7 +132,8 @@ QCoro::Task<void> until(auto test, std::chrono::milliseconds timeout = 800ms)
         tick.start(2ms);
         co_await qCoro(tick).waitForTimeout();
     }
-    expect(test(), "Timed out waiting for a chat event.");
+    if (!test())
+        throw std::runtime_error{"Timed out waiting for a chat event at line " + std::to_string(caller.line()) + "."};
 }
 
 QCoro::Task<void> send(IConversationService &service, ConversationId chat, ModelId model, QString text)
@@ -291,6 +295,85 @@ void copy_selection(QQuickWindow &window, QQuickItem &text, const QString &expec
     QMetaObject::invokeMethod(&text, "deselect");
 }
 
+QCoro::Task<void> check_history(QString path, IEventSource &events, execution::Registry &registry,
+                               Inference &inference)
+{
+    auto session = chat::make_service(inference, registry, events, {}, {}, path);
+    co_await session->restore();
+    ConversationOptions normal;
+    normal.title = QStringLiteral("Saved transcript");
+    normal.root_prompt = QStringLiteral("Saved instructions");
+    normal.context_tokens = 4096;
+    normal.defaults.temperature = 0.4;
+    normal.timeouts.answer = 0s;
+    const auto saved = co_await session->create(normal);
+    const auto private_id = co_await session->create({.title = QStringLiteral("Private"),
+                                                     .storage = StoragePolicy::MemoryOnly});
+    co_await session->create({.title = QStringLiteral("Temporary"), .storage = StoragePolicy::Temporary});
+
+    const ModelId model{{QUuid::createUuid()}, QStringLiteral("history:model")};
+    inference.hold = false;
+    inference.fail = false;
+    int finished = 0;
+    QObject observer;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (std::holds_alternative<BackendEvent::ExecutionFinished>(event.payload))
+            ++finished;
+    });
+    co_await send(*session, private_id, model, QStringLiteral("private-only"));
+    co_await until([&] { return finished == 1; });
+
+    inference.expected_storage = StoragePolicy::Persistent;
+    co_await send(*session, saved, model, QStringLiteral("saved prompt"));
+    co_await until([&] { return finished == 2; });
+    expect((co_await session->list()).front().id == saved, "A new reply did not move the saved chat to the top.");
+    inference.hold = true;
+    co_await send(*session, saved, model, QStringLiteral("cancelled prompt"));
+    const auto calls = inference.calls;
+    co_await until([&] { return inference.calls != calls; });
+    co_await session->shutdown();
+    session.reset();
+
+    auto reopened = chat::make_service(inference, registry, events, {}, {}, path);
+    co_await reopened->restore();
+    const auto summaries = co_await reopened->list();
+    expect(summaries.size() == 1 && summaries.front().id == saved, "Private or temporary history survived restart.");
+    const auto snapshot = co_await reopened->get(saved);
+    const auto &options = snapshot.summary.options;
+    expect(options.title == normal.title && options.root_prompt == normal.root_prompt &&
+        options.model == model && options.context_tokens == 4096 &&
+        options.defaults.temperature == 0.4 && options.timeouts.answer == 0s &&
+        snapshot.executions.size() == 2 && snapshot.executions[0].outcome == Outcome::Completed &&
+        snapshot.executions[1].outcome == Outcome::Cancelled &&
+        std::get<ReasoningContent>(snapshot.messages.at(1).content.at(0)).text == "think" &&
+        std::get<TextContent>(snapshot.messages.at(1).content.at(1)).text == "final" &&
+        std::get<TextContent>(snapshot.messages.at(3).content.at(1)).text == "partial",
+        "Saved settings or complete and cancelled turns did not round-trip.");
+    co_await reopened->remove(saved);
+    co_await reopened->shutdown();
+    auto empty = chat::make_service(inference, registry, events, {}, {}, path);
+    co_await empty->restore();
+    expect((co_await empty->list()).empty(), "A deleted conversation reappeared after restart.");
+    inference.expected_storage = StoragePolicy::MemoryOnly;
+}
+
+void open_row_menu(QQuickWindow &window, QQuickItem &entry)
+{
+    auto *row = find_item(entry, QStringLiteral("sidebarRowButton"));
+    expect(row, "The sidebar entry has no action button.");
+    row->forceActiveFocus();
+    QKeyEvent key{QEvent::KeyPress, Qt::Key_Menu, Qt::NoModifier};
+    QCoreApplication::sendEvent(&window, &key);
+}
+
+void press_key(QQuickWindow &window, int key, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+{
+    QKeyEvent press{QEvent::KeyPress, key, modifiers};
+    QKeyEvent release{QEvent::KeyRelease, key, modifiers};
+    QCoreApplication::sendEvent(&window, &press);
+    QCoreApplication::sendEvent(&window, &release);
+}
+
 QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelService &models, Inference &inference)
 {
     ProviderConfig draft;
@@ -328,10 +411,26 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         auto *picker = pane->findChild<QQuickItem *>("chatModelPicker");
         auto *availability = pane->findChild<QQuickItem *>("chatModelAvailability");
         expect(prompt && button && transcript && picker && availability, "The chat pane did not create its controls.");
-        co_await until([&] { return !chat.loadingModels() && !chat.currentChat().isEmpty(); });
+        auto *new_private = pane->findChild<QQuickItem *>("newPrivateChatButton");
+        expect(new_private && chat.currentChat().isEmpty(), "The private-chat control is missing or auto-created a chat.");
+        QMetaObject::invokeMethod(new_private, "clicked");
+        co_await until([&] { return !chat.loadingModels() && !chat.currentChat().isEmpty() && !chat.chats().isEmpty(); });
         expect(!picker->isVisible() && availability->isVisible() &&
             availability->property("text").toString().contains("set Deployment to Private server"),
             "The excluded loopback provider did not have an actionable explanation.");
+
+        auto *composer = pane->findChild<QQuickItem *>("chatComposer");
+        auto *divider = pane->findChild<QQuickItem *>("chatComposerDivider");
+        expect(composer && divider && pane->property("enterToSend").toBool(),
+            "Resizable composer controls or the default Enter shortcut are missing.");
+        pane->setHeight(285);
+        pane->setProperty("uiScale", 2);
+        co_await until([&] {
+            return transcript->height() >= 60 && composer->height() >= 60 &&
+                composer->mapToItem(pane, {0, composer->height()}).y() <= pane->height();
+        });
+        pane->setHeight(window.height());
+        pane->setProperty("uiScale", 1.5);
 
         draft.deployment = ProviderConfig::Deployment::LocalServer;
         co_await models.updateProvider(draft, {});
@@ -339,8 +438,19 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         expect(picker->isVisible() && !availability->isVisible() &&
             transcript->height() > 0 && prompt->width() > 0,
             "The picker did not update after explicitly classifying the provider as private.");
+        pane->setProperty("composerHeight", 1);
+        co_await until([&] { return qFuzzyCompare(composer->height(), 60.0); });
+        divider->forceActiveFocus();
+        press_key(window, Qt::Key_Up);
+        co_await until([&] { return composer->height() > 60; });
+        pane->setProperty("composerHeight", 2000);
+        co_await until([&] { return qFuzzyCompare(transcript->height(), 60.0); });
+        pane->setProperty("composerHeight", 120);
+        co_await until([&] { return qFuzzyCompare(composer->height(), 180.0); });
         using namespace Qt::StringLiterals;
-        auto *settings_button = pane->findChild<QQuickItem *>("chatSettingsButton");
+        auto *list = pane->findChild<QQuickItem *>("chatSidebarList");
+        co_await until([&] { return list && find_item(*list, QStringLiteral("sidebarSettingsButton")); });
+        auto *settings_button = find_item(*list, QStringLiteral("sidebarSettingsButton"));
         expect(settings_button && settings_button->isEnabled(), "Chat settings were unavailable.");
         QMetaObject::invokeMethod(settings_button, "clicked");
         auto *name = pane->findChild<QQuickItem *>("chatName");
@@ -356,10 +466,21 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
             {"temperature", u"0.25"_s}, {"maxOutputTokens", u"800"_s}, {"topP", u"0.9"_s}};
         chat.saveChatSettings(overrides);
         prompt->forceActiveFocus();
+        prompt->setProperty("text", QStringLiteral("Draft"));
+        prompt->setProperty("cursorPosition", 5);
+        const auto calls_before_enter = inference.calls;
+        press_key(window, Qt::Key_Return, Qt::ControlModifier);
+        expect(chat.draft() == "Draft\n" && inference.calls == calls_before_enter,
+            "Ctrl+Enter did not insert a newline without sending.");
+        pane->setProperty("enterToSend", false);
+        press_key(window, Qt::Key_Return);
+        expect(chat.draft() == "Draft\n\n" && inference.calls == calls_before_enter,
+            "Enter sent a message with the shortcut disabled.");
+        pane->setProperty("enterToSend", true);
         prompt->setProperty("text", QStringLiteral("private diagnostic test prompt"));
         expect(chat.draft() == "private diagnostic test prompt" && button->isEnabled(), "Editing the prompt did not enable Send.");
         inference.paced = true;
-        QMetaObject::invokeMethod(button, "clicked");
+        press_key(window, Qt::Key_Return);
         QQuickItem *reasoning = nullptr;
         QQuickItem *toggle = nullptr;
         QQuickItem *answer_view = nullptr;
@@ -406,6 +527,31 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
             chat.data(chat.index(1), Qt::UserRole + 3).toString() == "think more now" &&
             chat.data(chat.index(1), Qt::UserRole + 4).toString() == "Reply stopped.",
             "The transcript lost stopped output, separate reasoning or cancellation status.");
+        auto *private_entry = find_item(*list, QStringLiteral("sidebarEntry"));
+        auto *menu = pane->findChild<QObject *>("chatContextMenu");
+        auto *copy = pane->findChild<QObject *>("copyChatMenuItem");
+        expect(private_entry && menu && copy, "The chat row context menu is missing.");
+        open_row_menu(window, *private_entry);
+        co_await until([&] { return menu->property("visible").toBool(); });
+        QMetaObject::invokeMethod(copy, "triggered");
+        QMetaObject::invokeMethod(menu, "close");
+        co_await until([&] { return QGuiApplication::clipboard()->text().contains("## Assistant"); });
+        const auto copied = QGuiApplication::clipboard()->text();
+        expect(copied.startsWith("# Test chat name") && copied.contains("private diagnostic test prompt") &&
+            copied.contains("> think more now") && copied.contains("**partial**"),
+            "The chat clipboard export omitted Markdown, prompts or reasoning.");
+
+        auto *new_saved = pane->findChild<QQuickItem *>("newChatButton");
+        expect(new_saved, "The saved-chat creation action is missing.");
+        QMetaObject::invokeMethod(new_saved, "clicked");
+        co_await until([&] { return chat.chats().size() == 2; });
+        const auto entries = chat.chats();
+        expect(entries.at(0).toMap().value("section") == "Private chats" &&
+            entries.at(1).toMap().value("section") == "Saved chats" &&
+            entries.at(1).toMap().value("key") == chat.currentChat(),
+            "Private and saved chats were not grouped in separate ordered sections.");
+        expect(pane->property("composerHeight").toDouble() == 120,
+            "Creating another chat reset the composer preference.");
     } catch (...) {
         failure = std::current_exception();
     }
@@ -439,9 +585,10 @@ int main(int argc, char **argv)
         expect(directory.isValid(), "Cannot create a chat fixture profile.");
         const auto database_path = directory.filePath("test.sqlite");
         expect(QCoro::waitFor(storage::initialize_database(database_path)), "Cannot create the fixture database.");
+        QCoro::waitFor(check_history(database_path, events, registry, inference));
         const auto models = make_model_service(database_path, events);
         const auto ui_service = chat::make_service(inference, registry, events,
-            [] { return InferenceTimeouts{303s, 80s}; }, session_log);
+            [] { return InferenceTimeouts{303s, 80s}; }, session_log, database_path);
         inference.fail = false;
         QCoro::waitFor(check_ui(*ui_service, events, *models, inference));
 

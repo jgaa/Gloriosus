@@ -16,10 +16,12 @@ Pane {
     required property bool sidebarCollapsed
     required property string themeId
     required property int colorMode
+    property bool enterToSend: true
 
     readonly property var themes: Themes.entries
     readonly property int themeIndex: Math.max(0, themes.findIndex(theme => theme.id === themeId))
 
+    signal enterToSendRequested(bool enabled)
     signal logRequested()
     signal scaleRequested(int value)
     signal sidebarRequested(bool collapsed)
@@ -218,10 +220,32 @@ Pane {
                             width: card.availableWidth
                             sourceComponent: pane.section === "logging" ? loggingPage
                                 : pane.section === "inference" ? inferencePage
-                                : pane.section === "appearance" ? appearancePage : emptyPage
+                                : pane.section === "appearance" ? appearancePage
+                                : pane.section === "general" ? generalPage : emptyPage
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Component {
+        id: generalPage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            CheckBox {
+                objectName: "enterToSend"
+                text: qsTr("Send chat messages with Enter")
+                checked: pane.enterToSend
+                onToggled: pane.enterToSendRequested(checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Ctrl+Enter inserts a new line. Turn this off to use the Send button.")
+                wrapMode: Text.Wrap
             }
         }
     }

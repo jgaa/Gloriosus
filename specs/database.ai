@@ -1,6 +1,6 @@
 # Gloriosus database changes — agent specification
-# Companion: architecture.ai. Scope: provider/model configuration and inference accounting.
-# Provider/model configuration uses schema v3. Inference accounting uses schema v4.
+# Companion: architecture.ai. Scope: provider/model configuration, inference accounting, and conversation history.
+# Provider/model configuration uses schema v3. Inference accounting uses schema v4. Conversation history uses schema v5.
 
 [migrations]
 MUST use existing profile data/gloriosus.sqlite3 and storage worker.
@@ -77,3 +77,12 @@ CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id)
 # No JSON SQL functions or new dependency required.
 # Test unknown vs zero, currency coverage, duplicate invocation, failed/cancelled accounting, catalog deletion, privacy exclusions and override survival.
 DEFER analytics dashboards, aggregate tables, price catalogs, billing reconciliation, generic database framework.
+
+[conversation_history]
+MUST store only Persistent conversation metadata, settings, submitted prompts, and readable reply parts.
+MUST use stable chat, execution, and message IDs; store the selected provider/model as identity snapshots.
+MUST use UTC Unix milliseconds for last update, including creation, settings changes, accepted prompts and terminal replies.
+MUST commit the prompt and pending turn before dispatch, and commit terminal outcome and ordered answer/reasoning in one transaction on completion, failure or cancellation.
+MUST treat an unfinished turn from an earlier session as interrupted; never replay it automatically.
+MUST cascade transcript deletion when deleting a conversation. Do not cascade conversation deletion to inference accounting.
+MUST exclude Temporary and MemoryOnly contents, settings and identifiers from these tables. Never store provider continuation state, request payloads, or credentials in transcript storage.
