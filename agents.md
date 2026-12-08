@@ -20,6 +20,11 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Keep both documents consistent when architectural decisions change.
 - Read `specs/sse.ai` only when implementing, modifying, reviewing or testing SSE parsing or its HTTP streaming integration. Do not load it for unrelated tasks.
 
+- Read `specs/model-profiles.ai` when implementing, modifying, reviewing or testing model discovery, capability classification, output normalization, compatibility overrides or chat-specific inference configuration. Do not load it for unrelated tasks.
+
+- Read `specs/tools.ai` when implementing or reviewing tool contracts, registry, native/network/MCP tools, approvals or agent loop.
+- Read `specs/prompts.ai` when implementing or reviewing root prompts, macro expansion, chat prompt settings or context construction.
+
 ## State
 
 - New project. No backwards compatibility.
@@ -69,7 +74,7 @@ both light and dark palettes and at narrow widths with increased scale.
 
 ## Safety and protocol invariants
 
-- All data received from any external sources is untrusted. Everything must be carefully parsed and validated. This includes data from the LLM, unless it's specifically marked as "Trusted" in it's configuration.
+- All data received from any external sources is untrusted. Everything must be carefully parsed and validated, including data from models marked trusted. Trust configuration never bypasses structural validation or authorization.
 - Be generous with trace and debug log statements so troubleshooting is simple. 
 - TRACE failures must identify the operation and failed validation or storage/SQL stage, expected versus observed versions when applicable, and native error codes. A generic numeric failure alone is insufficient; never log bound SQL values, file contents, keys or sealed payloads to supply this detail.
 - Never log private keys, sealed payloads, or plaintext message/file contents (except on TRACE level when `[] Log private data` is checked in settings))

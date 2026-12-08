@@ -54,6 +54,108 @@ constexpr std::array migrations{
             PRIMARY KEY (provider_id, model_id)
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE model_discovery (
+            provider_id TEXT NOT NULL,
+            model_id TEXT COLLATE BINARY NOT NULL,
+            descriptor TEXT NOT NULL,
+            PRIMARY KEY (provider_id, model_id),
+            FOREIGN KEY (provider_id, model_id)
+                REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+    )sql",
+    R"sql(
+        CREATE TABLE inference_statistics (
+            id TEXT PRIMARY KEY NOT NULL,
+            execution_id TEXT NOT NULL,
+            conversation_id TEXT,
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            purpose TEXT,
+            started_at INTEGER NOT NULL,
+            duration_ms INTEGER CHECK(duration_ms >= 0),
+            first_token_ms INTEGER CHECK(first_token_ms >= 0),
+            input_tokens INTEGER CHECK(input_tokens >= 0),
+            output_tokens INTEGER CHECK(output_tokens >= 0),
+            total_tokens INTEGER CHECK(total_tokens >= 0),
+            reasoning_tokens INTEGER CHECK(reasoning_tokens >= 0),
+            cached_input_tokens INTEGER CHECK(cached_input_tokens >= 0),
+            cache_write_tokens INTEGER CHECK(cache_write_tokens >= 0),
+            cost_amount TEXT,
+            cost_currency TEXT,
+            prompt_processing_ms INTEGER CHECK(prompt_processing_ms >= 0),
+            generation_ms INTEGER CHECK(generation_ms >= 0),
+            prompt_tokens_per_second REAL CHECK(prompt_tokens_per_second >= 0),
+            generation_tokens_per_second REAL CHECK(generation_tokens_per_second >= 0),
+            outcome INTEGER NOT NULL CHECK(outcome IN (0,1,2)),
+            metadata TEXT,
+            CHECK((cost_amount IS NULL) = (cost_currency IS NULL))
+        ) STRICT;
+        CREATE INDEX idx_inference_stats_model ON inference_statistics(provider_id, model_id, started_at);
+        CREATE INDEX idx_inference_stats_time ON inference_statistics(started_at);
+        CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id);
+    )sql",
+    R"sql(
+        CREATE TABLE conversations (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            updated_at INTEGER NOT NULL,
+            provider_id TEXT,
+            model_id TEXT,
+            defaults TEXT NOT NULL,
+            root_prompt TEXT NOT NULL,
+            context_tokens INTEGER CHECK(context_tokens BETWEEN 1 AND 1000000),
+            http_seconds INTEGER CHECK(http_seconds BETWEEN 1 AND 3600),
+            answer_seconds INTEGER CHECK(answer_seconds BETWEEN 0 AND 3600),
+            CHECK((provider_id IS NULL) = (model_id IS NULL))
+        ) STRICT;
+        CREATE INDEX idx_conversations_updated ON conversations(updated_at DESC);
+        CREATE TABLE conversation_turns (
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 63),
+            execution_id TEXT NOT NULL,
+            prompt_id TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            reply_id TEXT NOT NULL,
+            outcome INTEGER CHECK(outcome IN (0, 1, 2)),
+            detail TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(conversation_id, position)
+        ) STRICT;
+        CREATE TABLE conversation_reply_parts (
+            conversation_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            position INTEGER NOT NULL CHECK(position >= 0),
+            reasoning INTEGER NOT NULL CHECK(reasoning IN (0, 1)),
+            text TEXT NOT NULL,
+            PRIMARY KEY(conversation_id, turn, position),
+            FOREIGN KEY(conversation_id, turn) REFERENCES conversation_turns ON DELETE CASCADE
+        ) STRICT;
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN prompt_mode INTEGER NOT NULL DEFAULT 2
+            CHECK(prompt_mode IN (0, 1, 2));
+    )sql",
+    R"sql(
+        ALTER TABLE conversation_turns ADD COLUMN tool_rounds TEXT NOT NULL DEFAULT '[]';
+    )sql",
+    R"sql(
+        CREATE TABLE tool_grants (
+            digest TEXT PRIMARY KEY NOT NULL CHECK(length(digest) = 64),
+            conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE
+        ) STRICT;
+        INSERT INTO config (key, value) VALUES ('tool_grant_epoch', 0), ('tool_grant_salt', lower(hex(randomblob(32))));
+    )sql",
+    R"sql(
+        CREATE TABLE mcp_servers (
+            id TEXT PRIMARY KEY NOT NULL,
+            config TEXT NOT NULL,
+            catalog TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE mcp_credentials (
+            server_id TEXT PRIMARY KEY NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+            secret TEXT NOT NULL
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

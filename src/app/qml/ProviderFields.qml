@@ -9,9 +9,9 @@ ColumnLayout {
 
     required property real uiScale
     required property bool existing
-    required property bool discoveryAvailable
+    readonly property bool canDiscover: active.checked && discover.checked
 
-    signal removeRequested()
+    signal connectionEdited()
 
     function reset(values: var) {
         nameField.text = values.name ?? ""
@@ -20,7 +20,7 @@ ColumnLayout {
         modelPath.text = values.models_path ?? ""
         active.checked = values.enabled ?? true
         deployment.currentIndex = (values.deployment ?? 2) - 1
-        discover.checked = values.discovery ?? false
+        discover.checked = values.discovery ?? true
         clearSecret()
         advanced.checked = false
         defaults.reset(values)
@@ -78,7 +78,45 @@ ColumnLayout {
         Accessible.name: qsTr("Server base URL")
         placeholderText: "http://llama-server:8080"
         inputMethodHints: Qt.ImhUrlCharactersOnly
+        onTextEdited: fields.connectionEdited()
         selectByMouse: true
+    }
+
+    Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Model listing path")
+    }
+
+    TextField {
+        id: modelPath
+        Layout.fillWidth: true
+        Accessible.name: qsTr("Model listing path")
+        placeholderText: "/v1/models"
+        onTextEdited: fields.connectionEdited()
+        selectByMouse: true
+    }
+
+    Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: fields.existing ? qsTr("Replace API key") : qsTr("API key (optional)")
+    }
+
+    TextField {
+        id: secret
+        Layout.fillWidth: true
+        Accessible.name: fields.existing ? qsTr("Replace API key") : qsTr("API key")
+        echoMode: TextInput.Password
+        onTextEdited: fields.connectionEdited()
+    }
+
+    CheckBox {
+        id: removeKey
+        visible: fields.existing
+        enabled: secret.text.length === 0
+        text: qsTr("Clear saved API key")
+        onToggled: fields.connectionEdited()
     }
 
     CheckBox {
@@ -101,12 +139,20 @@ ColumnLayout {
             id: deployment
             Layout.fillWidth: true
             Accessible.name: qsTr("Deployment")
-            model: [qsTr("Local server"), qsTr("Remote or LAN server"), qsTr("Cloud server")]
+            model: [qsTr("Private server (localhost or LAN)"), qsTr("External server"), qsTr("Cloud server")]
+        }
+
+        Label {
+            visible: deployment.currentIndex > 0
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            text: qsTr("Chat lists models on private servers. Choose Private server only for infrastructure you trust with your chat data.")
         }
 
         CheckBox {
             id: active
             text: qsTr("Provider enabled")
+            onToggled: fields.connectionEdited()
         }
 
         Label {
@@ -123,44 +169,10 @@ ColumnLayout {
             selectByMouse: true
         }
 
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: qsTr("Model listing path")
-        }
-
-        TextField {
-            id: modelPath
-            Layout.fillWidth: true
-            Accessible.name: qsTr("Model listing path")
-            placeholderText: "/v1/models"
-            selectByMouse: true
-        }
-
         CheckBox {
             id: discover
-            visible: fields.discoveryAvailable
             text: qsTr("Enable model discovery")
-        }
-
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: fields.existing ? qsTr("Replace API key") : qsTr("API key (optional)")
-        }
-
-        TextField {
-            id: secret
-            Layout.fillWidth: true
-            Accessible.name: fields.existing ? qsTr("Replace API key") : qsTr("API key")
-            echoMode: TextInput.Password
-        }
-
-        CheckBox {
-            id: removeKey
-            visible: fields.existing
-            enabled: secret.text.length === 0
-            text: qsTr("Clear saved API key")
+            onToggled: fields.connectionEdited()
         }
 
         Label {
@@ -175,11 +187,5 @@ ColumnLayout {
             Layout.fillWidth: true
             uiScale: fields.uiScale
         }
-    }
-
-    Button {
-        visible: fields.existing
-        text: qsTr("Remove provider")
-        onClicked: fields.removeRequested()
     }
 }

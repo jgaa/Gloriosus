@@ -12,7 +12,10 @@ ColumnLayout {
     readonly property alias topP: topPField.text
     readonly property alias outputDefault: outputField.text
 
+    property var inherited: ({})
+
     function reset(values: var) {
+        inherited = values
         temperatureField.text = values.temperature ?? ""
         topPField.text = values.topP ?? ""
         outputField.text = values.outputDefault ?? ""
@@ -30,7 +33,7 @@ ColumnLayout {
         id: temperatureField
         Layout.fillWidth: true
         Accessible.name: qsTr("Default temperature")
-        placeholderText: qsTr("Inherit")
+        placeholderText: fields.inherited.inheritedTemperature || qsTr("Inherit")
         inputMethodHints: Qt.ImhFormattedNumbersOnly
         selectByMouse: true
     }
@@ -45,7 +48,7 @@ ColumnLayout {
         id: topPField
         Layout.fillWidth: true
         Accessible.name: qsTr("Default top-p")
-        placeholderText: qsTr("Inherit")
+        placeholderText: fields.inherited.inheritedTopP || qsTr("Inherit")
         inputMethodHints: Qt.ImhFormattedNumbersOnly
         selectByMouse: true
     }
@@ -60,7 +63,7 @@ ColumnLayout {
         id: outputField
         Layout.fillWidth: true
         Accessible.name: qsTr("Default output tokens")
-        placeholderText: qsTr("Inherit")
+        placeholderText: fields.inherited.inheritedOutputDefault || qsTr("Inherit")
         inputMethodHints: Qt.ImhDigitsOnly
         selectByMouse: true
     }

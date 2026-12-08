@@ -1,0 +1,225 @@
+#include "approvals.h"
+
+#include "../storage/database_task.h"
+
+#include <gloriosus/ieventsource.h>
+
+#include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QScopedValueRollback>
+#include <QCoroTimer>
+
+#include <algorithm>
+
+namespace gloriosus::tools {
+namespace {
+
+using namespace std::chrono_literals;
+using namespace storage;
+
+constexpr auto epoch_sql = "SELECT CAST(value AS INTEGER) FROM config WHERE key='tool_grant_epoch'";
+
+QString digest(const QString &salt, const ToolApproval &approval, const QJsonObject &schema,
+               ApprovalDecision decision, ApprovalScope scope)
+{
+    QJsonArray fields{"tool-grant-v1", salt, approval.tool.name_space, approval.tool.name, approval.revision, schema,
+        qint64(approval.effects), int(decision), int(scope)};
+    if (decision == ApprovalDecision::Chat)
+        fields.append(approval.conversation->value.toString(QUuid::WithoutBraces));
+    if (scope == ApprovalScope::Specific) {
+        fields.append(approval.destination);
+        const auto request = approval.payload_disclosure.isEmpty()
+            ? QJsonValue(approval.arguments) : QJsonValue(approval.payload_disclosure);
+        fields.append(request);
+    }
+    const auto json = QJsonDocument(fields).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(QCryptographicHash::hash(json, QCryptographicHash::Sha256).toHex());
+}
+
+bool found_epoch(Database &db, qint64 epoch)
+{
+    auto row = db.prepare(epoch_sql);
+    return row.next() && row.integer64(0) == epoch;
+}
+
+} // namespace
+
+bool Approvals::Request::active() const
+{
+    return !context.cancellation.stop_requested() && std::chrono::steady_clock::now() < expires;
+}
+
+QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, QJsonObject schema,
+                                                         ExecutionContext context)
+{
+    if (pending_.size() >= 32 || context.id != approval.execution || resetting_)
+        co_return Authorization{};
+    approval.id = QUuid::createUuid();
+    approval.can_remember = approval.conversation.has_value() && (!approval.persistent_chat || !path_.isEmpty());
+    const auto now = std::chrono::steady_clock::now();
+    const auto expires = std::min(context.deadline.value_or(now + 60s), now + 60s);
+    Request request{std::move(approval), context, expires, QTimer{}, {}};
+    if (!request.active())
+        co_return Authorization{};
+
+    const auto generation = generation_;
+    const auto &info = request.approval;
+    qint64 epoch = -1;
+    QString salt = session_salt_;
+    if (info.can_remember) {
+        if (info.persistent_chat) {
+            struct StoredGrants { qint64 epoch; QString salt; bool matches; };
+            auto state = co_await database_task(path_, "check tool grants", Access::Read, [info, schema](Database &db) {
+                auto key = db.prepare("SELECT value FROM config WHERE key='tool_grant_salt'");
+                if (!key.next())
+                    throw std::runtime_error{"The tool grant store is unavailable."};
+                const auto salt = key.text(0);
+                auto row = db.prepare(R"sql(
+                    SELECT value, EXISTS(SELECT 1 FROM tool_grants WHERE digest IN (?, ?, ?, ?))
+                    FROM config WHERE key='tool_grant_epoch'
+                )sql", digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Specific),
+                       digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Tool),
+                       digest(salt, info, schema, ApprovalDecision::Always, ApprovalScope::Specific),
+                       digest(salt, info, schema, ApprovalDecision::Always, ApprovalScope::Tool));
+                if (!row.next())
+                    throw std::runtime_error{"The tool grant store is unavailable."};
+                return StoredGrants{row.integer64(0), salt, row.integer(1) != 0};
+            });
+            epoch = state.epoch;
+            salt = std::move(state.salt);
+            if (state.matches && request.active() && generation == generation_ && !resetting_)
+                co_return Authorization{ApprovalDecision::Always, generation, epoch, {}, {}, true};
+        } else {
+            const auto grants = private_grants_.constFind(info.conversation->value);
+            const auto specific = digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Specific);
+            const auto tool = digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Tool);
+            if (grants != private_grants_.cend() && (grants->contains(specific) || grants->contains(tool)))
+                co_return Authorization{ApprovalDecision::Chat, generation, -1, {}, info.conversation, true};
+        }
+    }
+
+    if (!request.active() || generation != generation_ || resetting_ || pending_.size() >= 32)
+        co_return Authorization{};
+    request.approval.sequence = ++sequence_;
+    request.wake.setSingleShot(true);
+    request.wake.setTimerType(Qt::PreciseTimer);
+    const std::stop_callback stop{context.cancellation, [&timer = request.wake] {
+        QMetaObject::invokeMethod(&timer, [&timer] { timer.start(0ms); }, Qt::QueuedConnection);
+    }};
+    pending_.emplace(info.id, &request);
+    request.wake.start(std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(expires - std::chrono::steady_clock::now())));
+    emit events_.eventReceived({BackendEvent::ApprovalsChanged{context.id}});
+    co_await qCoro(request.wake).waitForTimeout();
+
+    pending_.erase(info.id);
+    emit events_.eventReceived({BackendEvent::ApprovalsChanged{context.id}});
+    if (!request.active() || !request.decision)
+        co_return Authorization{};
+
+    const auto [decision, scope] = *request.decision;
+    if (decision == ApprovalDecision::Once)
+        co_return Authorization{decision, generation_};
+    const auto selected_generation = request.decision_generation;
+    if (decision == ApprovalDecision::Deny || selected_generation != generation_ || resetting_)
+        co_return Authorization{};
+    if (info.persistent_chat && selected_generation != generation) {
+        epoch = co_await database_task(path_, "check tool grant reset", Access::Read, [](Database &db) {
+            auto row = db.prepare(epoch_sql);
+            if (!row.next())
+                throw std::runtime_error{"The tool grant store is unavailable."};
+            return row.integer64(0);
+        });
+    }
+    if (!request.active() || selected_generation != generation_ || resetting_)
+        co_return Authorization{};
+    co_return Authorization{decision, selected_generation, epoch, digest(salt, info, schema, decision, scope),
+        decision == ApprovalDecision::Chat ? info.conversation : std::nullopt};
+}
+
+bool Approvals::current(const Authorization &authorization) const
+{
+    return authorization.decision != ApprovalDecision::Deny &&
+        (authorization.decision == ApprovalDecision::Once ||
+         (!resetting_ && authorization.generation == generation_));
+}
+
+QCoro::Task<bool> Approvals::finalize(const Authorization &authorization)
+{
+    if (!current(authorization))
+        co_return false;
+    if (authorization.decision == ApprovalDecision::Once)
+        co_return true;
+    if (authorization.database_epoch < 0 && authorization.conversation) {
+        if (!authorization.existing) {
+            auto &grants = private_grants_[authorization.conversation->value];
+            if (grants.size() >= 256 && !grants.contains(authorization.digest))
+                co_return false;
+            grants.insert(authorization.digest);
+        }
+        co_return true;
+    }
+    const auto stored = co_await database_task(path_, "authorize tool grant",
+        authorization.existing ? Access::Read : Access::Write, [authorization](Database &db) {
+            if (!found_epoch(db, authorization.database_epoch))
+                return false;
+            if (!authorization.existing) {
+                const auto chat = authorization.conversation
+                    ? std::optional{authorization.conversation->value.toString(QUuid::WithoutBraces)} : std::nullopt;
+                db.write("INSERT OR IGNORE INTO tool_grants(digest, conversation_id) VALUES (?, ?)",
+                         authorization.digest, chat);
+            }
+            return true;
+        });
+    co_return stored && current(authorization);
+}
+
+void Approvals::forgetConversation(ConversationId id)
+{
+    private_grants_.remove(id.value);
+}
+
+QCoro::Task<std::vector<ToolApproval>> Approvals::pending(ExecutionId execution)
+{
+    std::vector<ToolApproval> result;
+    for (const auto &[id, request] : pending_)
+        if ((execution.isValid() ? request->approval.execution == execution : request->approval.conversation.has_value()) &&
+            !request->decision && request->active())
+            result.push_back(request->approval);
+    std::ranges::sort(result, std::greater{}, &ToolApproval::sequence);
+    co_return result;
+}
+
+QCoro::Task<void> Approvals::resolve(QUuid id, ApprovalDecision decision, ApprovalScope scope)
+{
+    const auto it = pending_.find(id);
+    if (it == pending_.end() || it->second->decision || !it->second->active())
+        co_return;
+    const auto &approval = it->second->approval;
+    if ((decision != ApprovalDecision::Deny && decision != ApprovalDecision::Once &&
+         decision != ApprovalDecision::Chat && decision != ApprovalDecision::Always) ||
+        (scope != ApprovalScope::Specific && scope != ApprovalScope::Tool) ||
+        (decision == ApprovalDecision::Chat && !approval.can_remember) ||
+        (decision == ApprovalDecision::Always && (!approval.can_remember || !approval.persistent_chat)))
+        throw std::invalid_argument{"This approval choice is not available."};
+    it->second->decision = {decision, scope};
+    it->second->decision_generation = generation_;
+    it->second->wake.start(0ms);
+}
+
+QCoro::Task<void> Approvals::resetGrants()
+{
+    if (resetting_)
+        co_return;
+    QScopedValueRollback resetting{resetting_, true};
+    ++generation_;
+    private_grants_.clear();
+    if (!path_.isEmpty()) {
+        co_await database_task(path_, "reset tool grants", Access::Write, [](Database &db) {
+            db.write("UPDATE config SET value=value+1 WHERE key='tool_grant_epoch'");
+            db.write("DELETE FROM tool_grants");
+        });
+    }
+}
+
+} // namespace gloriosus::tools

@@ -7,6 +7,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QStringList>
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -40,6 +41,21 @@ struct OperationDescriptor {
     QJsonObject limits; ///< Validated operation-specific constraints.
 };
 
+/** @brief Empty modality metadata leaves text compatibility unknown. */
+inline bool accepts_text_exchange(const OperationDescriptor &operation)
+{
+    return operation.combinations.empty() || std::ranges::any_of(operation.combinations, [](const auto &mode) {
+        const auto text = Modality::Text;
+        const bool text_input = (mode.requiredInput.empty() && mode.optionalInput.empty()) ||
+            std::ranges::find(mode.requiredInput, text) != mode.requiredInput.end() ||
+            std::ranges::find(mode.optionalInput, text) != mode.optionalInput.end();
+        const bool text_output = mode.output.empty() || std::ranges::find(mode.output, text) != mode.output.end();
+        return text_input && text_output && std::ranges::all_of(mode.requiredInput, [text](Modality input) {
+            return input == text;
+        });
+    });
+}
+
 /** @brief Discovered or configured model; absent capabilities are unknown.
  *  Do not assume that another deployment of the same model behaves identically.
  */
@@ -55,6 +71,8 @@ struct ModelDescriptor {
     std::optional<quint64> max_input_tokens;
     std::optional<quint64> max_output_tokens;
     QJsonObject metadata;
+    QString group;
+    InferenceOptions defaults; ///< Defaults advertised by the model deployment.
 };
 
 /** @brief Explicit user overrides; absent fields inherit discovered/default values.
@@ -70,6 +88,10 @@ struct ModelOverrides {
     std::optional<quint64> max_input_tokens;
     std::optional<quint64> max_output_tokens;
     std::optional<quint64> context_budget;
+    std::optional<QString> group;
+    std::optional<std::vector<OperationDescriptor::FeatureSupport>> generation_features;
+    std::optional<std::vector<Modality>> input_modalities;
+    std::optional<std::vector<Modality>> output_modalities;
 };
 
 /** @brief Persistent model configuration, independent of discovery refreshes. */
@@ -86,6 +108,7 @@ struct ModelRecord {
     ModelConfig config;
     std::optional<ModelDescriptor> discovered;
     ModelDescriptor effective;
+    QString defaultGroup; ///< Advertised or inferred group before the user override.
 };
 
 } // namespace gloriosus

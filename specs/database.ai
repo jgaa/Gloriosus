@@ -1,6 +1,6 @@
 # Gloriosus database changes — agent specification
-# Companion: architecture.ai. Scope: provider/model configuration and inference accounting.
-# Provider/model configuration uses schema v2. Inference accounting remains specified below.
+# Companion: architecture.ai. Scope: provider/model configuration, inference accounting, and conversation history.
+# Provider/model configuration uses schema v3. Inference accounting uses schema v4. Conversation history starts at v5. Root prompt modes use v6; complete tool rounds use v7.
 
 [migrations]
 MUST use existing profile data/gloriosus.sqlite3 and storage worker.
@@ -15,7 +15,9 @@ MUST persist provider instance stable UUID, implementation key, display name, en
 MUST store credentials separately from ordinary configuration/export; no plaintext credential in catalog JSON.
 MUST persist model configurations keyed by (provider_id, model_id); native IDs are case-sensitive strings.
 MUST persist manual/enabled flags, explicit metadata overrides and inference defaults independently of discovery snapshots.
-MAY cache discovery metadata separately; refresh must never overwrite user settings.
+MUST persist the latest successful normalized discovery snapshot in model_discovery, keyed by (provider_id, model_id).
+MUST replace the snapshot in one transaction. Keep a configuration row for each manual, discovered, or previously discovered model with user settings. Hide absent nonmanual models until rediscovered.
+MUST remove configuration and discovery rows when their provider is deleted; historical inference rows remain independent.
 MUST version serialized options/metadata; validate on read and write; preserve unknown provider arguments subject to policy.
 MUST never persist execution-specific private data in configuration.
 SHOULD use simple provider/model tables and JSON columns for evolving typed configuration, not EAV or speculative normalization.
@@ -32,7 +34,7 @@ MUST normalize token totals without double-counting reasoning/cache subsets; pre
 MUST collect cumulative streaming statistics in memory, merge supplied fields, finalize once; duplicate delivery of same invocation must not create another row.
 MUST record eligible terminal rows via storage worker even when original task cancellation has fired; use bounded backend-owned cleanup, not detached work.
 MUST report sanitized storage failure without replaying inference.
-MUST persist only Persistent executions; Temporary and MemoryOnly statistics remain in RAM, including metadata and IDs.
+MUST persist accounting records only for Persistent executions. Temporary and MemoryOnly accounting records remain in RAM, including metadata and IDs. The explicit private file logging opt-in is a separate diagnostics path.
 MUST no prompts, responses, raw provider payloads, credentials, endpoints, arbitrary labels or sensitive diagnostic strings in accounting rows.
 MUST respect explicit deletion and privacy policies; ordinary provider/model/conversation deletion does not automatically erase historical statistics.
 MUST aggregate costs separately by currency with exact decimal arithmetic and show coverage (reported count / invocation count); no zero substitution for missing cost.
@@ -75,3 +77,21 @@ CREATE INDEX idx_inference_stats_execution ON inference_statistics(execution_id)
 # No JSON SQL functions or new dependency required.
 # Test unknown vs zero, currency coverage, duplicate invocation, failed/cancelled accounting, catalog deletion, privacy exclusions and override survival.
 DEFER analytics dashboards, aggregate tables, price catalogs, billing reconciliation, generic database framework.
+
+[conversation_history]
+MUST store only Persistent conversation metadata, settings, submitted prompts, and readable reply parts.
+MUST use stable chat, execution, and message IDs; store the selected provider/model as identity snapshots.
+MUST use UTC Unix milliseconds for last update, including creation, settings changes, accepted prompts and terminal replies.
+MUST commit the prompt and pending turn before dispatch, and commit terminal outcome and ordered answer/reasoning in one transaction on completion, failure or cancellation.
+MUST treat an unfinished turn from an earlier session as interrupted; never replay it automatically.
+MUST cascade transcript deletion when deleting a conversation. Do not cascade conversation deletion to inference accounting.
+MUST exclude Temporary and MemoryOnly contents, settings and identifiers from these tables. Never store provider continuation state, request payloads, or credentials in transcript storage.
+
+MUST store the conversation root template and explicit prompt mode. Upgrade v5 strings to Replace, including empty strings because v5 treated an empty root as no system message and did not store an unset marker.
+MUST checkpoint each complete tool round before continuing inference and include the completed rounds in the terminal turn transaction, including canonical tool identity, wire alias and original call ID. Never store opaque provider continuation or approval snapshots. Omit unfinished rounds from history; unsuccessful turns are excluded from inference replay.
+
+[tool_grants]
+MUST schema v8 store salted grant fingerprints and an optional conversation foreign key with cascading removal. Never store raw approval arguments, URLs or command lines in grant records. The reset epoch prevents an approval authorized before a reset from being saved after it. Reset grants and advance the epoch in one transaction.
+
+[mcp]
+MUST schema v9 store configured servers and sanitized cached catalogs separately from their write-only credentials. Deleting a server cascades to its credential. Display restored tool metadata as stale until successful discovery. Preserve tool switches by exact name across unchanged connections and invalidate approval revisions when connection or credential configuration changes.

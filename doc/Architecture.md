@@ -125,7 +125,8 @@ Most orchestration can run on the main Qt event loop. Coroutines do not move com
 |---|---|
 | QML and view models | Main Qt thread |
 | Agent and service orchestration | Main event loop |
-| HTTP/SSE and process I/O | Asynchronous Qt APIs |
+| HTTP transport | Qt Network with QCoro |
+| Process I/O | Asynchronous Qt APIs |
 | SQLite | Storage worker |
 | Whisper inference | Dedicated worker |
 | Heavy media processing and parsing | Worker or subprocess |
@@ -151,7 +152,7 @@ Keep provider-specific options and metadata available through validated extensio
 
 ### Provider selection and configuration
 
-The Models page lists configured models. Its **+ Add model** entry offers supported provider types and configured instances. The first type is **OpenAI Compatible**, with manual model IDs for existing servers such as llama.cpp. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
+The Models page lists saved provider instances. **+ Add provider** offers **General OpenAI** for OpenAI-compatible servers such as llama.cpp. Users can save an instance with an empty catalog or preview its catalog first, then save both together. The selected provider shows grouped models, per-model settings and enable switches. Groups use the provider’s advertised family when available. Otherwise the catalog extracts a base family and major generation from the model name or native ID. A saved group override takes priority. **+ Add model** accepts a manual native ID for that provider. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
 
 A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
 
@@ -159,7 +160,7 @@ The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`
 
 ### Configurable providers and models
 
-Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional. The local catalog initially accepts manual model IDs and reports discovery as unavailable until a transport and provider adapter are selected. Refreshing discovery never overwrites user settings.
+Protocols are native C++ implementations. Provider types supply defaults and describe configurable properties; provider instances contain user settings (including base URL, endpoint paths, discovery and authentication configuration); model records contain discovery metadata, explicit overrides and inference defaults. Discovery is optional. Qt Network and QCoro fetch a bounded JSON catalog from the saved server base URL and model list path, which defaults to `/v1/models`. A successful refresh replaces the discovery snapshot in one SQLite transaction. Matching uses the exact native ID within the provider. User overrides, groups, enabled states and manual entries persist across refreshes. Absent discovered-only entries disappear from settings and selection while their user settings remain available if the IDs return. Failed and cancelled requests leave the catalog intact.
 
 Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
 
@@ -176,11 +177,15 @@ graph TD
     RES --> INF[Inference service]
 ```
 
-Use shared HTTP/SSE facilities and native C++ specialization for actual protocol differences. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
+Use shared HTTP facilities and native C++ specialization for actual protocol differences. The Generic OpenAI adapter uses the bounded SSE parser and controlled HTTP transport under `src/backend/inference/http`, following `specs/sse.ai`. Defer scripting, generic REST engines, external provider profile formats and plugin ABI until real implementations justify them.
+
+### Model profiles and output conventions
+
+Model profiles distinguish capabilities, native model conventions and the effective output representation exposed by a provider. Initially, the llama.cpp adapter discovers available model-specific metadata and falls back to deterministic model-name matching for unknown fields. Guesses retain their provenance. The Chat properties allow explicit overrides, while specialized helper invocations can supply their own known conventions independently of the chat. The inference layer snapshots the effective profile for each invocation and prefers provider-normalized structured events over parsing raw text. Further discovery methods are added with providers; active inference probes come last. See [model-profiles.ai](../specs/model-profiles.ai) for the detailed requirements.
 
 ### Common inference service
 
-Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
+Chat, media and stateless helper operations call the same backend-local inference service. It resolves model and options, authorizes canonical input, dispatches to a configured provider, normalizes events and records eligible statistics. Each invocation has an ID distinct from its parent execution. The inference service loads the current catalog entry for the selected, enabled model and resolves defaults before validating the request. The provider adapter encodes the request and parses JSON or SSE replies. It reports cumulative usage and performance snapshots through the backpressured sink. The inference service owns accounting and awaits terminal storage before returning. A helper can perform a bounded structured inference without creating a conversation or an autonomous agent. Use explicit task-to-model assignments when helpers are implemented; automatic routing is deferred.
 
 Adapters encode and decode their wire protocol and never execute application tools. Use controlled HTTP transport to authorize the encoded destination, headers, redirects and final payload before injecting scoped credentials. Deployment (embedded, loopback, LAN or cloud) does not establish trust. Native code is still trusted process code; this interface is not a sandbox.
 
@@ -206,7 +211,7 @@ graph TD
     R2 --> M3[Model C]
 ```
 
-The generic adapter discovers available model IDs where supported, permits manually configured IDs, and selects one explicitly per request. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
+The generic adapter discovers available model IDs where supported, permits manually configured IDs, and sends the exact native model ID with each Chat Completions request. The configured path defaults to `/v1/chat/completions`, relative to the provider base URL. It supports non-streaming JSON and streaming SSE, with separate typed text and reasoning and validated tool-call data. It sends a bearer header only when an API key is configured. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
 
 A model lease can be added when needed for managed model lifetimes; cloud and external endpoints must not pay for unnecessary resource-management machinery.
 
@@ -252,6 +257,16 @@ A model with image-only vision may receive selected frames plus transcript; a na
 
 ## 6. Agent runtime and tools
 
+The conversation service owns transcripts and registers one execution for the selected model using the conversation’s storage policy. Submitting a text message returns the execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. The conversation service grants no external destinations for desktop chat. It exposes safe native tools through the gateway only when the effective model on a configured private server supports tool calling. Different chats can stream independently, with one active reply per chat.
+
+Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens, including the expanded root and tool schemas, and reserves space for the reply. It preserves the root prompt and latest message and keeps as much recent completed history as fits. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
+
+The in-app log shows completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records authorized outbound JSON and readable reasoning as the adapter receives it. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private chat data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
+
+Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. Later turns include completed prompts, replies, and complete correlated tool exchanges. Readable reasoning and compatible opaque provider state can support the active turn. Interrupted and failed turns are excluded from later inference. Closing the application cancels and joins chat executions before tearing down inference dependencies.
+
+Saved chats use the profile SQLite database through the storage worker. The service restores the index at startup and loads transcripts on demand. It saves the prompt before inference, then commits the terminal outcome, readable reply, and complete tool rounds together. Each complete tool round is checkpointed before the next inference. The saved exchange metadata includes the canonical tool identity and original call ID. Partial readable output from a stopped reply is retained. After an abrupt exit, a pending turn is shown as interrupted and is never rerun automatically. Private chats use MemoryOnly storage. Both MemoryOnly and Temporary chats expire with the backend session and keep their settings and history in RAM. The storage mode is fixed when the chat is created. Deleting a saved chat removes its transcript and leaves inference accounting independent.
+
 The agent runtime is independent of the UI, persistence and individual model adapters. A conversation is message history; an execution is a finite operation with its own lifetime, permissions and resource budget. Not every execution needs a visible conversation.
 
 ```mermaid
@@ -267,7 +282,44 @@ graph TD
     TOOL --> CTX
 ```
 
-Implement the agent loop as a readable coroutine. Bound steps, tokens, time, tool calls and other resources. Stream output into the authoritative conversation state and publish events. Tool results are untrusted data. A tool request from a model is not authorization. MCP tools and explicit approval are part of phase 1; provider-native tools require their own policy checks before the provider receives permission to use them.
+The agent loop is a coroutine. Desktop chat allows up to four inference attempts and eight sequential tool calls per turn and applies the execution registry’s token, time, and byte budgets. Stream output into the authoritative conversation state and publish events. Tool results are untrusted data. A tool request from a model is not authorization. Native and MCP tools and explicit approval are part of phase 1; provider-native tools require their own policy checks before the provider receives permission to use them.
+
+### Tool gateway and namespaces
+
+The [tools specification](../specs/tools.ai) defines the common registry, provider and gateway interfaces. Native, network and MCP providers share the same gateway; no MCP serialization is needed for native tools. A canonical identity consists of a namespace and a local name, such as `native.math/calculate`, `native.time/get_current_time`, or `mcp.<server-id>/<remote-name>`. Provider-specific aliases are collision-free and mapped back to the exact canonical identity from the advertised catalog. Display names are not identities.
+
+```mermaid
+graph TD
+    AG[Agent runtime] --> GW[Tool gateway]
+    GW --> POL[Execution policy and approval]
+    GW --> REG[Tool registry]
+    REG --> NAT[Safe native tools]
+    REG --> WEB[Controlled network tools]
+    REG --> MCP[MCP providers]
+    NAT --> LUA[Isolated Luau worker]
+    MCP --> PIPE[Stdio pipes]
+    MCP --> HTTP[Stateless Streamable HTTP]
+```
+
+Start with calculator, clock, calendar arithmetic, time-zone conversion and restricted Luau computation. Luau is a pinned submodule under externals/; link its compiler and VM into an isolated worker, use a fresh bounded VM per call, accept only source and JSON data, and expose no IO or system capabilities. Enforce OS isolation, external deadlines and resource ceilings; do not enable it by default until the restrictions are verified. Python is a later unsafe tool requiring a separate OS sandbox and authorization. See the [Luau worker limits and platform constraints](LuauWorker.md).
+
+Network search and fetch are separately authorized, disabled by default, with controlled destinations, no implicit credentials, strict resource limits and untrusted results. MCP uses explicit configured server instances, stable namespaces and bounded catalogs. Server annotations are hints, not authority. All calls are checked at execution time. One-shot approval binds the execution, invocation, canonical tool, revision, destination and validated payload. A user can remember an exact request or canonical tool for a saved chat or the profile. Saved grants use salted fingerprints, and Settings / Data resets them. Private chat grants stay in memory and apply only to the same chat. Public fetch can request approval after explicit enablement in Settings / Built-in. Initial web responses are limited to uncompressed UTF-8 plain text and JSON, and requests use a pinned, validated public address with HTTPS certificate verification for the approved host. Native computation is not permission to invoke other tools.
+
+The **Tools** page lists saved MCP servers by name and shows each server's transport, configuration, and discovered tool switches. A saved catalog is display-only until refreshed in the current app session. Gateway dispatch revalidates the live tool definition and requires approval. Stdio uses a fresh Bubblewrap-isolated Linux process and checks the live catalog in the same process that executes the approved call. The network client uses the [MCP 2026-07-28 stateless Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), including request-scoped SSE responses. Network credentials are scoped to one saved HTTPS endpoint.
+
+### User-owned root prompt
+
+The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template and a chat inherits from its profile. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
+
+```text
+You are a helpful AI assistant.
+
+{tool-discovery}
+
+{current-timeinfo}
+```
+
+Macros supply only authorized runtime information and describe tools actually available. The root template and expansion are snapshotted for the turn, stable across tool/inference iterations to preserve prefix caching. Users may remove every macro; tool availability and authorization remain independent. The chat settings preview shows the composed template, expanded text, warnings and the available context without running inference. Chat clock values use UTC until users can choose an authorized time zone. Provider/model chat templates and mandatory provider instructions are distinct from the user-controlled application root. Later runtime-message injection and project/workflow inheritance are deferred.
 
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
 
@@ -287,7 +339,11 @@ graph TD
     P --> M
 ```
 
-Execution contexts carry identity, cancellation, deadlines, permissions and resource budgets. Child executions may only narrow authority. Private local mode denies external data transfer and network tools by default; cloud-enabled mode permits explicitly authorized endpoints and payloads. Local transcription must not fall back to a cloud service. Check the actual transmitted payload, including attachments and provider-native tools. Do not let retries, fallback, logging or media transformations bypass policy.
+The in-memory execution registry is backend-local. Trusted backend components register each execution with an immutable policy containing permitted model IDs, storage policy, authorized external destinations, budgets, purpose and optional conversation ID. Cancellation and resource use are mutable registry state. The execution context identifies an existing execution and can narrow its deadline or cancel its work. Unknown, expired, cancelled and retired executions are rejected. Child executions may only narrow authority.
+
+An enabled provider configured as a **Private server (localhost or LAN)** authorizes ordinary inference to that configured infrastructure. The designation comes from the provider configuration. An external or cloud provider requires an exact HTTPS inference URL authorized in the execution policy, independently of whether that execution stores data. Each dispatch reloads the enabled model and provider and revalidates the current deployment and destination. An external grant is specific to its authorized URL. The transport validates the encoded payload before adding credentials, uses normal TLS verification and refuses redirects.
+
+Milestone 3 allows one in-flight invocation per execution. It enforces attempts, request and response bytes, network inactivity, an overall deadline and an output-token allowance. Each dispatch reserves its full requested output allowance from the execution budget. Provider usage is recorded separately. The reply-byte cap bounds output from servers that omit usage or ignore the requested limit. The current Chat Completions adapter has no tokenizer. Local transcription has no cloud fallback, and network tools require their own authorization.
 
 No telemetry. Follow existing logging rules; never log secrets. Private-data trace logging is explicitly opt-in. Use normal TLS verification for network services. In-process interfaces are not a sandbox: hostile native code can access process memory. Isolate untrusted native extensions and high-risk tools before supporting them. Security helper models may recommend or classify, but cannot grant authority.
 
@@ -297,15 +353,15 @@ Use SQLite for structured application data and an asset store for larger media. 
 
 The database is `gloriosus.sqlite3` in the selected profile's data directory. Named profiles live under `profiles/` in the standard app data directory. The CLI also accepts an explicit profile directory. Each isolated profile has its own configuration, data, and cache directories.
 
-Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Later features add their own tables through append-only migrations.
+Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Version 4 adds the independent inference statistics table.
 
-Support persistent, temporary and memory-only storage policies. Memory-only data must not intentionally enter persistent databases, caches, logs or temporary files; account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
+Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits chat diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
 ### Inference accounting
 
 Collect available provider-reported input/output/cache/reasoning token counts, costs and performance metrics for every inference attempt, including failed and cancelled attempts and helper invocations. Measure elapsed time and time to first token locally; keep these separate from provider-reported timings. Streaming statistics are cumulative snapshots, not additive updates.
 
-The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Temporary and memory-only statistics stay in RAM. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
+The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Accounting records for Temporary and MemoryOnly executions stay in a bounded in-memory history for the open profile. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
 
 Costs are recorded only when explicitly reported by the provider, using exact decimal amounts and currency. No local price catalogs or estimated monetary costs. Summaries aggregate separately by currency and show incomplete coverage; reported cost is not necessarily the final invoice. See [database specification](../specs/database.ai) for the schema, migration and validation requirements. No analytics service or dashboard is required yet.
 
@@ -347,13 +403,13 @@ Respect current source/build conventions during migration. The existing `agents.
 |---|---|
 | 1 | QCoro integration, shared content types, direct service interfaces and events |
 | 2 | Provider configuration, manual overrides and optional discovery |
-| 3 | Common inference service, Generic OpenAI adapter and inference statistics |
-| 4 | Streaming chat, reasoning display and cancellation |
+| 3 | Backend execution registry, common inference service, Generic OpenAI adapter and inference statistics |
+| 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
-| 6 | Local Whisper dictation and timestamped transcription |
-| 7 | Anthropic Messages and OpenAI Responses adapters |
-| 8 | MCP tools, agent loop and approval controls |
-| 9 | Simple helper model assignments and structured inference |
+| 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP clients last |
+| 7 | Simple helper model assignments and structured inference |
+| 8 | Local Whisper dictation and timestamped transcription |
+| 9 | Anthropic Messages and OpenAI Responses adapters |
 | 10 | Image, audio and attachment inputs; media adaptation where needed |
 | 11 | Managed llama-server lifecycle |
 

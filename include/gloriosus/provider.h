@@ -28,7 +28,7 @@ struct ProviderConfig {
     QString type;
     QString name;
     bool enabled = true;
-    Deployment deployment = Deployment::RemoteServer;
+    Deployment deployment = Deployment::RemoteServer; ///< LocalServer explicitly designates private inference infrastructure.
     QUrl endpoint;
     QJsonObject options; ///< Non-secret, validated type-specific settings (including endpoint paths).
     bool discovery_enabled = true;

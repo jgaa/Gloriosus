@@ -75,6 +75,7 @@ struct ReasoningContent {
     QString text;
 };
 
+/** @brief Model call; name is the advertised wire alias, never a trusted canonical ID. */
 struct ToolCallContent {
     QString callId;
     QString name;

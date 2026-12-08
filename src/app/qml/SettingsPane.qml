@@ -16,11 +16,16 @@ Pane {
     required property bool sidebarCollapsed
     required property string themeId
     required property int colorMode
+    property bool enterToSend: true
+    property ApprovalModel approvals
+    property bool permissionsReset: false
 
     readonly property var themes: Themes.entries
     readonly property int themeIndex: Math.max(0, themes.findIndex(theme => theme.id === themeId))
 
+    signal enterToSendRequested(bool enabled)
     signal logRequested()
+    signal mcpRequested()
     signal scaleRequested(int value)
     signal sidebarRequested(bool collapsed)
     signal themeRequested(string themeId)
@@ -30,6 +35,7 @@ Pane {
     readonly property var sections: [
         { heading: qsTr("Preferences"), pages: [
             { id: "general", icon: "settings", name: qsTr("General") },
+            { id: "inference", icon: "models", name: qsTr("Inference") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
@@ -54,6 +60,46 @@ Pane {
 
     padding: 0
 
+    property string factoryRootPrompt: ""
+
+    Settings {
+        id: toolSettings
+        location: pane.preferencesUrl
+        category: "tools"
+        property bool webEnabled: false
+    }
+
+    Connections {
+        target: pane.approvals
+        function onGrantsReset(): void { pane.permissionsReset = true }
+    }
+
+    Dialog {
+        id: resetPermissions
+        objectName: "resetToolPermissionsDialog"
+        anchors.centerIn: parent
+        width: Math.min(pane.width, 460 * pane.uiScale)
+        modal: true
+        title: qsTr("Reset granted permissions?")
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        onAccepted: {
+            pane.permissionsReset = false
+            pane.approvals.resetGrants()
+        }
+        contentItem: Label {
+            text: qsTr("Tools will ask again the next time they need one of these permissions.")
+            wrapMode: Text.Wrap
+        }
+    }
+
+    Settings {
+        id: promptSettings
+        location: pane.preferencesUrl
+        category: "prompts"
+        property int rootMode: 0
+        property string rootTemplate: ""
+    }
+
     Settings {
         id: logging
         location: pane.preferencesUrl
@@ -62,6 +108,16 @@ Pane {
         property string fileLevel: "off"
         property string filePath: "run.log"
         property string internalLevel: pane.defaultInternalLevel
+    }
+
+    Settings {
+        id: inference
+        location: pane.preferencesUrl
+        category: "inference"
+        property int httpTimeoutSeconds: 300
+        property int answerTimeoutSeconds: 0
+        property bool logPrivateData: false
+        property bool logPrivateDataToFile: false
     }
 
     component LogLevelBox: ComboBox {
@@ -205,11 +261,213 @@ Pane {
 
                         Loader {
                             width: card.availableWidth
-                            sourceComponent: pane.section === "logging" ? loggingPage
-                                : pane.section === "appearance" ? appearancePage : emptyPage
+                            sourceComponent: pane.section === "mcp" ? mcpPage
+                                : pane.section === "data" ? dataPage
+                                : pane.section === "built-in" ? builtInPage
+                                : pane.section === "logging" ? loggingPage
+                                : pane.section === "inference" ? inferencePage
+                                : pane.section === "appearance" ? appearancePage
+                                : pane.section === "general" ? generalPage : emptyPage
                         }
                     }
                 }
+            }
+        }
+    }
+
+    Component {
+        id: mcpPage
+        Button {
+            text: qsTr("Open MCP servers")
+            onClicked: pane.mcpRequested()
+        }
+    }
+
+    Component {
+        id: dataPage
+
+        ColumnLayout {
+            Button {
+                objectName: "resetToolPermissions"
+                text: qsTr("Reset granted permissions")
+                enabled: pane.approvals !== null && !pane.approvals.busy
+                onClicked: resetPermissions.open()
+            }
+            Label {
+                visible: text.length > 0
+                Layout.fillWidth: true
+                text: pane.permissionsReset ? qsTr("Granted tool permissions were reset.") : (pane.approvals?.error ?? "")
+                wrapMode: Text.Wrap
+            }
+        }
+    }
+
+    Component {
+        id: builtInPage
+
+        ColumnLayout {
+            CheckBox {
+                objectName: "enableWebFetch"
+                text: qsTr("Enable public web fetch")
+                checked: toolSettings.webEnabled
+                onToggled: {
+                    toolSettings.webEnabled = checked
+                    toolSettings.setValue("webEnabled", checked)
+                    toolSettings.sync()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Tool-capable chats can request public HTTPS pages that serve plain text or JSON. Requests require your approval or a matching remembered grant.")
+            }
+        }
+    }
+
+    Component {
+        id: generalPage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            CheckBox {
+                objectName: "enterToSend"
+                text: qsTr("Send chat messages with Enter")
+                checked: pane.enterToSend
+                onToggled: pane.enterToSendRequested(checked)
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Ctrl+Enter inserts a new line. Turn this off to use the Send button.")
+                wrapMode: Text.Wrap
+            }
+
+            Label { text: qsTr("Default root prompt") }
+
+            ComboBox {
+                id: profileMode
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Default root prompt mode")
+                model: [qsTr("Use factory prompt"), qsTr("Extend factory prompt"), qsTr("Replace factory prompt")]
+                currentIndex: promptSettings.rootMode
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: profileMode.currentIndex === 0
+                text: pane.factoryRootPrompt
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+
+            TextArea {
+                id: profilePrompt
+                Layout.fillWidth: true
+                visible: profileMode.currentIndex !== 0
+                text: promptSettings.rootTemplate
+                Accessible.name: qsTr("Default root prompt")
+                wrapMode: TextEdit.Wrap
+                textFormat: TextEdit.PlainText
+                selectByMouse: true
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: profilePrompt.visible && profilePrompt.length > 16384
+                text: qsTr("The root prompt can contain up to 16,384 characters.")
+                wrapMode: Text.Wrap
+            }
+
+            Button {
+                text: qsTr("Save default root prompt")
+                enabled: profilePrompt.length <= 16384 &&
+                    (profileMode.currentIndex !== promptSettings.rootMode || profilePrompt.text !== promptSettings.rootTemplate)
+                onClicked: {
+                    promptSettings.rootMode = profileMode.currentIndex
+                    promptSettings.rootTemplate = profilePrompt.text
+                    promptSettings.sync()
+                }
+            }
+        }
+    }
+
+    Component {
+        id: inferencePage
+
+        ColumnLayout {
+            spacing: 8 * pane.uiScale
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("HTTP inactivity timeout (seconds)")
+                wrapMode: Text.Wrap
+            }
+
+            SpinBox {
+                objectName: "httpTimeoutSeconds"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("HTTP inactivity timeout in seconds")
+                editable: true
+                from: 1
+                to: 3600
+                value: inference.httpTimeoutSeconds
+                onValueModified: {
+                    inference.httpTimeoutSeconds = value
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Overall answer timeout (seconds, 0 for no limit)")
+                wrapMode: Text.Wrap
+            }
+
+            SpinBox {
+                objectName: "answerTimeoutSeconds"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Overall answer timeout in seconds")
+                editable: true
+                from: 0
+                to: 3600
+                value: inference.answerTimeoutSeconds
+                onValueModified: {
+                    inference.answerTimeoutSeconds = value
+                    inference.sync()
+                }
+            }
+
+            CheckBox {
+                objectName: "logPrivateData"
+                text: qsTr("Log private data in app")
+                checked: inference.logPrivateData
+                onToggled: {
+                    inference.logPrivateData = checked
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Set the in-app log level to Trace to see outbound inference data and incoming reasoning in the Log view.")
+                wrapMode: Text.Wrap
+            }
+
+            CheckBox {
+                objectName: "logPrivateDataToFile"
+                text: qsTr("Log private data to file")
+                checked: inference.logPrivateDataToFile
+                onToggled: {
+                    inference.logPrivateDataToFile = checked
+                    inference.sync()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("For development and testing. Enable a log file in Logging or with --log-file. Trace can record prompts, chat history, model reasoning and tool arguments, including denied calls. Debug includes chat names, usage and reported costs. Anyone with access to the file can read it. Turning this off stops new entries. Existing entries stay on disk.")
+                wrapMode: Text.Wrap
             }
         }
     }

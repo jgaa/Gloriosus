@@ -20,6 +20,9 @@ public:
      */
     virtual QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) = 0;
 
+    /** @brief Request cancellation; the terminal event reports the outcome. */
+    virtual QCoro::Task<void> cancel(ExecutionId id) = 0;
+
     /** @brief Remove conversation subject to storage policy and active task safety. */
     virtual QCoro::Task<void> remove(ConversationId id) = 0;
 };

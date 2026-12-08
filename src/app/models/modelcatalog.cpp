@@ -1,6 +1,8 @@
 #include "modelcatalog.h"
 
 #include <QTimer>
+#include <QScopedValueRollback>
+#include <QMap>
 
 #include <algorithm>
 #include <cmath>
@@ -90,15 +92,99 @@ CredentialUpdate credential_update(const QVariantMap &settings)
     return {};
 }
 
+QVariantMap connection_settings(const QVariantMap &settings)
+{
+    QVariantMap result;
+    for (const auto *key : {"type", "endpoint", "models_path", "secret", "clearSecret", "discovery", "enabled"})
+        result.insert(QLatin1String(key), settings.value(QLatin1String(key)));
+    return result;
+}
+
+using Feature = OperationDescriptor::Feature;
+constexpr Feature features[] = {Feature::Reasoning, Feature::ToolCalling, Feature::StructuredOutput,
+                                Feature::StreamingOutput};
+
+int feature_support(const std::vector<OperationDescriptor::FeatureSupport> &values, Feature feature)
+{
+    const auto found = std::ranges::find(values, feature, &OperationDescriptor::FeatureSupport::feature);
+    return found == values.end() ? 0 : static_cast<int>(found->support);
+}
+
+QVariantList modality_list(const ModelDescriptor &model, bool output)
+{
+    QVariantList list;
+    for (const auto &operation : model.operations) {
+        if (operation.operation != Operation::Generate)
+            continue;
+        for (const auto &combination : operation.combinations) {
+            const auto collect = [&list](const std::vector<Modality> &modalities) {
+                for (auto modality : modalities) {
+                    if (!list.contains(static_cast<int>(modality)))
+                        list.append(static_cast<int>(modality));
+                }
+            };
+            if (output) {
+                collect(combination.output);
+            } else {
+                collect(combination.requiredInput);
+                collect(combination.optionalInput);
+            }
+        }
+    }
+    return list;
+}
+
+QStringList capability_icons(const ModelDescriptor &model)
+{
+    QStringList icons;
+    for (const auto &operation : model.operations) {
+        for (const auto &capability : operation.features) {
+            if (capability.support != Support::Supported)
+                continue;
+            switch (capability.feature) {
+            case Feature::Reasoning: icons.append(QStringLiteral("reasoning")); break;
+            case Feature::ToolCalling: icons.append(QStringLiteral("tools")); break;
+            case Feature::StructuredOutput: icons.append(QStringLiteral("structured")); break;
+            case Feature::StreamingOutput: icons.append(QStringLiteral("streaming")); break;
+            default: break;
+            }
+        }
+    }
+    const auto input = modality_list(model, false);
+    if (input.contains(static_cast<int>(Modality::Image)))
+        icons.append(QStringLiteral("vision"));
+    if (input.contains(static_cast<int>(Modality::Audio)))
+        icons.append(QStringLiteral("audio"));
+    if (input.contains(static_cast<int>(Modality::Video)))
+        icons.append(QStringLiteral("video"));
+    icons.removeDuplicates();
+    return icons;
+}
+
+QVariantMap describe_model(const ModelDescriptor &model)
+{
+    return {
+        {QStringLiteral("nativeId"), model.id.model},
+        {QStringLiteral("name"), model.name},
+        {QStringLiteral("group"), model.group.isEmpty() ? model.name : model.group},
+        {QStringLiteral("icons"), capability_icons(model)}
+    };
+}
+
 } // namespace
 
 ModelCatalog::ModelCatalog(IModelService &service, IEventSource &events) : service_{service}
 {
     connect(&events, &IEventSource::eventReceived, this, [this](const BackendEvent &event) {
-        if (std::holds_alternative<BackendEvent::ProvidersChanged>(event.payload) ||
-            std::holds_alternative<BackendEvent::ModelsChanged>(event.payload)) {
-            if (stopping_ || refresh_pending_)
-                return;
+        if (stopping_ || refresh_pending_)
+            return;
+        if (const auto *changed = std::get_if<BackendEvent::ModelAvailabilityChanged>(&event.payload)) {
+            if (loading_)
+                refresh_pending_ = true;
+            else
+                updateAvailability(*changed);
+        } else if (std::holds_alternative<BackendEvent::ProvidersChanged>(event.payload) ||
+                   std::holds_alternative<BackendEvent::ModelsChanged>(event.payload)) {
             refresh_pending_ = true;
             if (!busy_)
                 QTimer::singleShot(0, this, [this] { if (refresh_pending_) refresh(); });
@@ -115,6 +201,7 @@ ModelCatalog::~ModelCatalog()
 void ModelCatalog::stop()
 {
     stopping_ = true;
+    cancelRefresh();
     if (task_ && !task_->isReady())
         QCoro::waitFor(*task_);
 }
@@ -168,23 +255,116 @@ QVariantMap ModelCatalog::modelSettings(int row) const
 {
     if (row < 0 || row >= rowCount())
         return {};
-    const auto &model = rows_[row].model.config;
+    const auto &record = rows_[row].model;
+    const auto &model = record.config;
     const auto &overrides = model.overrides;
+    const auto *provider = findProvider(model.id.provider);
+    const auto inherited = record.discovered.value_or(ModelDescriptor{});
+    const auto operation = std::ranges::find(inherited.operations, Operation::Generate, &OperationDescriptor::operation);
+    QVariantList feature_overrides;
+    QVariantList inherited_features;
+    for (const auto feature : features) {
+        feature_overrides.append(overrides.generation_features ? feature_support(*overrides.generation_features, feature) : 0);
+        inherited_features.append(operation == inherited.operations.end() ? 0 : feature_support(operation->features, feature));
+    }
     return {
         {QStringLiteral("existing"), true},
         {QStringLiteral("provider"), model.id.provider.value.toString(QUuid::WithoutBraces)},
         {QStringLiteral("nativeId"), model.id.model},
         {QStringLiteral("name"), overrides.name.value_or(QString{})},
+        {QStringLiteral("inheritedName"), inherited.name.isEmpty() ? model.id.model : inherited.name},
+        {QStringLiteral("group"), overrides.group.value_or(QString{})},
+        {QStringLiteral("inheritedGroup"), record.defaultGroup},
         {QStringLiteral("description"), overrides.description.value_or(QString{})},
+        {QStringLiteral("inheritedDescription"), inherited.description},
         {QStringLiteral("enabled"), model.enabled},
         {QStringLiteral("context"), number(overrides.context_tokens)},
+        {QStringLiteral("inheritedContext"), number(inherited.contextTokens)},
         {QStringLiteral("budget"), number(overrides.context_budget)},
         {QStringLiteral("inputLimit"), number(overrides.max_input_tokens)},
+        {QStringLiteral("inheritedInputLimit"), number(inherited.max_input_tokens)},
         {QStringLiteral("outputLimit"), number(overrides.max_output_tokens)},
+        {QStringLiteral("inheritedOutputLimit"), number(inherited.max_output_tokens)},
         {QStringLiteral("temperature"), decimal(model.defaults.temperature)},
+        {QStringLiteral("inheritedTemperature"), decimal(provider && provider->defaults.temperature ?
+            provider->defaults.temperature : inherited.defaults.temperature)},
         {QStringLiteral("topP"), decimal(model.defaults.top_p)},
-        {QStringLiteral("outputDefault"), number(model.defaults.max_output_tokens)}
+        {QStringLiteral("inheritedTopP"), decimal(provider && provider->defaults.top_p ?
+            provider->defaults.top_p : inherited.defaults.top_p)},
+        {QStringLiteral("outputDefault"), number(model.defaults.max_output_tokens)},
+        {QStringLiteral("inheritedOutputDefault"), number(provider && provider->defaults.max_output_tokens ?
+            provider->defaults.max_output_tokens : inherited.defaults.max_output_tokens)},
+        {QStringLiteral("featureOverrides"), feature_overrides},
+        {QStringLiteral("inheritedFeatures"), inherited_features},
+        {QStringLiteral("inputOverride"), overrides.input_modalities.has_value()},
+        {QStringLiteral("outputOverride"), overrides.output_modalities.has_value()},
+        {QStringLiteral("inputModalities"), modality_list(record.effective, false)},
+        {QStringLiteral("outputModalities"), modality_list(record.effective, true)},
+        {QStringLiteral("inheritedInput"), modality_list(inherited, false)},
+        {QStringLiteral("inheritedOutput"), modality_list(inherited, true)}
     };
+}
+
+QVariantMap ModelCatalog::settingsForModel(const QString &provider, const QString &model) const
+{
+    const ModelId id{provider_id(provider), model};
+    const auto row = std::ranges::find_if(rows_, [&id](const Row &entry) { return entry.model.config.id == id; });
+    return modelSettings(static_cast<int>(row - rows_.begin()));
+}
+
+QVariantList ModelCatalog::modelGroups(const QString &provider) const
+{
+    const auto id = provider_id(provider);
+    struct Group {
+        QString name;
+        QVariantList models;
+    };
+    QMap<QString, Group> groups;
+    for (const auto &row : rows_) {
+        if (row.model.config.id.provider != id)
+            continue;
+        auto item = describe_model(row.model.effective);
+        item.insert(QStringLiteral("enabled"), row.model.config.enabled);
+        const auto name = row.model.effective.group;
+        auto &group = groups[name.toCaseFolded()];
+        if (group.models.isEmpty())
+            group.name = name;
+        group.models.append(std::move(item));
+    }
+    QVariantList list;
+    for (const auto &group : std::as_const(groups))
+        list.append(QVariantMap{{QStringLiteral("name"), group.name}, {QStringLiteral("models"), group.models}});
+    return list;
+}
+
+bool ModelCatalog::modelEnabled(const QString &provider, const QString &model) const
+{
+    const auto *record = findModel({provider_id(provider), model});
+    return record && record->config.enabled;
+}
+
+void ModelCatalog::updateAvailability(const BackendEvent::ModelAvailabilityChanged &changed)
+{
+    const auto row = std::ranges::find_if(rows_, [&changed](const Row &entry) {
+        return entry.model.config.id == changed.model;
+    });
+    if (row == rows_.end() || row->model.config.enabled == changed.enabled)
+        return;
+
+    row->model.config.enabled = changed.enabled;
+    const auto updated = index(static_cast<int>(row - rows_.begin()));
+    emit dataChanged(updated, updated, {SelectableRole});
+    emit modelAvailabilityChanged(changed.model.provider.value.toString(QUuid::WithoutBraces), changed.model.model);
+}
+
+QVariantList ModelCatalog::preview() const
+{
+    QVariantList list;
+    if (preview_) {
+        for (const auto &model : *preview_)
+            list.append(describe_model(model));
+    }
+    return list;
 }
 
 QVariantMap ModelCatalog::providerSettings(const QString &id) const
@@ -194,6 +374,7 @@ QVariantMap ModelCatalog::providerSettings(const QString &id) const
         return {};
     return {
         {QStringLiteral("id"), id},
+        {QStringLiteral("type"), provider->type},
         {QStringLiteral("name"), provider->name},
         {QStringLiteral("endpoint"), provider->endpoint.toString(QUrl::FullyEncoded)},
         {QStringLiteral("chat_path"), provider->options.value(QStringLiteral("chat_path")).toString()},
@@ -230,10 +411,10 @@ void ModelCatalog::clearError()
     setError({});
 }
 
-void ModelCatalog::saveModel(QVariantMap settings, QVariantMap newProvider)
+void ModelCatalog::saveModel(QVariantMap settings)
 {
     if (!stopping_ && !busy_)
-        task_.emplace(run(storeModel(std::move(settings), std::move(newProvider))));
+        task_.emplace(run(storeModel(std::move(settings))));
 }
 
 void ModelCatalog::saveProvider(QVariantMap settings)
@@ -242,10 +423,58 @@ void ModelCatalog::saveProvider(QVariantMap settings)
         task_.emplace(run(storeProvider(std::move(settings))));
 }
 
-void ModelCatalog::removeModel(const QString &provider, const QString &model)
+void ModelCatalog::setModelEnabled(const QString &provider, const QString &model, bool enabled)
 {
     if (!stopping_ && !busy_)
-        task_.emplace(run(service_.removeModelConfig({provider_id(provider), model})));
+        task_.emplace(run(service_.setModelEnabled({provider_id(provider), model}, enabled), false, false));
+}
+
+void ModelCatalog::previewProvider(QVariantMap settings)
+{
+    if (stopping_ || busy_)
+        return;
+    discardPreview();
+    cancellation_.emplace();
+    task_.emplace(run(fetchPreview(std::move(settings), cancellation_->get_token()), false, false));
+}
+
+void ModelCatalog::refreshProvider(const QString &id)
+{
+    if (stopping_ || busy_)
+        return;
+    cancellation_.emplace();
+    task_.emplace(run(fetchProvider(provider_id(id), cancellation_->get_token()), false));
+}
+
+void ModelCatalog::cancelRefresh()
+{
+    if (cancellation_)
+        cancellation_->request_stop();
+}
+
+void ModelCatalog::discardPreview()
+{
+    if (!preview_)
+        return;
+    preview_.reset();
+    preview_connection_.clear();
+    emit previewChanged();
+}
+
+QCoro::Task<void> ModelCatalog::fetchPreview(QVariantMap settings, std::stop_token cancellation)
+{
+    ProviderConfig config;
+    config.type = string(settings, QStringLiteral("type"));
+    apply_provider(config, settings);
+    auto models = co_await service_.previewModels(std::move(config), credential_update(settings), cancellation);
+    preview_connection_ = connection_settings(settings);
+    preview_ = std::move(models);
+    emit previewChanged();
+}
+
+QCoro::Task<void> ModelCatalog::fetchProvider(ProviderId id, std::stop_token cancellation)
+{
+    co_await service_.refreshModels(id, cancellation);
 }
 
 void ModelCatalog::removeProvider(const QString &provider)
@@ -254,7 +483,7 @@ void ModelCatalog::removeProvider(const QString &provider)
         task_.emplace(run(service_.removeProvider(provider_id(provider))));
 }
 
-QCoro::Task<void> ModelCatalog::storeModel(QVariantMap settings, QVariantMap newProvider)
+QCoro::Task<void> ModelCatalog::storeModel(QVariantMap settings)
 {
     const ModelId id{provider_id(string(settings, QStringLiteral("provider"))),
                      string(settings, QStringLiteral("nativeId"))};
@@ -269,9 +498,15 @@ QCoro::Task<void> ModelCatalog::storeModel(QVariantMap settings, QVariantMap new
         model = existing->config;
     }
 
+    if (settings.value(QStringLiteral("restore")).toBool()) {
+        model.overrides = {};
+        model.defaults = {};
+    }
     auto &overrides = model.overrides;
     const auto name = string(settings, QStringLiteral("name")).trimmed();
     overrides.name = name.isEmpty() ? std::nullopt : std::optional{name};
+    const auto group = string(settings, QStringLiteral("group")).trimmed();
+    overrides.group = group.isEmpty() ? std::nullopt : std::optional{group};
     const auto description = string(settings, QStringLiteral("description"));
     overrides.description = description.isEmpty() ? std::nullopt : std::optional{description};
     overrides.context_tokens = token_limit(settings, QStringLiteral("context"));
@@ -280,21 +515,55 @@ QCoro::Task<void> ModelCatalog::storeModel(QVariantMap settings, QVariantMap new
     overrides.max_output_tokens = token_limit(settings, QStringLiteral("outputLimit"));
     model.enabled = settings.value(QStringLiteral("enabled")).toBool();
     apply_defaults(model.defaults, settings);
-
-    if (editing) {
-        co_await service_.configureModel(std::move(model));
-    } else if (newProvider.isEmpty()) {
-        co_await service_.addModel(std::move(model));
-    } else {
-        ProviderConfig provider;
-        provider.type = string(newProvider, QStringLiteral("type"));
-        apply_provider(provider, newProvider);
-        co_await service_.addProviderWithModel(std::move(provider), credential_update(newProvider), std::move(model));
+    if (settings.contains(QStringLiteral("featureOverrides"))) {
+        const auto values = settings.value(QStringLiteral("featureOverrides")).toList();
+        std::vector<OperationDescriptor::FeatureSupport> capabilities;
+        for (size_t i = 0; i < std::size(features); ++i) {
+            const auto support = static_cast<Support>(values.value(i).toInt());
+            if (support == Support::Supported || support == Support::Unsupported)
+                capabilities.push_back({features[i], support});
+        }
+        overrides.generation_features = capabilities.empty() ? std::nullopt : std::optional{std::move(capabilities)};
+        const auto read_modalities = [&settings](const QString &override_key, const QString &value_key)
+            -> std::optional<std::vector<Modality>> {
+            if (!settings.value(override_key).toBool())
+                return std::nullopt;
+            std::vector<Modality> modalities;
+            for (const auto &value : settings.value(value_key).toList()) {
+                bool ok = false;
+                const auto ordinal = value.toInt(&ok);
+                if (!ok || ordinal < 0 || ordinal > static_cast<int>(Modality::Vector))
+                    throw std::invalid_argument{"Invalid model modality."};
+                modalities.push_back(static_cast<Modality>(ordinal));
+            }
+            return modalities;
+        };
+        overrides.input_modalities = read_modalities(QStringLiteral("inputOverride"), QStringLiteral("inputModalities"));
+        overrides.output_modalities = read_modalities(QStringLiteral("outputOverride"), QStringLiteral("outputModalities"));
     }
+
+    if (editing)
+        co_await service_.configureModel(std::move(model));
+    else
+        co_await service_.addModel(std::move(model));
 }
 
 QCoro::Task<void> ModelCatalog::storeProvider(QVariantMap settings)
 {
+    if (string(settings, QStringLiteral("id")).isEmpty()) {
+        ProviderConfig provider;
+        provider.type = string(settings, QStringLiteral("type"));
+        apply_provider(provider, settings);
+        const auto credential = credential_update(settings);
+        ProviderId id;
+        if (preview_ && preview_connection_ == connection_settings(settings))
+            id = co_await service_.addProviderWithCatalog(std::move(provider), credential, *preview_);
+        else
+            id = co_await service_.addProvider(std::move(provider), credential);
+        discardPreview();
+        emit providerAdded(id.value.toString(QUuid::WithoutBraces));
+        co_return;
+    }
     const auto *existing = findProvider(provider_id(string(settings, QStringLiteral("id"))));
     if (!existing)
         throw std::invalid_argument{"The provider no longer exists."};
@@ -305,6 +574,7 @@ QCoro::Task<void> ModelCatalog::storeProvider(QVariantMap settings)
 
 QCoro::Task<void> ModelCatalog::load()
 {
+    const QScopedValueRollback loading{loading_, true};
     auto types = co_await service_.providerTypes();
     auto providers = co_await service_.providers();
     std::vector<Row> rows;
@@ -325,7 +595,7 @@ QCoro::Task<void> ModelCatalog::load()
     emit catalogChanged();
 }
 
-QCoro::Task<void> ModelCatalog::run(std::optional<QCoro::Task<void>> command)
+QCoro::Task<void> ModelCatalog::run(std::optional<QCoro::Task<void>> command, bool editing, bool reload)
 {
     busy_ = true;
     emit busyChanged();
@@ -340,7 +610,7 @@ QCoro::Task<void> ModelCatalog::run(std::optional<QCoro::Task<void>> command)
         setError(QString::fromUtf8(error.what()));
     }
     try {
-        if (!command || committed || refresh_pending_) {
+        if (!command || reload || refresh_pending_) {
             do {
                 refresh_pending_ = false;
                 if (stopping_)
@@ -351,8 +621,9 @@ QCoro::Task<void> ModelCatalog::run(std::optional<QCoro::Task<void>> command)
     } catch (const std::exception &error) {
         setError(QString::fromUtf8(error.what()));
     }
-    if (committed && !stopping_)
+    if (committed && editing && !stopping_)
         emit saved();
+    cancellation_.reset();
     busy_ = false;
     emit busyChanged();
 }

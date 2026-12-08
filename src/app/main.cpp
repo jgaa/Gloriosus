@@ -1,7 +1,19 @@
+#include "approvalmodel.h"
+#include "chatmodel.h"
+#include "conversation/conversation_service.h"
+#include "execution/execution_registry.h"
+#include "inference/accounting.h"
+#include "inference/inference_service.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
+#include "mcpmodel.h"
+#include "tools/mcp/service.h"
 #include "models/model_service.h"
 #include "storage/database.h"
+#include "tools/gateway.h"
+#include "tools/luau_provider.h"
+#include "tools/native.h"
+#include "tools/web.h"
 
 #include <QCommandLineParser>
 #include <QDir>
@@ -22,6 +34,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
@@ -29,6 +42,21 @@ Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
 namespace {
 
 using logfault::LogLevel;
+
+/** The file sink is shared by the process logger and direct private diagnostics. */
+class FileLogHandler final : public logfault::StreamHandler {
+public:
+    using logfault::StreamHandler::StreamHandler;
+
+    void LogMessage(const logfault::Message &message) LOGFAULT_NOEXCEPT override
+    {
+        const std::lock_guard lock(mutex_);
+        logfault::StreamHandler::LogMessage(message);
+    }
+
+private:
+    std::mutex mutex_;
+};
 
 std::optional<LogLevel> parse_log_level(const QString &name)
 {
@@ -184,6 +212,7 @@ int main(int argc, char **argv)
     // Keep the stream alive until after the logfault manager is destroyed.
     static std::ofstream output;
     auto &logger = logfault::LogManager::Instance();
+    FileLogHandler *file_handler = nullptr;
     if (console_level != LogLevel::DISABLED)
         logger.AddHandler(std::make_unique<logfault::StreamHandler>(std::cout, console_level));
     if (cli.isSet(log_file) || saved_file_level != LogLevel::DISABLED) {
@@ -197,7 +226,9 @@ int main(int argc, char **argv)
             return fail("Cannot open log file " + destination);
         const auto threshold = level_override.value_or(
             saved_file_level == LogLevel::DISABLED ? LogLevel::INFO : saved_file_level);
-        logger.AddHandler(std::make_unique<logfault::StreamHandler>(output, threshold));
+        auto file = std::make_unique<FileLogHandler>(output, threshold);
+        file_handler = file.get();
+        logger.AddHandler(std::move(file));
     }
 
     if (internal_level != LogLevel::DISABLED)
@@ -213,20 +244,92 @@ int main(int argc, char **argv)
 
     gloriosus::IEventSource events;
     const auto model_service = gloriosus::make_model_service(database_path, events);
+    gloriosus::execution::Registry executions;
+    gloriosus::inference::Accounting accounting{database_path};
+    const auto session_handler = log_model.makeHandler(internal_level);
+    const gloriosus::inference::SessionLog session_log{
+        .handler = session_handler.get(),
+        .private_data = [&settings] { return settings.value("inference/logPrivateData", false).toBool(); },
+        .file_handler = file_handler,
+        .private_file = [&settings] { return settings.value("inference/logPrivateDataToFile", false).toBool(); }
+    };
+    gloriosus::tools::Approvals approvals{events, database_path};
+    const auto web_enabled = [&settings] { return settings.value("tools/webEnabled", false).toBool(); };
+    gloriosus::tools::Gateway tools{executions, approvals, session_log};
+    tools.addProvider(QStringLiteral("native.math"), gloriosus::tools::calculator());
+    tools.addProvider(QStringLiteral("native.time"), gloriosus::tools::timeTools(executions));
+    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled));
+#ifdef Q_OS_LINUX
+    const auto worker_path = QDir(QCoreApplication::applicationDirPath()).filePath("gloriosus-luau-worker");
+    const auto worker_verified = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
+    if (worker_verified)
+        tools.addProvider(QStringLiteral("native.compute"), gloriosus::tools::restrictedLuau(worker_path, true));
+#endif
+
+    const auto mcp = gloriosus::mcp::make_service(database_path, events, tools);
+    try {
+        QCoro::waitFor(mcp->restore());
+    } catch (const std::exception &exception) {
+        LFLOG_ERROR << "Could not restore MCP configuration: " << exception.what();
+        return fail("Could not restore MCP configuration. See the log for details.");
+    }
+
+    const auto inference = gloriosus::inference::make_service(database_path, executions, accounting, session_log,
+        [&tools](auto execution, auto invocation, const auto &definitions) {
+            return tools.matches(execution, invocation, definitions);
+        });
+    const auto profile_timeouts = [&settings] {
+        using namespace gloriosus;
+        const auto read_timeout = [&settings](const char *key, std::chrono::seconds fallback,
+                                              std::chrono::seconds minimum) {
+            bool valid = false;
+            const auto value = std::chrono::seconds{settings.value(QLatin1String(key), qlonglong(fallback.count())).toLongLong(&valid)};
+            return valid && value >= minimum && value <= max_inference_timeout ? value : fallback;
+        };
+        return InferenceTimeouts{
+            read_timeout("inference/httpTimeoutSeconds", default_http_timeout, std::chrono::seconds{1}),
+            read_timeout("inference/answerTimeoutSeconds", std::chrono::seconds::zero(), std::chrono::seconds::zero())
+        };
+    };
+    const auto profile_prompt = [&settings] {
+        using namespace gloriosus;
+        return RootTemplate{static_cast<PromptMode>(settings.value("prompts/rootMode", 0).toInt()),
+                            settings.value("prompts/rootTemplate").toString()};
+    };
+    const auto conversations = gloriosus::chat::make_service(*inference, executions, events,
+        profile_timeouts, session_log, database_path, profile_prompt, model_service.get(), &tools, web_enabled, mcp.get());
+    try {
+        QCoro::waitFor(conversations->restore());
+    } catch (const std::exception &exception) {
+        LFLOG_ERROR << "Cannot restore conversation history: " << exception.what();
+        return fail("Cannot restore conversation history. See the log for details.");
+    }
+    gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get()};
+    gloriosus::ApprovalModel approval_model{approvals, events};
+    gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
 
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
+        {"factoryRootPrompt", gloriosus::factory_root_prompt},
         {"baseFontPointSize", QFontInfo(QGuiApplication::font()).pointSizeF()},
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
         {"logModel", QVariant::fromValue(&log_model)},
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
+        {"mcpModel", QVariant::fromValue(&mcp_model)},
+        {"chatModel", QVariant::fromValue(&chat_model)},
+        {"approvalModel", QVariant::fromValue(&approval_model)},
         {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });
     engine.loadFromModule("Gloriosus", "Main");
-    if (engine.rootObjects().isEmpty())
-        return fail("Cannot load the application window.");
-    LFLOG_DEBUG << "Application window loaded";
-    return app.exec();
+    const auto loaded = !engine.rootObjects().isEmpty();
+    if (loaded)
+        LFLOG_DEBUG << "Application window loaded";
+    const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(mcp_model.shutdown());
+    QCoro::waitFor(approval_model.shutdown());
+    QCoro::waitFor(chat_model.shutdown());
+    QCoro::waitFor(conversations->shutdown());
+    return exit_code;
 }
