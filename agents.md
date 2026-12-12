@@ -22,6 +22,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 
 - Read `specs/model-profiles.ai` when implementing, modifying, reviewing or testing model discovery, capability classification, output normalization, compatibility overrides or chat-specific inference configuration. Do not load it for unrelated tasks.
 
+- Read `specs/model-capability-discovery.ai` when implementing or reviewing automatic capability refresh, per-chat unsafe-tool enablement, multimodal attachment controls, attachment storage references or media request serialization. Follow it together with model-profiles.ai and chat-input.ai.
+
 - Read `specs/tools.ai` when implementing or reviewing tool contracts, registry, native/network/MCP tools, approvals or agent loop.
 - Read `specs/assistants.ai` when implementing or reviewing assistants, personalities, default bootstrap, chat association, assistant invocation or related UI. Follow its explicit layout and acceptance criteria.
 - Read `specs/prompts.ai` when implementing or reviewing root prompts, macro expansion, chat prompt settings or context construction.
