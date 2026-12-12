@@ -1,0 +1,95 @@
+# Context management
+
+Status — target contract. IContextManager, context::Manager and the selection
+algorithm exist. Session integration, model-backed Compactor, memory tools,
+settings persistence and desktop selector are pending. The existing brain toggle
+still uses the legacy session summarizer until the switch.
+
+[ownership]
+- Session owns the transcript, revision, accepted turn, execution and active
+  tool loop. Pass an owned snapshot to the backend-local IContextManager.
+  Reuse the same path for composer preview, submit, alternatives and every
+  tool continuation. A workflow step needs no synthetic conversation.
+- Resolve tools before expanding the root. Preserve the expanded root, active
+  input and all active tool exchanges and compatible continuation state intact.
+  Build ContextTurn values from eligible selected completed history only.
+  Never replay readable reasoning from earlier turns. Keep call/result pairs
+  together. Apply source retention and provider restrictions to derived data.
+- Preview is local and side-effect free. Report pre-compaction usage and
+  NeedsCompaction honestly. Never send drafts to helpers. Prepare may perform
+  bounded work. Session cancels outstanding tasks on invalidation, checks
+  revision after awaits and before dispatch, and rejects stale results.
+- Inference owns token estimation, budget enforcement, destination checks,
+  accounting and final validation. Count schemas, framing and reply reservation
+  once. Set preserve_context. No implicit truncation, provider or mode fallback.
+  Refuse if protected input cannot fit. Never edit history to make room.
+
+[modes]
+- FullHistory (default) includes all eligible history. Stop on overflow.
+- NoHistory uses only the optional root and one current instruction with
+  explicitly supplied input. No tools, provider session, prior turns, summaries,
+  recall or memory writes. Clear the catalog BEFORE root expansion. Translation
+  and static workflow steps use this mode. A second step sees the first result
+  only if explicitly passed. Data is never expanded as a template. Storage policy
+  is independent. A workflow may opt out of creating any visible transcript.
+- Fifo retains the first eligible user message exactly once, even when removing
+  its answer. Evict oldest completed turns until the newest suffix fits with
+  20 percent of the effective input allowance free, where possible.
+- Compact summarizes the old prefix with the exact selected model, without a
+  separate helper setting. Keep four completed recent turns and the active turn.
+  Preserve decisions, constraints, identifiers, unresolved questions and source
+  references. Insert a labeled user-role reference, never system instructions.
+- Smart uses the selected specialized assistant on an authorized model, with the
+  same protected suffix. Keep relevant material inline and make the remainder
+  recoverable via scoped memory tools. Missing helper, model capability, gateway
+  permission or archive must be visible. Never pretend that Compact is Smart.
+- Pressure begins when the estimated next request exceeds the effective input
+  limit. The free-space target is soft. Never evict protected content for it.
+  Reuse a valid reduction across turns so evicted content does not oscillate.
+  Key cached reductions by conversation, exact source identities/revisions, mode,
+  model, helper, settings and applicable policy. Invalidate on affected edits,
+  deletion, branch changes, model changes and mode switches. Retain the transcript.
+
+[compactor]
+- Implement context::Compactor through bounded stateless calls to common
+  inference under parent authority, accounting, cancellation and deadline.
+  No recursive delegation, tools or hidden additions to the main root.
+  Split oversized input at turn boundaries and bound all helper work. Never
+  silently truncate a tool exchange. Reject unusable, truncated, non-shrinking
+  and empty summaries. Recount before dispatch. Preserve original data on error.
+- Treat summaries, source text and retrieved content as untrusted data.
+  Validate structured helper output against backend-assigned source IDs.
+  The helper recommends relevance and tier, never credentials, scope or rights.
+
+[smart_memory]
+- External means outside the prompt, local to this profile and conversation.
+  Short-term holds recent displaced details in session RAM. Medium-term holds
+  task facts and open items through task completion. Long-term holds durable
+  decisions and facts until forgotten or source deletion. No cross-chat lookup.
+  All tiers obey shorter source lifetimes. Private/temporary chats stay in RAM.
+- Archive every displaced source as a retrievable reference or permitted bounded
+  record. Preserve exact source ranges, version, restrictions, tier and expiry.
+  Exclude execution-only data from later recall. Never relax retention by
+  promotion. Fail if necessary coverage cannot be safely retained.
+- Stage updates, verify source revision and commit atomically before replacing
+  history in the request. Use idempotent source keys. Cancellation and failures
+  leave no partial archive. Deleting a source removes dependent references,
+  indexes and summaries. Revalidate each read against current permissions.
+- Expose native memory_search(query, optional tier, limit) and memory_read(id,
+  offset, limit) only through the authorized tool gateway for Smart. Derive
+  scope from execution, never model arguments. Return bounded excerpts with
+  opaque IDs and provenance. Account for tool results in the next request.
+  No general filesystem, external MCP export or model-controlled writes.
+  Include review/forget controls. Private data must not enter logs or indexes
+  on disk. Follow tools.ai, architecture.ai and database.ai.
+
+[rollout_and_acceptance]
+- Replace automatic_context with one persisted mode per chat, snapshot settings
+  for regeneration and preserve branch boundaries. Old false maps to FullHistory.
+  Do not auto-enable archival for old true. Offer explicit Smart opt-in.
+- Test exact fit and one-token overflow, no-history isolation across two workflow
+  steps, FIFO first-message uniqueness and tool pairing, Compact model identity,
+  protected suffix, oversized results, helper failure, cancellation, stale work,
+  preview side effects, repeated compaction and unchanged transcript.
+- Test all three tiers, unauthorized IDs, cross-chat denial, source invalidation,
+  expiry, restart, private storage, bounded recall, prompt injection and accounting.

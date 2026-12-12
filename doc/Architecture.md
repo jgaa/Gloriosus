@@ -343,6 +343,26 @@ You are a helpful AI assistant.
 
 Macros supply only authorized runtime information and describe tools actually available. The root template and expansion are snapshotted for the turn, stable across tool/inference iterations to preserve prefix caching. Users may remove every macro; tool availability and authorization remain independent. The chat settings preview shows the composed template, expanded text, warnings and the available context without running inference. Chat clock values use UTC until users can choose an authorized time zone. Provider/model chat templates and mandatory provider instructions are distinct from the user-controlled application root. Later runtime-message injection and project/workflow inheritance are deferred.
 
+### Context management
+
+The backend-local [IContextManager](../include/gloriosus/icontextmanager.h)
+separates the conversation we store from the request we send. The selection
+planner and manager are available for integration. The desktop still uses the
+original session summarizer. See the [integration contract](../specs/context-management.ai).
+
+| Mode | On a new request |
+|---|---|
+| Full history | Keep eligible history. Stop when full. |
+| No history | Use the root and explicit input alone, including for translation and workflow steps. |
+| FIFO | Pin the first user message and discard older complete turns from the request as needed. |
+| Compact | Ask the current model to summarize older turns under pressure. |
+| Smart | Use a specialized assistant to keep relevant context and organize displaced material for tool-based recall. |
+
+The initial cleanup target is 20% free input space after reserving the reply.
+Compact and Smart protect four completed turns plus the current one. Smart's
+short-, medium- and long-term memory remains scoped to the conversation and
+inherits source restrictions. Switching the mode never grants storage permission.
+
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
 
 

@@ -25,12 +25,12 @@ Left to right:
   Remember the subset when toggled off. Explain the active subset in the tooltip.
   Disabling excludes these tools from subsequent requests and blocks new dispatches.
   Enabling never grants permissions or bypasses proxy, approval or content policies.
-- Brain toggles automatic context management when a helper is configured. Show
-  enabled, working and failure states. The tooltip names the helper and explains
-  what it does. Initial behavior summarizes older turns for prompt assembly while
-  retaining original history. Preserve instructions, recent turns and complete tool
-  exchanges. Never silently change endpoint or send private data to a new provider.
-  Turning it off excludes derived summaries from future prompts. Recompute the meter.
+- Brain opens the context mode menu even without a helper. Offer Full history
+  (default), No history, FIFO, Compact and Smart per context-management.ai.
+  Show current selection, progress, affected turns and errors. Only Smart requires
+  a dedicated helper. Explain unavailable choices and scope of memory, and link
+  to helper settings. Switching modes preserves the transcript and refreshes the
+  meter. Distinguish pending compaction from a hard overflow.
 - Give other configured tool groups direct toggles where space permits.
 - Flexible space.
 - Effort shows the selected value and a dropdown only for models offering effort.
