@@ -52,6 +52,7 @@ struct Policy {
     std::optional<ConversationId> conversation;
     std::vector<ToolPermission> tools;
     QTimeZone tool_clock; ///< Invalid unless exact clock/time-zone information is allowed.
+    std::optional<ExecutionId> interaction; ///< Account an auxiliary execution under its originating interaction.
 };
 
 /** @brief Backend-owned authority, used on its owning event-loop thread.

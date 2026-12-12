@@ -16,6 +16,10 @@ qt_add_qml_module(gloriosus-ui
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
+        qml/AnswerFooter.qml
+        qml/NotesPane.qml
+        qml/ComposerTools.qml
+        qml/ComposerParameters.qml
         qml/AssistantsPane.qml
         qml/ApprovalAlarm.qml
         qml/ApprovalDialog.qml
@@ -42,8 +46,10 @@ qt_add_qml_module(gloriosus-ui
         qml/ModelDefaultsFields.qml
     RESOURCES
         qml/icons/chat.svg
+        qml/icons/context.svg
         qml/icons/assistants.svg
         qml/icons/new-chat.svg
+        qml/icons/notes.svg
         qml/icons/private-chat.svg
         qml/icons/send.svg
         qml/icons/stop.svg

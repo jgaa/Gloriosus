@@ -4,6 +4,7 @@
 
 #include <gloriosus/logging.h>
 
+#include <QCoreApplication>
 #include <QCoroNetworkReply>
 #include <QCryptographicHash>
 #include <QJsonArray>
@@ -61,6 +62,70 @@ bool is_llama(const QJsonObject &item)
     return owner == QStringLiteral("llamacpp") || owner == QStringLiteral("llama.cpp");
 }
 
+void read_parameters(OperationDescriptor &operation, const QJsonArray &supported,
+                     const QJsonObject &constraints, const QJsonObject &defaults)
+{
+    using Parameter = InferenceParameter;
+    struct Spec {
+        const char *key;
+        const char *label;
+        const char *help;
+        std::optional<Parameter> parameter;
+        double minimum;
+        double maximum;
+        const char *type = "number";
+    };
+    static constexpr Spec specs[]{
+        {"temperature", "Temperature", "Controls variation in the generated text.", Parameter::Temperature, 0, 100},
+        {"top_p", "Top P", "Limits sampling to the most probable tokens up to this cumulative probability.", Parameter::TopP, 0, 1},
+        {"top_k", "Top K", "Limits sampling to this many candidate tokens.", Parameter::TopK, 0, 4294967295.0, "integer"},
+        {"repeat_penalty", "Repeat penalty", "Discourages reuse of recent tokens.", Parameter::RepetitionPenalty, 0, 100},
+        {"max_tokens", "Maximum output tokens", "Sets the token allowance for the reply.", Parameter::MaxOutputTokens, 1, 1'000'000, "integer"},
+        {"frequency_penalty", "Frequency penalty", "Discourages tokens in proportion to how often they appear.", Parameter::FrequencyPenalty, -2, 2},
+        {"presence_penalty", "Presence penalty", "Discourages tokens that are already present.", Parameter::PresencePenalty, -2, 2},
+        {"seed", "Seed", "Sets the sampling seed when the endpoint supports reproducibility.", Parameter::Seed, 0, 9'007'199'254'740'991.0, "integer"},
+        {"min_p", "Min P", "Discards tokens that are unlikely relative to the most likely token.", {}, 0, 1},
+        {"typical_p", "Typical P", "Prioritizes tokens near the expected information content.", {}, 0, 1},
+        {"cache_prompt", "Cache prompt", "Lets the model server reuse compatible prompt processing.", {}, 0, 1, "boolean"},
+        {"timings_per_token", "Per-token timings", "Requests provider timing statistics as the reply streams.", {}, 0, 1, "boolean"},
+    };
+    for (const auto &spec : specs) {
+        const auto key = QString::fromLatin1(spec.key);
+        if (!supported.contains(key) || std::ranges::find(operation.parameters, key, &ParameterDescriptor::key) != operation.parameters.end())
+            continue;
+        const auto type = QString::fromLatin1(spec.type);
+        const auto limits = constraints.value(key).toObject();
+        QJsonObject schema{{"type", type}};
+        if (type != "boolean") {
+            schema["minimum"] = std::max(spec.minimum, limits.value("minimum").toDouble(spec.minimum));
+            schema["maximum"] = std::min(spec.maximum, limits.value("maximum").toDouble(spec.maximum));
+            if (schema.value("minimum").toDouble() > schema.value("maximum").toDouble())
+                continue;
+            const auto step = limits.value("multipleOf").toDouble();
+            if (step > 0)
+                schema["multipleOf"] = step;
+        }
+        const auto value = defaults.value(key);
+        operation.parameters.push_back({key, QCoreApplication::translate("ChatParameters", spec.label),
+            QCoreApplication::translate("ChatParameters", spec.help), schema,
+            value.isDouble() || value.isBool() ? std::optional{value} : std::nullopt, spec.parameter, Support::Supported});
+    }
+    const auto choices = constraints.value("reasoning_effort").toObject().value("enum").toArray();
+    if (!choices.isEmpty() && std::ranges::find(operation.parameters, QStringLiteral("reasoning_effort"),
+             &ParameterDescriptor::key) == operation.parameters.end()) {
+        QJsonArray supported_choices;
+        for (const auto &choice : choices)
+            if (choice.isString() && choice.toString().size() <= 16 && !supported_choices.contains(choice))
+                supported_choices.append(choice);
+        if (supported_choices.isEmpty())
+            return;
+        const auto value = defaults.value("reasoning_effort");
+        operation.parameters.push_back({QStringLiteral("reasoning_effort"), QCoreApplication::translate("ChatParameters", "Reasoning effort"),
+            {}, QJsonObject{{"type", "string"}, {"enum", supported_choices}},
+            supported_choices.contains(value) ? std::optional{value} : std::nullopt, Parameter::ReasoningEffort, Support::Supported});
+    }
+}
+
 void read_capabilities(ModelDescriptor &model, const QJsonObject &item)
 {
     const auto architecture = item.value(QStringLiteral("architecture")).toObject();
@@ -90,9 +155,13 @@ void read_capabilities(ModelDescriptor &model, const QJsonObject &item)
                 operation.features.end())
             operation.features.push_back({feature, Support::Supported});
     }
+    auto constraints = item.value("parameter_constraints").toObject();
+    if (item.value("reasoning_efforts").isArray() && !constraints.contains("reasoning_effort"))
+        constraints["reasoning_effort"] = QJsonObject{{"enum", item.value("reasoning_efforts")}};
+    read_parameters(operation, parameters, constraints, item.value("default_parameters").toObject());
     if (!input.empty() || !combination.output.empty())
         operation.combinations.push_back(std::move(combination));
-    if (!operation.combinations.empty() || !operation.features.empty())
+    if (!operation.combinations.empty() || !operation.features.empty() || !operation.parameters.empty())
         model.operations.push_back(std::move(operation));
 }
 
@@ -281,6 +350,15 @@ void apply_llama_props(ModelDescriptor &model, const QJsonObject &props)
         model.defaults.temperature = temperature;
     if (!model.defaults.top_p && top_p >= 0 && top_p <= 1)
         model.defaults.top_p = top_p;
+
+    QJsonArray sampling_parameters;
+    for (auto parameter = sampling.begin(); parameter != sampling.end(); ++parameter)
+        sampling_parameters.append(parameter.key());
+    if (!sampling_parameters.isEmpty()) {
+        if (model.operations.empty())
+            model.operations.emplace_back();
+        read_parameters(model.operations.front(), sampling_parameters, props.value("parameter_constraints").toObject(), sampling);
+    }
 
     const auto capabilities = props.value(QStringLiteral("chat_template_caps")).toObject();
     const auto tools = capabilities.value(QStringLiteral("supports_tools"));

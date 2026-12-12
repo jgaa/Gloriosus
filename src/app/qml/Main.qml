@@ -39,6 +39,8 @@ ApplicationWindow {
         }
         if (route === "settings" && destination !== route)
             settingsPane.leaveSection(open)
+        else if (route === "notes" && destination !== route)
+            notesPane.leave(open)
         else
             open()
     }
@@ -47,6 +49,9 @@ ApplicationWindow {
         if (route === "settings" && settingsPane.needsLeaveGuard) {
             close.accepted = false
             settingsPane.leaveSection(() => Qt.callLater(window.close))
+        } else if (route === "notes" && notesPane.dirty) {
+            close.accepted = false
+            notesPane.leave(() => Qt.callLater(window.close))
         }
     }
     readonly property var featureDestinations: [
@@ -55,6 +60,7 @@ ApplicationWindow {
         { route: "dictation", icon: "voice", label: qsTr("Dictation"), description: qsTr("Turn speech into text. This feature is being developed.") }
     ]
     readonly property var destinations: [{ route: "chat", label: qsTr("Chat") }].concat(featureDestinations, [
+        { route: "notes", label: qsTr("Notes") },
         { route: "settings", label: qsTr("Settings") }
     ])
 
@@ -360,6 +366,7 @@ ApplicationWindow {
             ChatPane {
                 id: chatPane
                 enterToSend: general.enterToSend
+                onVisibleChanged: if (visible) window.chatModel.refreshComposer()
                 objectName: "pane-chat"
                 chat: window.chatModel
                 assistants: window.assistantModel
@@ -370,6 +377,8 @@ ApplicationWindow {
                 uiScale: window.uiScale
                 onOpenModelsRequested: window.navigate("settings", () => settingsPane.openSection("models"))
                 onOpenAssistantsRequested: window.navigate("settings", () => settingsPane.openSection("assistants"))
+                onOpenNoteRequested: (chatId, answerId, title, markdown, privateNote) =>
+                    window.navigate("notes", () => notesPane.fromAnswer(chatId, answerId, title, markdown, privateNote))
             }
 
             Repeater {
@@ -382,6 +391,13 @@ ApplicationWindow {
                     description: modelData.description
                     uiScale: window.uiScale
                 }
+            }
+
+            NotesPane {
+                id: notesPane
+                objectName: "pane-notes"
+                chat: window.chatModel
+                uiScale: window.uiScale
             }
 
             SettingsPane {

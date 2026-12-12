@@ -22,6 +22,7 @@ ExecutionId Registry::registerExecution(Policy policy)
         budget.tool_calls > 64 || budget.tool_bytes < 0 || budget.tool_bytes > 4 * 1024 * 1024 ||
         budget.tool_duration <= 0ms || budget.tool_duration > 60s || policy.tools.size() > 32 ||
         (policy.conversation && !policy.conversation->isValid()) ||
+        (policy.interaction && (!policy.interaction->isValid() || !policy.conversation || policy.purpose != Purpose::Helper)) ||
         (policy.chat_context_tokens && (*policy.chat_context_tokens == 0 || *policy.chat_context_tokens > 1'000'000)) ||
         (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper) ||
         (policy.storage != StoragePolicy::Persistent && policy.storage != StoragePolicy::Temporary &&

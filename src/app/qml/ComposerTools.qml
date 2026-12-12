@@ -1,0 +1,307 @@
+pragma ComponentBehavior: Bound
+
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Dialogs
+import QtQuick.Layouts
+
+RowLayout {
+    id: tools
+
+    required property ChatModel chat
+    required property real uiScale
+    required property string helperName
+    signal configureHelpers()
+    signal pasteRequested()
+    readonly property var state: chat.composer
+    readonly property int availableTools: state.availableTools ?? 0
+    readonly property int enabledTools: state.enabledTools ?? 0
+    readonly property bool compact: false
+    readonly property bool webOn: (enabledTools & availableTools & 3) !== 0
+    readonly property int subset: webOn ? enabledTools & availableTools & 3 : (state.webSubset ?? 3) & availableTools
+    readonly property bool autoContext: chat.chatSettings.automaticContext ?? false
+    readonly property bool idle: !chat.commandPending && !chat.generating
+    readonly property var groups: [
+        { bit: 4, name: qsTr("Calculator") },
+        { bit: 8, name: qsTr("Time and dates") },
+        { bit: 16, name: qsTr("Computation") },
+        { bit: 32, name: qsTr("MCP tools") }
+    ]
+    readonly property var effort: state.effort ?? ({})
+    readonly property bool offersEffort: (effort.schema?.enum?.length ?? 0) > 0
+    spacing: 2 * uiScale
+
+    function webLabel(mask: int): string {
+        if (mask === 3)
+            return qsTr("Search and fetch")
+        if (mask === 2)
+            return qsTr("Fetch")
+        if (mask === 1)
+            return qsTr("Search")
+        return qsTr("Unavailable")
+    }
+
+    function effortLabel(value: string): string {
+        switch (value) {
+        case "none": return qsTr("None")
+        case "minimal": return qsTr("Minimal")
+        case "low": return qsTr("Low")
+        case "medium": return qsTr("Medium")
+        case "high": return qsTr("High")
+        case "xhigh": return qsTr("Extra high")
+        case "max": return qsTr("Maximum")
+        default: return value
+        }
+    }
+
+    component ComposerButton: ToolButton {
+        id: control
+        property string help: Accessible.name
+        implicitWidth: Math.max(implicitContentWidth + leftPadding + rightPadding, 28 * tools.uiScale)
+        implicitHeight: Math.max(implicitContentHeight + topPadding + bottomPadding, 28 * tools.uiScale)
+        display: AbstractButton.IconOnly
+        flat: true
+        Accessible.name: text
+        icon.color: palette.buttonText
+        RoundedToolTip {
+            uiScale: tools.uiScale
+            visible: control.hovered || control.visualFocus
+            text: control.help
+        }
+    }
+
+    ComposerButton {
+        id: insertButton
+        objectName: "chatInsert"
+        text: "+"
+        Accessible.name: qsTr("Insert into draft")
+        onClicked: insertMenu.popup(insertButton, 0, -insertMenu.implicitHeight)
+        Menu {
+            id: insertMenu
+            title: qsTr("Insert")
+            MenuItem {
+                text: qsTr("Paste text")
+                onTriggered: tools.pasteRequested()
+            }
+            MenuItem {
+                text: qsTr("Insert UTF-8 text file…")
+                onTriggered: {
+                    textFile.chatId = tools.chat.currentChat
+                    textFile.open()
+                }
+            }
+        }
+    }
+
+    ComposerButton {
+        id: settingsButton
+        objectName: "chatModelParameters"
+        visible: !tools.compact
+        text: qsTr("Model settings")
+        display: AbstractButton.IconOnly
+        icon.source: "icons/settings.svg"
+        icon.width: 17 * tools.uiScale
+        icon.height: 17 * tools.uiScale
+        enabled: tools.idle && !!tools.state.model
+        onClicked: parameters.showAt(settingsButton)
+    }
+
+    ComposerButton {
+        id: webButton
+        objectName: "chatWebToggle"
+        visible: !tools.compact
+        text: tools.webOn ? "✓" : "○"
+        icon.source: "icons/network.svg"
+        icon.width: 17 * tools.uiScale
+        icon.height: 17 * tools.uiScale
+        checkable: true
+        checked: tools.webOn
+        enabled: (tools.availableTools & 3) !== 0 && !tools.chat.commandPending
+        Accessible.name: qsTr("Web access")
+        help: (tools.webOn ? qsTr("Web access on") : qsTr("Web access off")) + " · " + tools.webLabel(tools.subset)
+            + (tools.webOn && tools.chat.generating ? qsTr(". Turning off stops this reply.") : "")
+        onClicked: tools.chat.setComposerTool(3)
+    }
+    ComposerButton {
+        id: webDisclosure
+        visible: false
+        text: "▾"
+        Accessible.name: qsTr("Web access options")
+        onClicked: webMenu.popup(webDisclosure, 0, -webMenu.implicitHeight)
+    }
+
+    ComposerButton {
+        id: brain
+        objectName: "chatContextManagement"
+        visible: !tools.compact
+        text: tools.state.managingContext ? "…" : tools.state.contextError ? "!" : tools.autoContext ? "✓" : "○"
+        icon.source: "icons/context.svg"
+        icon.width: 17 * tools.uiScale
+        icon.height: 17 * tools.uiScale
+        checkable: true
+        checked: tools.autoContext
+        enabled: tools.idle && tools.helperName.length > 0
+        Accessible.name: qsTr("Automatic context management")
+        help: tools.state.contextError || (tools.state.managingContext
+            ? qsTr("%1 is summarizing earlier turns.").arg(tools.helperName)
+            : qsTr("%1 summarizes older turns for context and keeps the original history.").arg(tools.helperName))
+        onClicked: tools.chat.setAutomaticContext(!tools.autoContext)
+    }
+
+    Repeater {
+        model: tools.groups
+        ComposerButton {
+            required property var modelData
+            visible: !tools.compact
+            text: ((tools.enabledTools & modelData.bit) ? "✓" : "○")
+            icon.source: modelData.bit === 32 ? "icons/mcp.svg" : "icons/tools.svg"
+            icon.width: 14 * tools.uiScale
+            icon.height: 14 * tools.uiScale
+            Accessible.name: modelData.name
+            help: (tools.enabledTools & modelData.bit) ? qsTr("%1 on").arg(modelData.name) : qsTr("%1 off").arg(modelData.name)
+            enabled: (tools.availableTools & modelData.bit) !== 0 && !tools.chat.commandPending
+            onClicked: tools.chat.setComposerTool(modelData.bit)
+        }
+    }
+
+    ComposerButton {
+        id: overflow
+        visible: tools.compact
+        objectName: "chatComposerMore"
+        text: "⋯"
+        Accessible.name: qsTr("More composer controls")
+        onClicked: more.popup(overflow, 0, -more.implicitHeight)
+
+        Menu {
+            id: more
+            title: qsTr("Composer controls")
+
+            MenuItem {
+                text: qsTr("Model settings…")
+                enabled: tools.idle && !!tools.state.model
+                onTriggered: parameters.showAt(overflow)
+            }
+            MenuItem {
+                text: qsTr("Web access")
+                checkable: true
+                checked: tools.webOn
+                enabled: !tools.chat.commandPending && (tools.availableTools & 3) !== 0
+                onTriggered: tools.chat.setComposerTool(3)
+            }
+            MenuItem {
+                text: qsTr("Web access options…")
+                enabled: (tools.availableTools & 3) === 3 && !tools.chat.commandPending
+                onTriggered: webMenu.popup(overflow, 0, -webMenu.implicitHeight)
+            }
+            MenuItem {
+                text: tools.state.managingContext ? qsTr("Automatic context management (working)")
+                    : tools.state.contextError ? qsTr("Automatic context management (failed)")
+                    : qsTr("Automatic context management")
+                Accessible.description: tools.state.contextError || tools.helperName
+                checkable: true
+                checked: tools.autoContext
+                enabled: tools.idle && tools.helperName.length > 0
+                onTriggered: tools.chat.setAutomaticContext(!tools.autoContext)
+            }
+            MenuItem {
+                text: qsTr("Configure helpers…")
+                enabled: tools.idle
+                onTriggered: tools.configureHelpers()
+            }
+            Repeater {
+                model: tools.groups
+                MenuItem {
+                    required property var modelData
+                    text: modelData.name
+                    checkable: true
+                    checked: (tools.enabledTools & modelData.bit) !== 0
+                    enabled: (tools.availableTools & modelData.bit) !== 0 && !tools.chat.commandPending
+                    onTriggered: tools.chat.setComposerTool(modelData.bit)
+                }
+            }
+            MenuItem {
+                visible: tools.offersEffort
+                text: qsTr("Effort…")
+                enabled: tools.idle
+                onTriggered: effortMenu.popup(overflow, 0, -effortMenu.implicitHeight)
+            }
+        }
+    }
+
+    Item { Layout.fillWidth: true; Layout.minimumWidth: 0 }
+
+    ComposerButton {
+        id: effortButton
+        objectName: "chatEffort"
+        visible: !tools.compact && tools.offersEffort
+        text: qsTr("Effort: %1 ▾").arg(tools.effort.value ? tools.effortLabel(tools.effort.value)
+            : tools.effort.inherited ? qsTr("%1 (default)").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Default"))
+        help: tools.effort.value ? qsTr("Chat override") : tools.effort.inherited
+            ? qsTr("Inherited effort: %1").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Model default")
+        enabled: tools.idle
+        onClicked: effortMenu.popup(effortButton, 0, -effortMenu.implicitHeight)
+    }
+
+    Menu {
+        id: webMenu
+        title: qsTr("Web access options")
+        Repeater {
+            model: [1, 2, 3]
+            MenuItem {
+                required property int modelData
+                text: tools.webLabel(modelData)
+                checkable: true
+                checked: tools.subset === modelData
+                enabled: (tools.availableTools & modelData) === modelData && !tools.chat.commandPending
+                onTriggered: tools.chat.setComposerTool(3, modelData)
+            }
+        }
+    }
+
+    Menu {
+        id: effortMenu
+        title: qsTr("Reasoning effort")
+        MenuItem {
+            text: tools.effort.inherited
+                ? qsTr("Default (%1)").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Default")
+            checkable: true
+            checked: !tools.effort.value
+            onTriggered: tools.chat.setComposerParameter(tools.effort.key, null)
+        }
+        Repeater {
+            model: tools.effort.schema?.enum ?? []
+            MenuItem {
+                required property string modelData
+                text: tools.effortLabel(modelData)
+                checkable: true
+                checked: tools.effort.value === modelData
+                onTriggered: tools.chat.setComposerParameter(tools.effort.key, modelData)
+            }
+        }
+    }
+
+    ComposerParameters {
+        id: parameters
+        chat: tools.chat
+        uiScale: tools.uiScale
+    }
+
+    FileDialog {
+        id: textFile
+        property string chatId
+        title: qsTr("Insert text file")
+        nameFilters: [qsTr("Text and Markdown (*.txt *.md)"), qsTr("All files (*)")]
+        onAccepted: tools.chat.insertTextFile(chatId, selectedFile)
+    }
+
+    Connections {
+        target: tools.chat
+        function onCurrentChatChanged() {
+            insertMenu.close()
+            more.close()
+            webMenu.close()
+            parameters.close()
+            effortMenu.close()
+        }
+    }
+}

@@ -1,4 +1,5 @@
 #include "inference_service.h"
+#include "../models/inference_options.h"
 
 #include "accounting.h"
 #include "openai_compatible/openai_provider.h"
@@ -68,6 +69,44 @@ quint64 estimated_message_tokens(const Message &message)
     return tokens;
 }
 
+ContextUsage measure_context(const InferenceRequest &request, const InferenceTarget &target,
+                             std::optional<quint64> chat_limit, bool explicit_output)
+{
+    ContextUsage usage;
+    usage.capacity = chat_limit;
+    const auto narrow = [](std::optional<quint64> &value, std::optional<quint64> limit) {
+        if (limit)
+            value = std::min(value.value_or(*limit), *limit);
+    };
+    const auto constrain = [&](const ModelDescriptor &model) {
+        narrow(usage.capacity, model.contextTokens);
+        narrow(usage.capacity, model.context_budget);
+        narrow(usage.input_limit, model.max_input_tokens);
+    };
+    constrain(target.model.effective);
+    if (target.model.discovered)
+        constrain(*target.model.discovered);
+
+    usage.reserved = request.options.max_output_tokens.value_or(0);
+    if (usage.capacity) {
+        if (!explicit_output)
+            usage.reserved = std::min(usage.reserved, std::max<quint64>(1, *usage.capacity / 2));
+        narrow(usage.input_limit, *usage.capacity - std::min(usage.reserved, *usage.capacity));
+    } else {
+        usage.capacity = usage.input_limit; // Separate input and output limits.
+    }
+    quint64 occupied = 4; // Reply framing.
+    for (const auto &tool : request.tools)
+        occupied += 8 + estimated_tokens(tool.name) + estimated_tokens(tool.description) + estimated_tokens(tool.inputSchema);
+    for (const auto &state : request.continuation)
+        occupied += 8 + (state.data.size() + 2) / 3;
+    for (const auto &message : request.messages)
+        occupied += estimated_message_tokens(message);
+    usage.occupied = occupied;
+    usage.estimated = true;
+    return usage;
+}
+
 void apply_chat_context(InferenceRequest &request, const InferenceTarget &target, quint64 context, bool explicit_output)
 {
     quint64 input_limit = context;
@@ -119,34 +158,7 @@ void apply_chat_context(InferenceRequest &request, const InferenceTarget &target
     messages.erase(first, history);
 }
 
-void merge_options(InferenceOptions &current, const InferenceOptions &next)
-{
-    auto apply = [](auto &current, const auto &next) {
-        if (next)
-            current = next;
-    };
-    apply(current.temperature, next.temperature);
-    apply(current.top_p, next.top_p);
-    apply(current.top_k, next.top_k);
-    apply(current.max_output_tokens, next.max_output_tokens);
-    apply(current.frequency_penalty, next.frequency_penalty);
-    apply(current.presence_penalty, next.presence_penalty);
-    apply(current.repetition_penalty, next.repetition_penalty);
-    apply(current.seed, next.seed);
-    apply(current.streaming, next.streaming);
-    apply(current.parallel_tool_calls, next.parallel_tool_calls);
-    if (next.reasoning) {
-        if (!current.reasoning)
-            current.reasoning.emplace();
-        apply(current.reasoning->enabled, next.reasoning->enabled);
-        apply(current.reasoning->effort, next.reasoning->effort);
-        apply(current.reasoning->token_budget, next.reasoning->token_budget);
-    }
-    for (auto it = next.extensions.begin(); it != next.extensions.end(); ++it)
-        current.extensions.insert(it.key(), it.value());
-}
-
-void constrain_request(InferenceRequest &request, const InferenceTarget &target,
+bool constrain_request(InferenceRequest &request, const InferenceTarget &target,
                        const execution::Registry::Lease &lease)
 {
     const auto &effective = target.model.effective;
@@ -155,12 +167,12 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
     const auto model_defaults = request.model_defaults.value_or(std::array{
         effective.defaults, target.provider.defaults, target.model.config.defaults});
     for (const auto &defaults : model_defaults)
-        merge_options(merged, defaults);
-    merge_options(merged, request.assistant_defaults);
-    merge_options(merged, policy.task_defaults);
+        catalog::merge_options(merged, defaults);
+    catalog::merge_options(merged, request.assistant_defaults);
+    catalog::merge_options(merged, policy.task_defaults);
     if (!request.stateless_helper)
-        merge_options(merged, policy.conversation_defaults);
-    merge_options(merged, request.options);
+        catalog::merge_options(merged, policy.conversation_defaults);
+    catalog::merge_options(merged, request.options);
 
     // Deployment constraints still apply if a catalog override raises a value.
     auto output_limit = std::min(lease.remainingOutputTokens(), policy.budget.per_attempt_output_tokens);
@@ -177,7 +189,20 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
         constrain(*target.model.discovered);
     if (output_limit == 0 || (request.options.max_output_tokens && *request.options.max_output_tokens > output_limit))
         throw std::invalid_argument{"The inference output allowance is exhausted or exceeds a limit."};
+    const bool output_configured = merged.max_output_tokens.has_value();
     merged.max_output_tokens = std::min(output_limit, merged.max_output_tokens.value_or(output_limit));
+
+    if (request.preserve_context && merged.reasoning && merged.reasoning->effort) {
+        const auto settings = catalog::composer_parameters(effective);
+        if (!std::ranges::any_of(settings, [&](const auto &parameter) {
+                return parameter.parameter == InferenceParameter::ReasoningEffort &&
+                    parameter.schema.value("enum").toArray().contains(catalog::parameter_value(merged, parameter));
+            })) {
+            merged.reasoning->effort.reset();
+            if (!merged.reasoning->enabled && !merged.reasoning->token_budget)
+                merged.reasoning.reset();
+        }
+    }
 
     using Feature = OperationDescriptor::Feature;
     const auto operation = std::ranges::find(effective.operations, request.operation, &OperationDescriptor::operation);
@@ -197,6 +222,7 @@ void constrain_request(InferenceRequest &request, const InferenceTarget &target,
             throw std::invalid_argument{"The model does not expose text input and output together."};
     }
     request.options = std::move(merged);
+    return output_configured;
 }
 
 class AccountingSink final : public IInferenceEventSink {
@@ -286,6 +312,22 @@ public:
         co_return std::array{target.model.effective.defaults, target.provider.defaults, target.model.config.defaults};
     }
 
+    QCoro::Task<ContextUsage> previewContext(InferenceRequest request, ExecutionContext context) override
+    {
+        auto lease = registry_.acquire(context.id, request.model);
+        const auto target = co_await load_inference_target(database_path_, request.model, false);
+        const bool output_configured = constrain_request(request, target, lease);
+        co_return measure_context(request, target, lease.policy().chat_context_tokens, output_configured);
+    }
+
+    QCoro::Task<AnswerInfo> conversationUsage(ConversationId id, ExecutionId interaction, StoragePolicy storage) override
+    {
+        co_return co_await accounting_.conversationUsage(id, interaction, storage);
+    }
+
+    void forgetConversationUsage(ConversationId id) override { accounting_.forgetConversation(id); }
+    void forgetInteractionUsage(ExecutionId id) override { accounting_.forgetInteraction(id); }
+
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &events, ExecutionContext context) override
     {
@@ -332,11 +374,16 @@ public:
             throw std::invalid_argument{"The execution does not authorize external transfer of tool declarations or exchanges."};
         const bool explicit_output = request.options.max_output_tokens ||
             (!request.stateless_helper && policy.conversation_defaults.max_output_tokens);
-        constrain_request(request, target, lease);
+        const bool output_configured = constrain_request(request, target, lease);
         const auto has_context_limit = [](const ModelDescriptor &model) {
             return model.contextTokens || model.context_budget || model.max_input_tokens;
         };
-        if ((policy.purpose == execution::Purpose::Chat || request.stateless_helper) &&
+        if (request.preserve_context) {
+            const auto context_usage = measure_context(request, target, policy.chat_context_tokens, output_configured);
+            if (context_usage.overflows())
+                throw std::invalid_argument{"The estimated input and reply reservation exceed this model’s context. Shorten the draft, change models, or manage context."};
+            request.options.max_output_tokens = context_usage.reserved;
+        } else if ((policy.purpose == execution::Purpose::Chat || request.stateless_helper) &&
             (policy.chat_context_tokens || has_context_limit(target.model.effective) ||
              (target.model.discovered && has_context_limit(*target.model.discovered))))
             apply_chat_context(request, target, policy.chat_context_tokens.value_or(1'000'000), explicit_output);
@@ -356,9 +403,9 @@ public:
                     output_policy.restrictWith(result->policy);
         const bool content_logging = output_policy.retention == ContentRetention::PersistentAllowed;
         const SessionLog no_content_log;
-        Attempt attempt{id, context.id, request.model,
+        Attempt attempt{id, policy.interaction.value_or(context.id), request.model,
             request.stateless_helper ? execution::Purpose::Helper : policy.purpose,
-            request.stateless_helper ? std::nullopt : policy.conversation, 0};
+            request.stateless_helper && !request.attribute_helper ? std::nullopt : policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
         AccountingSink sink(events, attempt, output_tokens, deadline, content_logging ? session_log_ : no_content_log, streaming, log_id);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,

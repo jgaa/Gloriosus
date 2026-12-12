@@ -4,6 +4,7 @@
 #include "../storage/database_task.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 
@@ -54,6 +55,15 @@ ConversationSummary read_summary(const Statement &row)
     std::optional<ModelId> last_model;
     if (!row.isNull(12) && !row.isNull(13))
         last_model = ModelId{{read_id(row, 12)}, row.text(13)};
+    options.enabled_tools = row.integer(14);
+    options.web_subset = row.integer(15);
+    if (!row.isNull(16))
+        options.context_helper = {read_id(row, 16)};
+    if (!row.isNull(17))
+        options.translation_helper = {read_id(row, 17)};
+    options.automatic_context = row.integer(18) != 0;
+    if (!row.isNull(19))
+        options.effort_model = ModelId{{read_id(row, 19)}, row.text(20)};
     return {{read_id(row, 0)}, std::move(options), row.integer64(2), std::move(last_model)};
 }
 
@@ -75,15 +85,29 @@ void write_summary(Database &db, const ConversationSummary &summary, const char 
         options.model ? std::optional{key(options.model->provider)} : std::nullopt,
         options.model ? std::optional{options.model->model} : std::nullopt, static_cast<int>(options.prompt_mode), key(options.assistant),
         summary.last_model ? std::optional{key(summary.last_model->provider)} : std::nullopt,
-        summary.last_model ? std::optional{summary.last_model->model} : std::nullopt);
+        summary.last_model ? std::optional{summary.last_model->model} : std::nullopt,
+        int(options.enabled_tools), int(options.web_subset),
+        options.context_helper.isValid() ? std::optional{key(options.context_helper)} : std::nullopt,
+        options.translation_helper.isValid() ? std::optional{key(options.translation_helper)} : std::nullopt,
+        int(options.automatic_context),
+        options.effort_model ? std::optional{key(options.effort_model->provider)} : std::nullopt,
+        options.effort_model ? std::optional{options.effort_model->model} : std::nullopt);
     if (db.changes() != 1)
         throw std::runtime_error{"This conversation no longer exists in the database."};
 }
 
+constexpr auto insert_sql = R"sql(
+    INSERT INTO conversations (id, title, updated_at, defaults, root_prompt, context_tokens,
+        http_seconds, answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
+        enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+)sql";
+
 constexpr auto update_sql = R"sql(
     UPDATE conversations SET title=?2, updated_at=?3, defaults=?4, root_prompt=?5, context_tokens=?6,
         http_seconds=?7, answer_seconds=?8, provider_id=?9, model_id=?10, prompt_mode=?11, assistant_id=?12,
-        last_provider_id=?13, last_model_id=?14 WHERE id=?1
+        last_provider_id=?13, last_model_id=?14, enabled_tools=?15, web_subset=?16,
+        context_helper=?17, translation_helper=?18, automatic_context=?19, effort_provider=?20, effort_model=?21 WHERE id=?1
 )sql";
 
 int encode_outcome(Outcome outcome)
@@ -240,6 +264,89 @@ void decode_rounds(const QString &data, ConversationExecution &execution)
     }
 }
 
+QString encode_answer(const ConversationExecution &answer)
+{
+    QJsonObject data{{"deleted", answer.deleted},
+        {"chat", catalog::encode(answer.chat_defaults)}, {"assistant", catalog::encode(answer.assistant_defaults)}};
+    if (answer.root_snapshot)
+        data.insert("root", *answer.root_snapshot);
+    if (answer.timeouts.http)
+        data.insert("http", qint64(answer.timeouts.http->count()));
+    if (answer.timeouts.answer)
+        data.insert("answer", qint64(answer.timeouts.answer->count()));
+    if (answer.context_limit)
+        data.insert("context", qint64(*answer.context_limit));
+    if (answer.model) {
+        data.insert("provider", key(answer.model->provider));
+        data.insert("model", answer.model->model);
+    }
+    if (answer.model_defaults) {
+        QJsonArray options;
+        for (const auto &defaults : *answer.model_defaults)
+            options.append(catalog::encode(defaults));
+        data.insert("defaults", options);
+    }
+    return QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact));
+}
+
+void decode_answer(const QString &source, ConversationExecution &answer)
+{
+    const auto data = QJsonDocument::fromJson(source.toUtf8()).object();
+    answer.deleted = data.value("deleted").toBool();
+    if (data.value("root").isString())
+        answer.root_snapshot = data.value("root").toString();
+    if (data.value("http").isDouble())
+        answer.timeouts.http = std::chrono::seconds{data.value("http").toInteger()};
+    if (data.value("answer").isDouble())
+        answer.timeouts.answer = std::chrono::seconds{data.value("answer").toInteger()};
+    if (data.value("context").isDouble())
+        answer.context_limit = data.value("context").toInteger();
+    if (data.contains("model")) {
+        answer.model = ModelId{{QUuid(data.value("provider").toString())}, data.value("model").toString()};
+        catalog::validate(*answer.model);
+    }
+    if (data.contains("chat"))
+        answer.chat_defaults = catalog::decode_defaults(data.value("chat").toString());
+    if (data.contains("assistant"))
+        answer.assistant_defaults = catalog::decode_defaults(data.value("assistant").toString());
+    const auto defaults = data.value("defaults").toArray();
+    if (defaults.size() == 3)
+        answer.model_defaults = std::array{catalog::decode_defaults(defaults.at(0).toString()),
+            catalog::decode_defaults(defaults.at(1).toString()), catalog::decode_defaults(defaults.at(2).toString())};
+}
+
+QString safe_detail(const ConversationExecution &answer)
+{
+    return contentMayPersist(answer.reply_policy.retention, StoragePolicy::Persistent) &&
+        !std::ranges::any_of(answer.retention_markers, &RetentionMarker::derived_answer) ? answer.detail : QString{};
+}
+
+void write_parts(Database &db, ConversationId id, int turn, const Message &reply, const ConversationExecution &state)
+{
+    if (!contentMayPersist(state.reply_policy.retention, StoragePolicy::Persistent))
+        return;
+    int position = 0;
+    for (const auto &part : reply.content) {
+        const auto *reasoning = std::get_if<ReasoningContent>(&part);
+        db.write("INSERT INTO conversation_reply_parts VALUES (?, ?, ?, ?, ?)", key(id), turn, position++,
+            int(reasoning != nullptr), reasoning ? reasoning->text : std::get<TextContent>(part).text);
+    }
+}
+
+QString encode_parts(const Message &reply, const ConversationExecution &state)
+{
+    QJsonArray parts;
+    if (contentMayPersist(state.reply_policy.retention, StoragePolicy::Persistent)) {
+        for (const auto &part : reply.content) {
+            if (const auto *text = std::get_if<TextContent>(&part))
+                parts.append(QJsonObject{{"text", text->text}});
+            else if (const auto *reasoning = std::get_if<ReasoningContent>(&part))
+                parts.append(QJsonObject{{"reasoning", reasoning->text}});
+        }
+    }
+    return QString::fromUtf8(QJsonDocument(parts).toJson(QJsonDocument::Compact));
+}
+
 } // namespace
 
 QCoro::Task<std::vector<ConversationSummary>> History::list() const
@@ -247,7 +354,8 @@ QCoro::Task<std::vector<ConversationSummary>> History::list() const
     return database_task(path_, "list conversations", Access::Read, [](Database &db) {
         auto rows = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
-                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id
+                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
+                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model
             FROM conversations ORDER BY updated_at DESC
         )sql");
         std::vector<ConversationSummary> result;
@@ -264,14 +372,15 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
         db.execute("BEGIN", "begin conversation read");
         auto header = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
-                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id
+                answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
+                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model
             FROM conversations WHERE id=?
         )sql", key(id));
         if (!header.next())
             throw std::runtime_error{"This conversation no longer exists in the database."};
         Conversation result{read_summary(header), {}, {}};
         auto turns = db.prepare(R"sql(
-            SELECT position, execution_id, prompt_id, prompt, reply_id, outcome, detail, tool_rounds
+            SELECT position, execution_id, prompt_id, prompt, reply_id, outcome, detail, tool_rounds, answer_snapshot
             FROM conversation_turns WHERE conversation_id=? ORDER BY position
         )sql", key(id));
         while (turns.next()) {
@@ -284,7 +393,17 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
             result.executions.push_back({{read_id(turns, 1)}, reply,
                 unfinished ? Outcome::Failed : decode_outcome(turns.integer(5)), false,
                 unfinished ? interrupted : turns.text(6)});
-            decode_rounds(turns.text(7), result.executions.back());
+            auto &state = result.executions.back();
+            decode_rounds(turns.text(7), state);
+            decode_answer(turns.text(8), state);
+            if (!state.model) {
+                auto recorded = db.prepare(R"sql(
+                    SELECT provider_id, model_id FROM inference_statistics
+                    WHERE execution_id=? AND purpose='chat' ORDER BY started_at LIMIT 1
+                )sql", key(state.id));
+                if (recorded.next())
+                    state.model = ModelId{{read_id(recorded, 0)}, recorded.text(1)};
+            }
         }
         auto parts = db.prepare(R"sql(
             SELECT turn, position, reasoning, text FROM conversation_reply_parts WHERE conversation_id=?
@@ -299,6 +418,27 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
             else
                 content.emplace_back(TextContent{parts.text(3)});
         }
+        auto alternatives = db.prepare(R"sql(
+            SELECT turn, reply_id, execution_id, outcome, detail, tool_rounds, answer_snapshot, parts
+            FROM conversation_alternatives WHERE conversation_id=? ORDER BY turn, position
+        )sql", key(id));
+        while (alternatives.next()) {
+            const auto turn = alternatives.integer(0);
+            const MessageId reply{read_id(alternatives, 1)};
+            ConversationExecution state{{read_id(alternatives, 2)}, reply, decode_outcome(alternatives.integer(3)),
+                false, alternatives.text(4)};
+            decode_rounds(alternatives.text(5), state);
+            decode_answer(alternatives.text(6), state);
+            Message message{reply, Message::Role::Assistant, {}};
+            for (const auto &part : QJsonDocument::fromJson(alternatives.text(7).toUtf8()).array()) {
+                const auto data = part.toObject();
+                if (data.contains("text"))
+                    message.content.emplace_back(TextContent{data.value("text").toString()});
+                else
+                    message.content.emplace_back(ReasoningContent{data.value("reasoning").toString()});
+            }
+            result.alternatives.push_back({result.messages.at(turn * 2).id, std::move(message), std::move(state)});
+        }
         return result;
     });
 }
@@ -307,11 +447,7 @@ QCoro::Task<void> History::create(ConversationSummary summary) const
 {
     return database_task(path_, "create conversation", Access::Write,
         [summary = std::move(summary)](Database &db) {
-            write_summary(db, summary, R"sql(
-                INSERT INTO conversations (id, title, updated_at, defaults, root_prompt, context_tokens,
-                    http_seconds, answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            )sql");
+            write_summary(db, summary, insert_sql);
         });
 }
 
@@ -321,6 +457,15 @@ QCoro::Task<void> History::update(ConversationSummary summary) const
         [summary = std::move(summary)](Database &db) { write_summary(db, summary, update_sql); });
 }
 
+QCoro::Task<void> History::setTools(ConversationId id, quint32 enabled, quint32 subset) const
+{
+    return database_task(path_, "save conversation tool settings", Access::Write, [id, enabled, subset](Database &db) {
+        db.write("UPDATE conversations SET enabled_tools=?, web_subset=? WHERE id=?", int(enabled), int(subset), key(id));
+        if (db.changes() != 1)
+            throw std::runtime_error{"This conversation no longer exists in the database."};
+    });
+}
+
 QCoro::Task<void> History::begin(ConversationSummary summary, int position, Message prompt,
                                 ConversationExecution execution) const
 {
@@ -328,10 +473,10 @@ QCoro::Task<void> History::begin(ConversationSummary summary, int position, Mess
         [summary = std::move(summary), position, prompt = std::move(prompt), execution](Database &db) {
             write_summary(db, summary, update_sql);
             db.write(R"sql(
-                INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id, answer_snapshot)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
             )sql", key(summary.id), position, key(execution.id), key(prompt.id),
-                std::get<TextContent>(prompt.content.at(0)).text, key(execution.reply));
+                std::get<TextContent>(prompt.content.at(0)).text, key(execution.reply), encode_answer(execution));
         });
 }
 
@@ -381,6 +526,69 @@ QCoro::Task<void> History::finish(ConversationSummary summary, int position, con
             db.write("UPDATE conversations SET updated_at=MAX(updated_at, ?) WHERE id=?",
                 summary.updated_at, key(summary.id));
         });
+}
+
+QCoro::Task<void> History::rewrite(Conversation conversation, bool create) const
+{
+    return database_task(path_, create ? "create conversation branch" : "edit conversation answers", Access::Write,
+        [conversation = std::move(conversation), create](Database &db) {
+            const auto id = conversation.summary.id;
+            write_summary(db, conversation.summary, create ? insert_sql : update_sql);
+            if (!create)
+                db.write("DELETE FROM conversation_turns WHERE conversation_id=?", key(id));
+            for (int i = 0; i < std::ssize(conversation.executions); ++i) {
+                const auto &prompt = conversation.messages.at(i * 2);
+                const auto &reply = conversation.messages.at(i * 2 + 1);
+                const auto &state = conversation.executions.at(i);
+                db.write(R"sql(
+                    INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt,
+                        reply_id, outcome, detail, tool_rounds, answer_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )sql", key(id), i, key(state.id), key(prompt.id), std::get<TextContent>(prompt.content.at(0)).text,
+                    key(reply.id), state.outcome ? std::optional{encode_outcome(*state.outcome)} : std::nullopt,
+                    safe_detail(state), encode_rounds(state), encode_answer(state));
+                write_parts(db, id, i, reply, state);
+                int position = 0;
+                for (const auto &alternative : conversation.alternatives) {
+                    if (alternative.prompt != prompt.id)
+                        continue;
+                    const auto &answer = alternative.execution;
+                    db.write("INSERT INTO conversation_alternatives VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        key(id), i, position++, key(answer.reply), key(answer.id), encode_outcome(answer.outcome.value()),
+                        safe_detail(answer), encode_rounds(answer), encode_answer(answer), encode_parts(alternative.message, answer));
+                }
+            }
+        });
+}
+
+QCoro::Task<std::vector<Note>> History::notes() const
+{
+    return database_task(path_, "list notes", Access::Read, [](Database &db) {
+        std::vector<Note> notes;
+        auto rows = db.prepare("SELECT id, title, markdown FROM notes ORDER BY updated_at DESC, id");
+        while (rows.next())
+            notes.push_back({{read_id(rows, 0)}, rows.text(1), rows.text(2), {}});
+        return notes;
+    });
+}
+
+QCoro::Task<void> History::saveNote(Note note, bool create) const
+{
+    return database_task(path_, "save note", Access::Write, [note = std::move(note), create](Database &db) {
+        db.write(create ? "INSERT INTO notes VALUES (?1, ?2, ?3, ?4)" :
+            "UPDATE notes SET title=?2, markdown=?3, updated_at=?4 WHERE id=?1", key(note.id),
+            note.title, note.markdown, QDateTime::currentMSecsSinceEpoch());
+        if (db.changes() != 1)
+            throw std::invalid_argument{"The note no longer exists."};
+    });
+}
+
+QCoro::Task<void> History::removeNote(DocumentId id) const
+{
+    return database_task(path_, "delete note", Access::Write, [id](Database &db) {
+        db.write("DELETE FROM notes WHERE id=?", key(id));
+        if (db.changes() != 1)
+            throw std::invalid_argument{"The note no longer exists."};
+    });
 }
 
 QCoro::Task<void> History::remove(ConversationId id) const

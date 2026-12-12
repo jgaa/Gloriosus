@@ -8,6 +8,8 @@
 #include <QAbstractListModel>
 #include <QHash>
 #include <QTimer>
+#include <QProcess>
+#include <QUrl>
 #include <QVariantList>
 
 class QSettings;
@@ -30,6 +32,11 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(QString modelAvailability READ modelAvailability NOTIFY modelAvailabilityChanged FINAL)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged FINAL)
 
+    Q_PROPERTY(QVariantMap composer READ composer NOTIFY composerChanged FINAL)
+    Q_PROPERTY(QVariantList notes READ notes NOTIFY notesChanged FINAL)
+    Q_PROPERTY(QString speakingAnswer READ speakingAnswer NOTIFY speechChanged FINAL)
+    Q_PROPERTY(bool speechAvailable READ speechAvailable CONSTANT FINAL)
+
 public:
     ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
               IPromptService *prompts = nullptr, QSettings *profile = nullptr);
@@ -49,6 +56,11 @@ public:
     QString modelAvailability() const { return model_availability_; }
     QString error() const { return error_; }
 
+    QVariantMap composer() const { return composer_; }
+    QVariantList notes() const { return notes_; }
+    QString speakingAnswer() const { return speaking_answer_; }
+    bool speechAvailable() const { return !speech_program_.isEmpty(); }
+
     int rowCount(const QModelIndex &parent = {}) const override;
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
@@ -63,8 +75,31 @@ public:
     Q_INVOKABLE void selectAssistant(const QString &key);
     Q_INVOKABLE void send();
     Q_INVOKABLE void stop();
+    Q_INVOKABLE void refreshComposer();
+    Q_INVOKABLE void draftInsert(const QString &text);
+    Q_INVOKABLE void insertTextFile(const QString &chat, const QUrl &file);
+    Q_INVOKABLE void setComposerTool(int mask, int subset = 0);
+    Q_INVOKABLE void setComposerParameter(const QString &name, const QVariant &value = {});
+    Q_INVOKABLE void setAutomaticContext(bool enabled);
+    Q_INVOKABLE void answerAction(const QString &chat, const QString &answer, const QString &action,
+                                  const QVariant &argument = {});
+    Q_INVOKABLE void exportAnswerFile(const QString &chat, const QString &answer, const QUrl &file, int format, bool thread);
+    Q_INVOKABLE void stopSpeech();
+    Q_INVOKABLE void reloadNotes();
+    Q_INVOKABLE void saveNote(const QString &id, const QString &title, const QString &markdown,
+                              const QString &origin = {}, const QString &answer = {});
+    Q_INVOKABLE void deleteNote(const QString &id);
 
 signals:
+    void composerChanged();
+    void notesChanged();
+    void noteSaved(const QString &id);
+    void noteDeleted(const QString &id);
+    void answerInfoReady(const QString &chat, const QString &answer, const QVariantMap &info);
+    void translationReady(const QString &chat, const QString &answer, const QString &text);
+    void noteDraftReady(const QString &chat, const QString &answer, const QString &title,
+                        const QString &markdown, bool privateNote);
+    void speechChanged();
     void chatsChanged();
     void modelsChanged();
     void currentChatChanged();
@@ -87,6 +122,11 @@ private:
         QString reasoning;
         QString status;
         bool restricted = false;
+        bool completed = false;
+        QVariantList alternatives;
+        QString model;
+        QString model_key;
+        bool regeneration_available = false;
         bool operator==(const Row &) const = default;
     };
 
@@ -100,6 +140,18 @@ private:
     QCoro::Task<void> updateAssistant(ConversationId id, assistant::AssistantId assistant);
     QCoro::Task<void> submit(ConversationId id, QString text);
     QCoro::Task<void> refresh();
+    QCoro::Task<void> updateComposer(quint64 revision, ConversationId id, QString draft);
+    QCoro::Task<void> actOnAnswer(ConversationId id, MessageId answer, QString action, QVariant argument);
+    QCoro::Task<void> insertFile(ConversationId id, QString path);
+    QCoro::Task<void> exportFile(ConversationId id, MessageId answer, QUrl file, int format, bool thread);
+    QCoro::Task<void> createNote(Note note, ConversationId origin, MessageId answer);
+    QCoro::Task<void> removeNote(DocumentId id);
+    QCoro::Task<void> readNotes();
+    QCoro::Task<void> updateTools(ConversationId id, quint32 enabled, quint32 subset);
+    QCoro::Task<void> automaticContext(ConversationId id, bool enabled);
+    std::optional<ModelId> fallbackModel() const;
+    QString modelLabel(const ModelId &id) const;
+    void changeComposer(QVariantMap state);
     QCoro::Task<void> loadModels();
     void refreshSoon();
     void setChat(ConversationId id);
@@ -127,6 +179,16 @@ private:
     QString model_availability_;
     QString error_;
     QVariantMap chat_settings_;
+    QVariantMap composer_;
+    QVariantList notes_;
+    quint64 composer_revision_ = 0;
+    QTimer composer_debounce_;
+    std::optional<QCoro::Task<void>> composer_task_;
+    std::stop_source translation_stop_;
+    QProcess speech_;
+    QByteArray speech_input_;
+    QString speech_program_;
+    QString speaking_answer_;
     QTimer update_;
     QTimer reasoning_period_;
     bool reasoning_dirty_ = false;

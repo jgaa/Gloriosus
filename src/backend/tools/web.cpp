@@ -83,6 +83,8 @@ public:
         auto result = builtInTools();
         if (!fetch_enabled_())
             result.pop_back();
+        if (!std::ranges::any_of(sources_.sources(), &SearchSource::available))
+            std::erase_if(result, [](const ToolDescriptor &tool) { return tool.id.name != "fetch"; });
         co_return result;
     }
 

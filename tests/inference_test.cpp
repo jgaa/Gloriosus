@@ -11,6 +11,7 @@
 #include "storage/database.h"
 
 #include <qcoro/core/qcorosignal.h>
+#include <QCoroTimer>
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonDocument>
@@ -361,6 +362,15 @@ QCoro::Task<void> check_inference(QString path)
     });
     moved.on_request = [&](QTcpSocket &socket) { send(socket, stream, true); };
     const ExecutionContext bounded_context{bounded, {}, {}};
+    auto strict = bounded_request;
+    strict.preserve_context = true;
+    const auto requests_before_preview = moved.requests;
+    const auto usage_preview = co_await service->previewContext(strict, bounded_context);
+    expect(usage_preview.estimated && usage_preview.capacity == 128 && usage_preview.overflows() &&
+           usage_preview.free() == 0 && usage_preview.usable() == 0 && moved.requests == requests_before_preview,
+        "The context meter ignored overflowing history or dispatched a request.");
+    expect(co_await rejected(*service, bounded_context, strict, sink) && moved.requests == requests_before_preview,
+        "A chat request silently trimmed overflowing history or reached the endpoint.");
     co_await service->infer(next_id(), bounded_request, sink, bounded_context);
     const auto traced = private_trace.str();
     expect(traced.find("outbound JSON") != std::string::npos && traced.find("root prompt") != std::string::npos &&
@@ -500,6 +510,140 @@ void check_retention_matrix()
     joined.restrictWith({ContentRetention::PersistentAllowed, {"one"}});
     expect(joined.retention == ContentRetention::ExecutionOnly && joined.providers == QStringList{"one", "two"},
         "Combining provenance weakened content retention.");
+}
+
+QCoro::Task<void> check_composer(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize composer fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("Effort model");
+    config.overrides.context_tokens = 32768;
+    OperationDescriptor generation;
+    generation.parameters = {
+        {QStringLiteral("temperature"), QStringLiteral("Temperature"), {}, QJsonObject{
+            {"minimum", 0}, {"maximum", 2}, {"multipleOf", 0.1}},
+            {}, InferenceParameter::Temperature, Support::Supported},
+        {QStringLiteral("reasoning_effort"), QStringLiteral("Reasoning effort"), {},
+            QJsonObject{{"enum", QJsonArray{"low", "high"}}},
+            {}, InferenceParameter::ReasoningEffort, Support::Supported}
+    };
+    config.overrides.operations = std::vector{generation};
+    ProviderConfig provider;
+    provider.type = QStringLiteral("openai-compatible");
+    provider.deployment = ProviderConfig::Deployment::LocalServer;
+    provider.name = QStringLiteral("Composer fixture");
+    provider.endpoint = server.endpoint();
+    provider.defaults.temperature = 0.3;
+    config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
+    auto unsupported = config;
+    unsupported.id.model = QStringLiteral("Other model");
+    unsupported.overrides.operations = std::vector{OperationDescriptor{}};
+    co_await models->addModel(unsupported);
+
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    auto inference = inference::make_service(path, registry, accounting);
+    auto chats = chat::make_service(*inference, registry, source, {}, {}, path, {}, models.get());
+    co_await chats->restore();
+    ConversationOptions options;
+    options.model = config.id;
+    options.prompt_mode = PromptMode::Replace;
+    options.enabled_tools = 0;
+    const auto id = co_await chats->create(options);
+    const auto meter = co_await chats->composer(id, QString(12276, QChar(0x754c)), {});
+    expect(meter.usage.capacity == 32768 && meter.usage.estimated && meter.usage.occupied == 12288 &&
+        meter.usage.free() == 20480 && meter.usage.usable() == 16384 && meter.usage.reserved == 4096 &&
+        meter.parameters.size() == 2 && meter.inherited.value("temperature").toDouble() == 0.3 &&
+        meter.available_tools == 0 && server.requests == 0, "Composer occupancy, inherited values, or offline counting is incorrect.");
+
+    co_await chats->setParameter(id, QStringLiteral("temperature"), QJsonValue(0.7), {});
+    co_await chats->setParameter(id, QStringLiteral("reasoning_effort"), QJsonValue(QStringLiteral("high")), {});
+    bool invalid = false;
+    try {
+        co_await chats->setParameter(id, QStringLiteral("reasoning_effort"), QJsonValue(QStringLiteral("medium")), {});
+    } catch (const std::invalid_argument &) {
+        invalid = true;
+    }
+    expect(invalid, "The composer accepted an effort the model does not offer.");
+    unsigned finished = 0;
+    QObject observer;
+    QObject::connect(&source, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (std::holds_alternative<BackendEvent::ExecutionFinished>(event.payload))
+            ++finished;
+    });
+    const auto submit = [&](unsigned count) -> QCoro::Task<Conversation> {
+        SubmitMessage message{{TextContent{QStringLiteral("Fixture draft")}}};
+        co_await chats->submit(id, std::move(message));
+        QTimer timer;
+        timer.setSingleShot(true);
+        for (auto n = 0; finished < count && n < 100; ++n) {
+            timer.start(5ms);
+            co_await qCoro(timer).waitForTimeout();
+        }
+        expect(finished == count, "Composer fixture did not finish its turn.");
+        co_return co_await chats->get(id);
+    };
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":0},\"cost\":{\"currency\":\"EUR\",\"amount\":\"0\"}}\n\ndata: [DONE]\n\n", true);
+    };
+    auto initial = co_await submit(1);
+    expect(initial.executions.back().outcome == Outcome::Completed &&
+        server.request.value("temperature").toDouble() == 0.7 && server.request.value("reasoning_effort") == "high",
+        "Supported composer parameters did not reach the endpoint.");
+    co_await chats->setParameter(id, QStringLiteral("temperature"), QJsonValue(), {});
+    const auto reset = co_await chats->composer(id, {}, {});
+    expect(!reset.overrides.contains("temperature") && reset.inherited.value("temperature").toDouble() == 0.3 &&
+        reset.overrides.value("reasoning_effort") == "high", "Resetting temperature changed inherited values or effort.");
+    options = initial.summary.options;
+    options.model = unsupported.id;
+    options.defaults.temperature.reset();
+    co_await chats->update(id, options);
+    const auto second = co_await submit(2);
+    expect(second.executions.back().outcome == Outcome::Completed && !server.request.contains("reasoning_effort") &&
+        server.request.value("temperature").toDouble() == 0.3, "Switching models forwarded stale effort.");
+    co_await chats->setParameter(id, {}, QJsonValue(), {});
+    expect(!(co_await chats->get(id)).summary.options.defaults.reasoning,
+        "Reset all did not remove the chat's effort override.");
+    const auto info = co_await chats->answerInfo(id, initial.executions.front().reply);
+    expect(info.model == config.id && info.interaction.invocations == 1 && info.interaction.output == 0 &&
+        info.interaction.reported_output == 1 && info.interaction.costs.value("EUR") == "0" &&
+        info.conversation.invocations == 2 && info.conversation.input == 24,
+        "Older answer usage lost reported zeroes, cost, identity, or conversation coverage.");
+    co_await chats->deleteAnswer(id, initial.executions.front().reply);
+    const auto remaining = co_await chats->answerInfo(id, second.executions.back().reply);
+    expect(remaining.conversation.invocations == 2, "Deletion rewrote the conversation usage totals.");
+    const ConversationId private_chat{QUuid::createUuid()};
+    const ExecutionId old_interaction{QUuid::createUuid()};
+    const ExecutionId current_interaction{QUuid::createUuid()};
+    const auto record = [&](ExecutionId interaction, execution::Purpose purpose, const QString &currency) {
+        inference::Attempt attempt{next_id(), interaction, config.id, purpose, private_chat, 1, Outcome::Completed};
+        attempt.statistics.usage.inputTokens = 1;
+        attempt.statistics.cost = InferenceCost{currency, QStringLiteral("0.001")};
+        return accounting.record(std::move(attempt), StoragePolicy::MemoryOnly);
+    };
+    co_await record(old_interaction, execution::Purpose::Chat, QStringLiteral("USD"));
+    for (int i = 0; i < 513; ++i)
+        co_await record(current_interaction, execution::Purpose::Helper, QStringLiteral("EUR"));
+    const auto private_usage = co_await accounting.conversationUsage(private_chat, old_interaction, StoragePolicy::MemoryOnly);
+    expect(accounting.recentVolatile().size() == 512 && private_usage.interaction.invocations == 1 &&
+        private_usage.conversation.invocations == 514 && private_usage.conversation.input == 514 &&
+        private_usage.conversation.costs.value("EUR") == "0.513" && private_usage.conversation.costs.value("USD") == "0.001",
+        "Bounded accounting lost an older interaction, mixed currencies, or rewrote conversation totals.");
+    accounting.forgetInteraction(old_interaction);
+    const auto deleted_usage = co_await accounting.conversationUsage(private_chat, old_interaction, StoragePolicy::MemoryOnly);
+    expect(deleted_usage.interaction.invocations == 0 && deleted_usage.conversation.invocations == 514,
+        "An expired session answer changed actual conversation usage.");
+    accounting.forgetInteraction(current_interaction);
+    accounting.forgetConversation(private_chat);
+    expect((co_await accounting.conversationUsage(private_chat, current_interaction, StoragePolicy::MemoryOnly))
+               .conversation.invocations == 0 && accounting.recentVolatile().empty(),
+        "Ending a private session kept its accounting data.");
+    co_await chats->shutdown();
 }
 
 QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
@@ -682,6 +826,7 @@ int main(int argc, char **argv)
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
+        QCoro::waitFor(check_composer(directory.filePath(QStringLiteral("composer.sqlite3"))));
         QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));
         check_retention_matrix();
         QCoro::waitFor(check_restricted_checkpoint(directory.filePath("checkpoint.sqlite3")));

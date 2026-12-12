@@ -158,12 +158,13 @@ MUST checkpoint the user prompt before persistent inference and save terminal ou
 MUST deletion remove a chat and its transcript, resolve active work first and leave historical accounting independent.
 MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
 MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
-MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.
+MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. The chat composer estimates the full next request locally and reports overflow instead of silently removing history. Optional automatic context management follows chat-input.ai and retains the original transcript.
 MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
 MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
 MUST build subsequent history from completed turns with complete correlated tool exchanges. Retain compatible provider continuation only within the active execution as required by tools.ai. Never replay readable reasoning across turns, partial replies or incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
+MUST follow chat-input.ai for per-chat controls, answer alternatives, branching, deletion, usage and Notes. Associate auxiliary model calls with their interaction and keep accounting independent of answer edits. A branch copies history without charging copied invocations to its conversation totals.
 
 [assistants]
 MUST follow assistants.ai for assistant/personality service, persistence, startup default, mandatory chat association, bounded non-chat invocation, prompt composition and desktop UI.

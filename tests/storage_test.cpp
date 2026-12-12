@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 12;
+    constexpr int latest_version = 13;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -113,19 +113,35 @@ int main(int argc, char **argv)
         std::cerr << "Migration did not roll back and retry cleanly\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
+    const auto remove_chat_input_schema = R"sql(
+        DROP INDEX idx_inference_stats_conversation;
+        DROP TABLE conversation_alternatives;
+        DROP TABLE notes;
+        ALTER TABLE conversation_turns DROP COLUMN answer_snapshot;
+        ALTER TABLE conversations DROP COLUMN effort_model;
+        ALTER TABLE conversations DROP COLUMN effort_provider;
+        ALTER TABLE conversations DROP COLUMN automatic_context;
+        ALTER TABLE conversations DROP COLUMN translation_helper;
+        ALTER TABLE conversations DROP COLUMN context_helper;
+        ALTER TABLE conversations DROP COLUMN web_subset;
+        ALTER TABLE conversations DROP COLUMN enabled_tools;
+    )sql";
+    if (!run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT descriptor FROM model_discovery")) {
         std::cerr << "Version 2 did not upgrade to the discovery schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
+    if (!run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT outcome, cost_amount FROM inference_statistics")) {
         std::cerr << "Version 3 did not upgrade to the inference statistics schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
         DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
         DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations;
         DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt');
@@ -135,7 +151,8 @@ int main(int argc, char **argv)
         std::cerr << "Version 4 did not upgrade to the conversation history schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
         DROP TRIGGER validate_chat_assistant_insert;
         DROP TRIGGER validate_chat_assistant_update;
         DROP TRIGGER protect_chat_assistant;
@@ -160,7 +177,8 @@ int main(int argc, char **argv)
         std::cerr << "Version 5 did not preserve custom and empty prompts as replacements\n";
         return 1;
     }
-    if (!run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
         ALTER TABLE conversations DROP COLUMN last_model_id;
         ALTER TABLE conversations DROP COLUMN last_provider_id;
         UPDATE config SET value=11 WHERE key='schema_version';
@@ -178,6 +196,10 @@ int main(int argc, char **argv)
             WHERE (id='custom' AND provider_id='explicit-provider' AND model_id='explicit-model'
                 AND last_provider_id='used-provider' AND last_model_id='used-model')
                 OR (id='empty' AND last_provider_id IS NULL AND last_model_id IS NULL);
+            CREATE TEMP TABLE check_composer (count INTEGER CHECK(count = 2));
+            INSERT INTO check_composer SELECT count(*) FROM conversations
+                WHERE enabled_tools=63 AND web_subset=3 AND NOT automatic_context
+                  AND context_helper IS NULL AND effort_model IS NULL;
         )sql")) {
         std::cerr << "Version 11 did not restore the actual model separately from the explicit choice\n";
         return 1;

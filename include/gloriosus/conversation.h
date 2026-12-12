@@ -2,10 +2,11 @@
 
 #include "assistant.h"
 #include "content.h"
-#include "inferenceoptions.h"
+#include "inference.h"
 #include "prompt.h"
 #include "tools.h"
 
+#include <QMap>
 #include <chrono>
 
 namespace gloriosus {
@@ -19,6 +20,23 @@ struct InferenceTimeouts {
     std::optional<std::chrono::seconds> answer;
 };
 
+enum ChatTool : quint32 { WebSearch = 1, WebFetch = 2, Math = 4, Clock = 8, Compute = 16, Mcp = 32 };
+inline constexpr quint32 web_tools = WebSearch | WebFetch;
+inline constexpr quint32 all_chat_tools = web_tools | Math | Clock | Compute | Mcp;
+
+struct ComposerState {
+    std::optional<ModelId> model;
+    std::vector<ParameterDescriptor> parameters;
+    QJsonObject inherited;
+    QJsonObject overrides;
+    bool managing_context = false;
+    QString context_error;
+    ContextUsage usage;
+    quint32 available_tools = 0;
+    quint32 enabled_tools = 0;
+    quint32 web_subset = web_tools;
+};
+
 /** @brief Backend-authorized conversation defaults. */
 struct ConversationOptions {
     QString title;
@@ -30,6 +48,12 @@ struct ConversationOptions {
     QString root_prompt; ///< User template, never expanded runtime text.
     PromptMode prompt_mode = PromptMode::Inherit;
     std::optional<quint64> context_tokens;
+    std::optional<ModelId> effort_model;
+    quint32 enabled_tools = all_chat_tools;
+    quint32 web_subset = web_tools;
+    assistant::AssistantId context_helper;
+    assistant::AssistantId translation_helper;
+    bool automatic_context = false;
     assistant::AssistantId assistant; ///< Unset on creation selects the profile default.
 };
 
@@ -65,12 +89,44 @@ struct ConversationExecution {
     std::vector<ToolRound> tool_rounds;
     ContentPolicy reply_policy;
     std::vector<RetentionMarker> retention_markers;
+    std::optional<ModelId> model;
+    InferenceOptions chat_defaults;
+    InferenceOptions assistant_defaults;
+    std::optional<std::array<InferenceOptions, 3>> model_defaults;
+    std::optional<QString> root_snapshot; ///< Composed template, including an explicit empty template.
+    InferenceTimeouts timeouts;
+    std::optional<quint64> context_limit;
+    bool deleted = false;
 };
 
 struct Conversation {
     ConversationSummary summary;
     std::vector<Message> messages;
     std::vector<ConversationExecution> executions;
+    struct Alternative {
+        MessageId prompt;
+        Message message;
+        ConversationExecution execution;
+    };
+    std::vector<Alternative> alternatives;
+};
+
+struct AnswerText {
+    Message::Role role;
+    QString markdown;
+    std::optional<ModelId> model;
+};
+
+struct AnswerExport {
+    QString title;
+    std::vector<AnswerText> messages;
+};
+
+struct Note {
+    DocumentId id;
+    QString title;
+    QString markdown;
+    ConversationId private_session;
 };
 
 /** @brief User message submission, optionally selecting a different model. */

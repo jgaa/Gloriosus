@@ -18,6 +18,7 @@ struct ExecutionContext {
     std::stop_token cancellation;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     ContentPolicy input_policy; ///< Additional source restrictions inherited by this operation.
+    bool attribute_usage = false; ///< Include helper usage under the parent interaction.
 };
 
 } // namespace gloriosus

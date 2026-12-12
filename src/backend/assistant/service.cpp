@@ -549,6 +549,7 @@ public:
         InferenceRequest request{*choice, Operation::Generate, {}, {Modality::Text}, {}, options};
         request.assistant_defaults = resolved.definition.defaults;
         request.stateless_helper = true;
+        request.attribute_helper = parent.attribute_usage;
         request.model_defaults = co_await inference_->snapshotDefaults(*choice);
         request.input_policy = parent.input_policy;
         const auto expanded = prompts::expand(compose_root(profile, resolved, root), {clock, selected, {}});

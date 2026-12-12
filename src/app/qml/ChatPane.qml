@@ -20,15 +20,17 @@ Pane {
     readonly property var approvalChatKeys: approvals ? approvals.requests.map(request => request.chat) : []
     required property real uiScale
     property real sidebarWidth: 250
-    property real composerHeight: 90
+    property real composerHeight: 145
     property bool enterToSend: true
     property string pendingSettings: ""
     property string lastPresentedApproval: ""
 
     onApprovalChatKeysChanged: Qt.callLater(presentCurrentApproval)
     onVisibleChanged: {
-        if (!visible)
+        if (!visible) {
             microphoneDialog.close()
+            chat.stopSpeech()
+        }
         Qt.callLater(presentCurrentApproval)
     }
 
@@ -44,6 +46,7 @@ Pane {
     signal sidebarWidthAdjusted(real width)
     signal openModelsRequested
     signal openAssistantsRequested
+    signal openNoteRequested(string chatId, string answerId, string title, string markdown, bool privateNote)
 
     padding: 12 * uiScale
 
@@ -332,7 +335,7 @@ Pane {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumHeight: replyFrame.Layout.minimumHeight
-                    + (composer.visible ? minimumPaneHeight + composerDivider.implicitHeight : 0)
+                    + (composer.visible ? composer.Layout.minimumHeight + composerDivider.implicitHeight : 0)
                 spacing: 0
 
                 readonly property real minimumPaneHeight: 60
@@ -340,7 +343,7 @@ Pane {
                     height - replyFrame.Layout.minimumHeight - composerDivider.implicitHeight)
 
                 function resizeComposer(height: real): void {
-                    pane.composerHeight = Math.max(minimumPaneHeight,
+                    pane.composerHeight = Math.max(composer.Layout.minimumHeight,
                         Math.min(height, maximumComposerHeight)) / pane.uiScale
                 }
 
@@ -377,7 +380,10 @@ Pane {
 
                         Connections {
                             target: pane.chat
-                            function onCurrentChatChanged() { transcript.followLatest = true }
+                            function onCurrentChatChanged() {
+                                transcript.followLatest = true
+                                microphoneDialog.close()
+                            }
                         }
 
                         Connections {
@@ -395,6 +401,12 @@ Pane {
                             required property string reasoning
                             required property string statusText
                             required property bool restrictedContent
+                            required property string answerKey
+                            required property bool answerComplete
+                            required property var answerAlternatives
+                            required property string answerModel
+                            required property string answerModelKey
+                            required property bool regenerationAvailable
 
                             readonly property bool answerStarted: answer.trim().length > 0
                             property bool reasoningExpanded: !answerStarted
@@ -471,6 +483,24 @@ Pane {
                                     wrapMode: Text.Wrap
                                     font.italic: true
                                 }
+
+                                Loader {
+                                    Layout.fillWidth: true
+                                    active: !message.userMessage && message.answerComplete
+                                    visible: active
+                                    sourceComponent: AnswerFooter {
+                                        chat: pane.chat
+                                        uiScale: pane.uiScale
+                                        answerId: message.answerKey
+                                        modelLabel: message.answerModel
+                                        modelKey: message.answerModelKey
+                                        regenerationAvailable: message.regenerationAvailable
+                                        alternatives: message.answerAlternatives
+                                        restricted: message.restrictedContent
+                                        hasText: message.answerStarted
+                                        onConfigureTranslation: settingsDialog.open()
+                                    }
+                                }
                             }
                         }
                     }
@@ -542,105 +572,186 @@ Pane {
                     }
                 }
 
-                RowLayout {
+                Frame {
                     id: composer
                     objectName: "chatComposer"
                     Layout.fillWidth: true
                     visible: pane.chat.currentChat.length > 0
-                    Layout.fillHeight: false
-                    Layout.minimumHeight: conversationArea.minimumPaneHeight
-                    Layout.preferredHeight: Math.max(conversationArea.minimumPaneHeight,
+                    Layout.minimumHeight: toolbar.implicitHeight + toolbar.implicitHeight + 23 * pane.uiScale
+                    Layout.preferredHeight: Math.max(Layout.minimumHeight,
                         Math.min(conversationArea.maximumComposerHeight, pane.composerHeight * pane.uiScale))
-                    spacing: 8 * pane.uiScale
+                    padding: 5 * pane.uiScale
 
-                    ScrollView {
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        contentWidth: availableWidth
-                        clip: true
+                    background: Rectangle {
+                        radius: Themes.cornerRadius * pane.uiScale
+                        color: composer.palette.base
+                        border.color: prompt.activeFocus ? composer.palette.highlight : composer.palette.mid
+                    }
 
-                        TextArea {
-                            id: prompt
-                            objectName: "chatPrompt"
-                            enabled: pane.chat.currentChat.length > 0
-                            placeholderText: qsTr("Message")
-                            Accessible.name: qsTr("Message")
-                            textFormat: TextEdit.PlainText
-                            wrapMode: TextEdit.Wrap
-                            text: pane.chat.draft
-                            onTextChanged: {
-                                if (activeFocus && text !== pane.chat.draft)
-                                    pane.chat.draft = text
-                            }
-                            selectByMouse: true
-                            Keys.onPressed: event => {
-                                if ((event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter)
-                                        || prompt.inputMethodComposing)
-                                    return
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 2 * pane.uiScale
 
-                                if ((event.modifiers & ~Qt.KeypadModifier) === Qt.ControlModifier) {
-                                    event.accepted = true
-                                    const start = prompt.selectionStart
-                                    prompt.remove(start, prompt.selectionEnd)
-                                    prompt.insert(start, "\n")
-                                    prompt.cursorPosition = start + 1
-                                } else if (pane.enterToSend && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier) {
-                                    event.accepted = true
-                                    if (!event.isAutoRepeat && !pane.chat.generating && submit.enabled)
-                                        pane.chat.send()
+                        ScrollView {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            contentWidth: availableWidth
+                            clip: true
+
+                            TextArea {
+                                id: prompt
+                                objectName: "chatPrompt"
+                                enabled: pane.chat.currentChat.length > 0
+                                placeholderText: qsTr("Message")
+                                Accessible.name: qsTr("Message")
+                                textFormat: TextEdit.PlainText
+                                wrapMode: TextEdit.Wrap
+                                text: pane.chat.draft
+                                onTextChanged: {
+                                    if (activeFocus && text !== pane.chat.draft)
+                                        pane.chat.draft = text
+                                }
+                                background: null
+                                selectByMouse: true
+                                Keys.onPressed: event => {
+                                    if ((event.key !== Qt.Key_Return && event.key !== Qt.Key_Enter)
+                                            || prompt.inputMethodComposing)
+                                        return
+
+                                    if ((event.modifiers & ~Qt.KeypadModifier) === Qt.ControlModifier) {
+                                        event.accepted = true
+                                        const start = prompt.selectionStart
+                                        prompt.remove(start, prompt.selectionEnd)
+                                        prompt.insert(start, "\n")
+                                        prompt.cursorPosition = start + 1
+                                    } else if (pane.enterToSend && (event.modifiers & ~Qt.KeypadModifier) === Qt.NoModifier) {
+                                        event.accepted = true
+                                        if (!event.isAutoRepeat && !pane.chat.generating && submit.enabled)
+                                            pane.chat.send()
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Button {
-                        id: microphone
-                        objectName: "chatMicrophone"
-                        Layout.alignment: Qt.AlignBottom
-                        visible: pane.voice?.enabled ?? false
-                        enabled: pane.voice?.available ?? false
-                        display: AbstractButton.IconOnly
-                        icon.source: "icons/voice.svg"
-                        icon.width: 20 * pane.uiScale
-                        icon.height: 20 * pane.uiScale
-                        icon.color: palette.buttonText
-                        Accessible.name: text
-                        text: qsTr("Microphone input")
-                        RoundedToolTip {
-                            uiScale: pane.uiScale
-                            visible: microphone.hovered || microphone.visualFocus
-                            text: microphone.text
-                        }
-                        onClicked: microphoneDialog.start()
-                    }
+                        RowLayout {
+                            id: toolbar
+                            readonly property var usage: pane.chat.composer
+                            readonly property string description: usage.known
+                                ? qsTr("%1 token capacity · %2% used · %3 reserved for output · %4 usable input remaining%5")
+                                    .arg(usage.capacity).arg(Math.round(usage.percent)).arg(usage.reserved).arg(usage.usable)
+                                    .arg(usage.estimated ? qsTr(" · estimated") : "")
+                                : qsTr("Context window occupancy unavailable · %1 reserved for output")
+                                    .arg(usage.reserved ?? qsTr("Unknown"))
+                            readonly property string counts: toolbar.usage.known
+                                    ? (toolbar.usage.estimated ? "≈ " : "") + qsTr("%1 used · %2 free")
+                                        .arg(toolbar.usage.occupied).arg(toolbar.usage.free)
+                                    : toolbar.usage.hasCount
+                                        ? qsTr("≈ %1 used · Free unknown").arg(toolbar.usage.occupied)
+                                        : qsTr("Context unknown")
+                            Layout.fillWidth: true
+                            spacing: 3 * pane.uiScale
+                            ComposerTools {
+                                Layout.fillWidth: false
+                                Layout.minimumWidth: 0
+                                chat: pane.chat
+                                uiScale: pane.uiScale
+                                helperName: pane.assistants?.assistants.find(row =>
+                                    row.key === pane.chat.chatSettings.contextHelper)?.label ?? ""
+                                onConfigureHelpers: settingsDialog.open()
+                                onPasteRequested: {
+                                    prompt.forceActiveFocus()
+                                    prompt.paste()
+                                }
+                            }
+                            ToolButton {
+                                id: overBudget
+                                visible: toolbar.usage.overflow ?? false
+                                text: "!"
+                                Accessible.name: qsTr("The reply reservation may not fit. Shorten the draft, select another model, or manage context.")
+                                RoundedToolTip {
+                                    uiScale: pane.uiScale
+                                    visible: overBudget.hovered || overBudget.visualFocus
+                                    text: overBudget.Accessible.name
+                                }
+                                onClicked: settingsDialog.open()
+                            }
+                            ProgressBar {
+                                id: meter
+                                objectName: "chatContextMeter"
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                Layout.alignment: Qt.AlignVCenter
+                                Layout.preferredHeight: toolbar.height * 0.3
+                                Layout.minimumHeight: 0
+                                Layout.maximumHeight: toolbar.height * 0.3
+                                from: 0
+                                to: 100
+                                value: toolbar.usage.known ? Math.min(100, toolbar.usage.percent) : 0
+                                focusPolicy: Qt.TabFocus
+                                hoverEnabled: true
+                                Accessible.name: qsTr("Context window")
+                                Accessible.description: toolbar.description + "\n" + toolbar.counts
+                                RoundedToolTip {
+                                    uiScale: pane.uiScale
+                                    visible: meter.hovered || meter.activeFocus
+                                    text: toolbar.description + "\n" + toolbar.counts
+                                }
+                            }
+                            ToolButton {
+                                id: microphone
+                                objectName: "chatMicrophone"
+                                Layout.alignment: Qt.AlignBottom
+                                visible: pane.voice?.enabled ?? false
+                                enabled: pane.voice?.available ?? false
+                                display: AbstractButton.IconOnly
+                                flat: true
+                                icon.source: "icons/voice.svg"
+                                icon.width: 20 * pane.uiScale
+                                icon.height: 20 * pane.uiScale
+                                icon.color: palette.buttonText
+                                Accessible.name: text
+                                text: qsTr("Microphone input")
+                                RoundedToolTip {
+                                    uiScale: pane.uiScale
+                                    visible: microphone.hovered || microphone.visualFocus
+                                    text: microphone.text
+                                }
+                                onClicked: {
+                                    microphoneDialog.chatId = pane.chat.currentChat
+                                    microphoneDialog.start()
+                                }
+                            }
 
-                    Button {
-                        id: submit
-                        objectName: "chatSendStop"
-                        Layout.alignment: Qt.AlignBottom
-                        display: AbstractButton.IconOnly
-                        icon.source: pane.chat.generating ? "icons/stop.svg" : "icons/send.svg"
-                        icon.width: 20 * pane.uiScale
-                        icon.height: 20 * pane.uiScale
-                        icon.color: palette.buttonText
-                        Accessible.name: text
-                        text: pane.chat.generating
-                              ? (pane.chat.stopping ? qsTr("Stopping…") : qsTr("Stop"))
-                              : qsTr("Send")
-                        enabled: !pane.chat.commandPending && (pane.chat.generating
-                            ? !pane.chat.stopping
-                            : pane.effectiveModelAvailable && pane.chat.currentChat.length > 0
-                              && pane.chat.draft.trim().length > 0)
-                        RoundedToolTip {
-                            uiScale: pane.uiScale
-                            visible: submit.hovered || submit.visualFocus
-                            text: submit.text
-                        }
-                        onClicked: {
-                            if (pane.chat.generating)
-                                pane.chat.stop()
-                            else
-                                pane.chat.send()
+                            ToolButton {
+                                id: submit
+                                objectName: "chatSendStop"
+                                Layout.alignment: Qt.AlignBottom
+                                display: AbstractButton.IconOnly
+                                flat: true
+                                icon.source: pane.chat.generating ? "icons/stop.svg" : "icons/send.svg"
+                                icon.width: 20 * pane.uiScale
+                                icon.height: 20 * pane.uiScale
+                                icon.color: palette.buttonText
+                                Accessible.name: text
+                                text: pane.chat.generating
+                                      ? (pane.chat.stopping ? qsTr("Stopping…") : qsTr("Stop"))
+                                      : qsTr("Send")
+                                enabled: !pane.chat.commandPending && (pane.chat.generating
+                                    ? !pane.chat.stopping
+                                    : pane.effectiveModelAvailable && pane.chat.currentChat.length > 0
+                                      && pane.chat.draft.trim().length > 0)
+                                RoundedToolTip {
+                                    uiScale: pane.uiScale
+                                    visible: submit.hovered || submit.visualFocus
+                                    text: submit.text
+                                }
+                                onClicked: {
+                                    if (pane.chat.generating)
+                                        pane.chat.stop()
+                                    else
+                                        pane.chat.send()
+                                }
+                            }
                         }
                     }
                 }
@@ -648,15 +759,24 @@ Pane {
         }
     }
 
+    Connections {
+        target: pane.chat
+        function onNoteDraftReady(chatId: string, answerId: string, title: string, markdown: string, privateNote: bool) {
+            Qt.callLater(() => pane.openNoteRequested(chatId, answerId, title, markdown, privateNote))
+        }
+    }
+
     MicrophoneDialog {
         id: microphoneDialog
         objectName: "chatMicrophoneDialog"
+        property string chatId
         voice: pane.voice
         uiScale: pane.uiScale
         onClosed: Qt.callLater(pane.presentCurrentApproval)
         onTranscriptReady: text => {
-            const draft = pane.chat.draft
-            pane.chat.draft = draft + (draft.length > 0 && !/\s$/.test(draft) ? " " : "") + text
+            if (chatId !== pane.chat.currentChat)
+                return
+            pane.chat.draftInsert(text)
             prompt.forceActiveFocus()
             prompt.cursorPosition = prompt.length
         }

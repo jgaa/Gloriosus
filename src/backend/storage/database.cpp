@@ -214,6 +214,37 @@ constexpr std::array migrations{
             ORDER BY turn.position DESC, stats.started_at DESC, stats.id DESC LIMIT 1
         );
     )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN enabled_tools INTEGER NOT NULL DEFAULT 63 CHECK(enabled_tools BETWEEN 0 AND 63);
+        ALTER TABLE conversations ADD COLUMN web_subset INTEGER NOT NULL DEFAULT 3 CHECK(web_subset BETWEEN 1 AND 3);
+        ALTER TABLE conversations ADD COLUMN context_helper TEXT;
+        ALTER TABLE conversations ADD COLUMN translation_helper TEXT;
+        ALTER TABLE conversations ADD COLUMN automatic_context INTEGER NOT NULL DEFAULT 0 CHECK(automatic_context IN (0,1));
+        ALTER TABLE conversations ADD COLUMN effort_provider TEXT;
+        ALTER TABLE conversations ADD COLUMN effort_model TEXT CHECK((effort_provider IS NULL) = (effort_model IS NULL));
+        ALTER TABLE conversation_turns ADD COLUMN answer_snapshot TEXT NOT NULL DEFAULT '{}';
+        CREATE TABLE conversation_alternatives (
+            conversation_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            reply_id TEXT NOT NULL,
+            execution_id TEXT NOT NULL,
+            outcome INTEGER NOT NULL CHECK(outcome IN (0,1,2)),
+            detail TEXT NOT NULL,
+            tool_rounds TEXT NOT NULL,
+            answer_snapshot TEXT NOT NULL,
+            parts TEXT NOT NULL,
+            PRIMARY KEY(conversation_id, turn, position),
+            FOREIGN KEY(conversation_id, turn) REFERENCES conversation_turns ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE notes (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            markdown TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_inference_stats_conversation ON inference_statistics(conversation_id);
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

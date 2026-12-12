@@ -2,6 +2,8 @@
 
 #include "conversation.h"
 #include <QCoroTask>
+#include <stdexcept>
+#include <stop_token>
 
 namespace gloriosus {
 
@@ -20,6 +22,68 @@ public:
      *  Subscribe to events first; execution survives changing the current view.
      */
     virtual QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) = 0;
+
+    virtual QCoro::Task<ComposerState> composer(ConversationId, QString, std::optional<ModelId>)
+    {
+        co_return ComposerState{};
+    }
+    virtual QCoro::Task<void> setTools(ConversationId, quint32, quint32)
+    {
+        throw std::invalid_argument{"Chat tool controls are unavailable."};
+        co_return;
+    }
+
+    virtual QCoro::Task<void> setParameter(ConversationId, QString, QJsonValue, std::optional<ModelId>)
+    {
+        throw std::invalid_argument{"Chat model controls are unavailable."};
+        co_return;
+    }
+
+    virtual QCoro::Task<AnswerExport> answerExport(ConversationId, MessageId, bool)
+    {
+        throw std::invalid_argument{"Answer export is unavailable."};
+        co_return AnswerExport{};
+    }
+    virtual QCoro::Task<AnswerInfo> answerInfo(ConversationId, MessageId)
+    {
+        co_return AnswerInfo{};
+    }
+    virtual QCoro::Task<void> deleteAnswer(ConversationId, MessageId)
+    {
+        throw std::invalid_argument{"Deleting answers is unavailable."};
+        co_return;
+    }
+    virtual QCoro::Task<ConversationId> branch(ConversationId, MessageId)
+    {
+        throw std::invalid_argument{"Branching is unavailable."};
+        co_return ConversationId{};
+    }
+    virtual QCoro::Task<ConversationId> selectAnswer(ConversationId, MessageId, MessageId)
+    {
+        throw std::invalid_argument{"Switching answers is unavailable."};
+        co_return ConversationId{};
+    }
+    virtual QCoro::Task<ConversationId> regenerate(ConversationId, MessageId, std::optional<ModelId>)
+    {
+        throw std::invalid_argument{"Regeneration is unavailable."};
+        co_return ConversationId{};
+    }
+    virtual QCoro::Task<QString> translate(ConversationId, MessageId, QString, std::stop_token = {})
+    {
+        throw std::invalid_argument{"Configure a translation assistant for this chat."};
+        co_return QString{};
+    }
+    virtual QCoro::Task<std::vector<Note>> notes() { co_return std::vector<Note>{}; }
+    virtual QCoro::Task<DocumentId> saveNote(Note, ConversationId, MessageId)
+    {
+        throw std::invalid_argument{"Notes are unavailable."};
+        co_return DocumentId{};
+    }
+    virtual QCoro::Task<void> removeNote(DocumentId)
+    {
+        throw std::invalid_argument{"Notes are unavailable."};
+        co_return;
+    }
 
     /** @brief Request cancellation; the terminal event reports the outcome. */
     virtual QCoro::Task<void> cancel(ExecutionId id) = 0;

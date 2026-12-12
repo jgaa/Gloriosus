@@ -1,6 +1,8 @@
 #pragma once
 
+#include "gloriosus.h"
 #include <QJsonObject>
+#include <QMap>
 #include <QString>
 #include <QtTypes>
 #include <chrono>
@@ -49,6 +51,22 @@ struct InferenceStatistics {
     std::optional<double> prompt_tokens_per_second;
     std::optional<double> generation_tokens_per_second;
     QJsonObject provider_metadata;
+};
+
+struct UsageTotal {
+    quint64 invocations = 0;
+    quint64 reported_input = 0;
+    quint64 reported_output = 0;
+    quint64 reported_cost = 0;
+    quint64 input = 0;
+    quint64 output = 0;
+    QMap<QString, QString> costs;
+};
+
+struct AnswerInfo {
+    std::optional<ModelId> model;
+    UsageTotal interaction;
+    UsageTotal conversation;
 };
 
 } // namespace gloriosus

@@ -102,6 +102,27 @@ QString add_decimal(QString a, QString b)
     return a;
 }
 
+void add_usage(UsageTotal &total, const InferenceUsage &usage, const std::optional<InferenceCost> &cost)
+{
+    const auto add = [](quint64 &sum, quint64 value) {
+        sum += std::min(value, std::numeric_limits<quint64>::max() - sum);
+    };
+    ++total.invocations;
+    if (usage.inputTokens) {
+        ++total.reported_input;
+        add(total.input, *usage.inputTokens);
+    }
+    if (usage.outputTokens) {
+        ++total.reported_output;
+        add(total.output, *usage.outputTokens);
+    }
+    if (cost && valid_cost(*cost)) {
+        ++total.reported_cost;
+        auto &value = total.costs[cost->currency];
+        value = add_decimal(value.isEmpty() ? QStringLiteral("0") : value, cost->amount);
+    }
+}
+
 } // namespace
 
 bool valid_cost(const InferenceCost &cost)
@@ -159,6 +180,14 @@ QCoro::Task<void> Accounting::record(Attempt attempt, StoragePolicy policy)
     if (policy != StoragePolicy::Persistent) {
         if (std::ranges::find(volatile_, attempt.id, &Attempt::id) == volatile_.end()) {
             constexpr auto retained_attempts = 512;
+            if (attempt.conversation) {
+                add_usage(volatile_conversations_[attempt.conversation->value],
+                    attempt.statistics.usage, attempt.statistics.cost);
+                auto &interaction = volatile_interactions_[attempt.execution.value];
+                add_usage(interaction.usage, attempt.statistics.usage, attempt.statistics.cost);
+                if (attempt.purpose == execution::Purpose::Chat)
+                    interaction.model = attempt.model;
+            }
             if (volatile_.size() == retained_attempts)
                 volatile_.pop_front();
             volatile_.push_back(std::move(attempt));
@@ -219,6 +248,57 @@ QCoro::Task<CostCoverage> Accounting::persistentCostCoverage() const
         return result;
     };
     co_return co_await storage::database_task(database_path_, "summarize inference costs", storage::Access::Read, summarize);
+}
+
+
+QCoro::Task<AnswerInfo> Accounting::conversationUsage(ConversationId id, ExecutionId interaction, StoragePolicy policy) const
+{
+    if (policy != StoragePolicy::Persistent) {
+        AnswerInfo info;
+        if (const auto total = volatile_conversations_.find(id.value); total != volatile_conversations_.end())
+            info.conversation = total->second;
+        if (const auto selected = volatile_interactions_.find(interaction.value); selected != volatile_interactions_.end()) {
+            info.interaction = selected->second.usage;
+            info.model = selected->second.model;
+        }
+        co_return info;
+    }
+    co_return co_await storage::database_task(database_path_, "read conversation usage", storage::Access::Read,
+        [id, interaction](storage::Database &db) {
+            AnswerInfo info;
+            auto rows = db.prepare(R"sql(
+                SELECT conversation_id, execution_id, input_tokens, output_tokens, cost_amount,
+                    cost_currency, provider_id, model_id, purpose
+                FROM inference_statistics WHERE conversation_id=?1 OR (execution_id=?2 AND conversation_id IS NOT NULL)
+            )sql", uuid(id), uuid(interaction));
+            while (rows.next()) {
+                InferenceUsage usage;
+                if (!rows.isNull(2))
+                    usage.inputTokens = rows.integer64(2);
+                if (!rows.isNull(3))
+                    usage.outputTokens = rows.integer64(3);
+                const auto cost = rows.isNull(4) ? std::nullopt : std::optional{InferenceCost{rows.text(5), rows.text(4)}};
+                if (rows.text(0) == uuid(id))
+                    add_usage(info.conversation, usage, cost);
+                if (rows.text(1) == uuid(interaction)) {
+                    add_usage(info.interaction, usage, cost);
+                    if (rows.text(8) == "chat")
+                        info.model = ModelId{{QUuid(rows.text(6))}, rows.text(7)};
+                }
+            }
+            return info;
+        });
+}
+
+void Accounting::forgetConversation(ConversationId id)
+{
+    volatile_conversations_.erase(id.value);
+    std::erase_if(volatile_, [id](const Attempt &attempt) { return attempt.conversation == id; });
+}
+
+void Accounting::forgetInteraction(ExecutionId id)
+{
+    volatile_interactions_.erase(id.value);
 }
 
 } // namespace gloriosus::inference

@@ -19,6 +19,8 @@ Dialog {
         const values = chat.chatSettings
         nameField.text = values.name ?? ""
         assistantPicker.currentValue = values.assistant ?? ""
+        contextPicker.currentValue = values.contextHelper ?? ""
+        translationPicker.currentValue = values.translationHelper ?? ""
         promptMode.currentIndex = values.promptMode ?? 0
         rootPrompt.text = values.rootPrompt ?? ""
         httpTimeout.text = values.httpTimeout ?? ""
@@ -112,6 +114,39 @@ Dialog {
                     dialog.close()
                     dialog.manageAssistants()
                 }
+            }
+
+            Label {
+                visible: !!dialog.assistants
+                text: qsTr("Context management assistant")
+            }
+            ComboBox {
+                id: contextPicker
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                model: [{key: "", label: qsTr("None")}].concat(dialog.assistants?.assistants ?? [])
+                textRole: "label"
+                valueRole: "key"
+                Accessible.name: qsTr("Context management assistant")
+            }
+            Label {
+                visible: !!dialog.assistants
+                text: qsTr("Translation assistant")
+            }
+            ComboBox {
+                id: translationPicker
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                model: [{key: "", label: qsTr("None")}].concat(dialog.assistants?.assistants ?? [])
+                textRole: "label"
+                valueRole: "key"
+                Accessible.name: qsTr("Translation assistant")
+            }
+            Label {
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Helpers need a preferred model on the same provider as the conversation.")
             }
 
             Label { text: qsTr("Root prompt") }
@@ -246,8 +281,11 @@ Dialog {
                         contextTokens: contextTokens.text, maxOutputTokens: outputTokens.text,
                         temperature: temperature.text, topP: topP.text, topK: topK.text
                     }
-                    if (dialog.assistants)
+                    if (dialog.assistants) {
                         values.assistant = String(assistantPicker.currentValue)
+                        values.contextHelper = String(contextPicker.currentValue ?? "")
+                        values.translationHelper = String(translationPicker.currentValue ?? "")
+                    }
                     dialog.chat.saveChatSettings(values)
                 }
             }

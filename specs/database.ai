@@ -87,6 +87,9 @@ MUST treat an unfinished turn from an earlier session as interrupted; never repl
 MUST cascade transcript deletion when deleting a conversation. Do not cascade conversation deletion to inference accounting.
 MUST exclude Temporary and MemoryOnly contents, settings and identifiers from these tables. Never store provider continuation state, request payloads, or credentials in transcript storage.
 
+MUST schema v13 store chat tool and helper preferences, the selected answer's model/settings/template snapshot, and alternative answers keyed to the originating turn. Change selected answers and remove their tool exchanges transactionally. Keep the originating prompt and preserve independent accounting records.
+MUST store persistent notes in the current profile independently of chats. Keep notes copied from private conversations in RAM under their source session. Never add notes to prompt context automatically.
+
 MUST store the conversation root template and explicit prompt mode. Upgrade v5 strings to Replace, including empty strings because v5 treated an empty root as no system message and did not store an unset marker.
 MUST checkpoint complete persistable tool rounds before continuing inference and include them in the terminal turn transaction, including canonical tool identity, wire alias and original call ID. Use application-only markers for restricted rounds. Never store opaque provider continuation or approval snapshots. Omit unfinished rounds from history; unsuccessful turns are excluded from inference replay.
 

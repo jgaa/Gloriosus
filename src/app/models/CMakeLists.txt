@@ -5,6 +5,8 @@ add_library(gloriosus-ui-models STATIC
     approvalmodel.h
     chatmodel.cpp
     chatmodel.h
+    chattext.cpp
+    chattext.h
     logmodel.cpp
     logmodel.h
     modelcatalog.cpp
@@ -19,7 +21,7 @@ qt_extract_metatypes(gloriosus-ui-models)
 target_include_directories(gloriosus-ui-models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-ui-models
     PUBLIC gloriosus-api Qt6::Core
-    PRIVATE Qt6::Gui logfault::logfault
+    PRIVATE Qt6::Gui Qt6::Concurrent QCoro6::Core logfault::logfault
 )
 if(TARGET gloriosus_kde_colors)
     target_link_libraries(gloriosus-ui-models PRIVATE gloriosus_kde_colors)

@@ -85,11 +85,14 @@ public:
     {
         auto lease = registry_.acquire(context.id, request.model);
         lease.charge(id, 1);
-        expect(!request.stateless_helper || (!lease.policy().conversation && request.tools.empty()),
+        expect(!request.stateless_helper || ((!lease.policy().conversation || request.attribute_helper) && request.tools.empty()),
             "The helper used synthetic chat state or acquired tools.");
         expect(!context.cancellation.stop_requested(), "A cancelled helper reached inference.");
         last_context = context;
+        const bool helper = request.stateless_helper;
         requests.push_back(std::move(request));
+        if (helper && fail_helper)
+            throw std::runtime_error{"Helper failure fixture."};
         QTimer timer;
         timer.setSingleShot(true);
         while (hold && !lease.cancellation().stop_requested() && !context.cancellation.stop_requested()) {
@@ -109,6 +112,7 @@ public:
     std::vector<InferenceRequest> requests;
     ExecutionContext last_context;
     bool hold = false;
+    bool fail_helper = false;
 };
 
 class Sink final : public IInferenceEventSink {
@@ -407,6 +411,67 @@ void click(QObject *button)
     expect(button && QMetaObject::invokeMethod(button, "clicked"), "Could not activate a GUI control.");
 }
 
+QCoro::Task<void> managing_context(assistant::Service &assistants, chat::Service &chats,
+    Inference &inference, IEventSource &events, const ModelId &model)
+{
+    assistant::Definition definition;
+    definition.name = QStringLiteral("Context and translation helper");
+    definition.preferred_model = model;
+    const auto helper = co_await assistants.save(definition);
+    ConversationOptions options;
+    options.storage = StoragePolicy::MemoryOnly;
+    options.model = model;
+    options.context_helper = helper;
+    options.translation_helper = helper;
+    options.automatic_context = true;
+    const auto chat = co_await chats.create(options);
+    unsigned finished = 0;
+    QObject observer;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (std::holds_alternative<BackendEvent::ExecutionFinished>(event.payload))
+            ++finished;
+    });
+    const auto submit = [&](int number) -> QCoro::Task<void> {
+        SubmitMessage message{{TextContent{QStringLiteral("Fixture question %1").arg(number)}}};
+        co_await chats.submit(chat, std::move(message));
+        co_await until([&] { return finished == unsigned(number); });
+    };
+    const auto previous = inference.requests.size();
+    for (int turn = 1; turn <= 6; ++turn)
+        co_await submit(turn);
+    const auto snapshot = co_await chats.get(chat);
+    expect(snapshot.messages.size() == 12 && inference.requests.size() == previous + 7 &&
+        inference.requests.at(previous + 5).stateless_helper && inference.requests.at(previous + 5).attribute_helper &&
+        inference.requests.at(previous + 5).model == model,
+        "Context management changed history, switched providers, or did not use an attributed helper.");
+    const auto &next_prompt = inference.requests.back().messages;
+    expect(next_prompt.size() == 11 && std::get<TextContent>(next_prompt.at(1).content.at(0)).text.contains("summary"),
+        "The next request did not replace the earlier pair with a derived summary.");
+    const auto translation = co_await chats.translate(chat, snapshot.executions.back().reply, QStringLiteral("Bulgarian"));
+    expect(translation == "Reply" && inference.requests.back().stateless_helper &&
+        (co_await chats.get(chat)).messages.size() == snapshot.messages.size(),
+        "Translation leaked into the conversation or used the chat generation path.");
+
+    options = snapshot.summary.options;
+    options.automatic_context = false;
+    co_await chats.update(chat, options);
+    co_await submit(7);
+    expect(inference.requests.back().messages.size() == 14 &&
+        std::get<TextContent>(inference.requests.back().messages.at(1).content.at(0)).text == "Fixture question 1",
+        "Turning automatic context management off kept using the summary.");
+    options.automatic_context = true;
+    co_await chats.update(chat, options);
+    inference.fail_helper = true;
+    co_await submit(8);
+    inference.fail_helper = false;
+    const auto meter = co_await chats.composer(chat, {}, {});
+    expect(!meter.context_error.isEmpty() && !meter.managing_context &&
+        inference.requests.back().messages.size() == 16,
+        "An unsuccessful helper silently removed original turns or lost its failure state.");
+    co_await chats.remove(chat);
+    co_await assistants.remove(helper);
+}
+
 QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, IEventSource &events,
     IModelService &models, assistant::Service &assistants, chat::Service &conversations, Inference &inference)
 {
@@ -646,8 +711,27 @@ QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, I
             assistant_expanded->property("text") == "Profile instructions.",
             "The assistant preview did not show the expanded prompt on its own.");
         expect(QMetaObject::invokeMethod(assistant_preview, "close"), "Could not close the assistant prompt preview.");
+        co_await until([&] { return !assistant_preview->property("visible").toBool(); });
 
-
+        click(item("nav-notes"));
+        co_await until([&] { return window->property("route") == "notes" && !chat_model.commandPending(); });
+        click(item("addNote"));
+        auto *note_title = item("noteTitle");
+        auto *note_body = item("noteMarkdown");
+        expect(note_title && note_body && note_body->isVisible(), "The Notes editor did not open.");
+        note_title->setProperty("text", QStringLiteral("Draft note"));
+        note_body->setProperty("text", QStringLiteral("Markdown draft: **bold**"));
+        window->resize(800, 600);
+        co_await until([&] { return item("pane-notes")->property("compact").toBool(); });
+        expect(note_body->property("text") == "Markdown draft: **bold**" && note_body->isVisible(),
+            "Switching Notes to a single pane lost the unsaved draft.");
+        click(item("saveNote"));
+        co_await until([&] { return chat_model.notes().size() == 1 && !chat_model.commandPending(); });
+        const auto shot = window->grabWindow();
+        expect(!shot.isNull() && shot.save(QDir{screenshots}.filePath(QStringLiteral("notes-narrow.png"))),
+            "Could not capture and save the Notes screenshot.");
+        click(item("nav-chat"));
+        co_await until([&] { return window->property("route") == "chat"; });
     } catch (...) {
         failure = std::current_exception();
     }
@@ -688,6 +772,7 @@ QCoro::Task<void> run(const QTemporaryDir &directory, QString screenshots)
     try {
         co_await backend(path, *assistants, *conversations, inference, events, manual.id);
         co_await remembered_chat_models(path, events, *models, *assistants, *conversations, inference, manual.id);
+        co_await managing_context(*assistants, *conversations, inference, events, manual.id);
         co_await desktop(directory, std::move(screenshots), events, *models, *assistants, *conversations, inference);
     } catch (...) {
         failure = std::current_exception();

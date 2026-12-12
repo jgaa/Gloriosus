@@ -15,6 +15,7 @@ add_library(gloriosus-backend STATIC
     inference/openai_compatible/model_discovery.cpp
     inference/openai_compatible/openai_provider.cpp
     models/catalog_values.cpp
+    models/inference_options.cpp
     models/model_service.cpp
     prompts/expansion.cpp
     storage/database.cpp

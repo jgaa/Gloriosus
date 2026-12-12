@@ -22,6 +22,8 @@
 #include <QClipboard>
 #include <QJsonArray>
 #include <QGuiApplication>
+#include <QFile>
+#include <QScopeGuard>
 #include <QKeyEvent>
 #include <QPointer>
 #include <QQmlComponent>
@@ -643,6 +645,112 @@ QCoro::Task<void> check_history(QString path, IEventSource &events, execution::R
     inference.expected_storage = StoragePolicy::MemoryOnly;
 }
 
+QCoro::Task<void> check_answer_actions(QString path, IEventSource &events, execution::Registry &registry,
+                                       Inference &inference)
+{
+    auto service = chat::make_service(inference, registry, events, {}, {}, path);
+    co_await service->restore();
+    inference.expected_storage = StoragePolicy::Persistent;
+    inference.hold = false;
+    inference.fail = false;
+    const ModelId model{{QUuid::createUuid()}, QStringLiteral("Original model")};
+    const ModelId other{{QUuid::createUuid()}, QStringLiteral("Alternative model")};
+    ConversationOptions settings;
+    settings.title = QStringLiteral("Answer actions");
+    settings.defaults.temperature = 0.4;
+    const auto chat = co_await service->create(settings);
+    unsigned finished = 0;
+    QObject observer;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (std::holds_alternative<BackendEvent::ExecutionFinished>(event.payload))
+            ++finished;
+    });
+    co_await send(*service, chat, model, QStringLiteral("Original prompt 🧪"));
+    co_await until([&] { return finished == 1; });
+    auto snapshot = co_await service->get(chat);
+    const auto first = snapshot.executions.front().reply;
+    const auto interaction = snapshot.executions.front().id;
+    const auto regenerated = co_await service->regenerate(chat, first, {});
+    expect(regenerated == chat, "The newest answer regenerated into a different chat.");
+    co_await until([&] { return finished == 2; });
+    snapshot = co_await service->get(chat);
+    const auto alternative = snapshot.executions.front().reply;
+    expect(alternative != first && snapshot.alternatives.size() == 1 &&
+        snapshot.executions.front().id != interaction &&
+        inference.last_request.model == model && inference.last_defaults.temperature == 0.4 &&
+        inference.last_request.messages.size() == 2 && inference.last_request.tools.empty(),
+        "Regeneration lost its model, settings, prompt, or alternative identity.");
+    const auto selected_chat = co_await service->selectAnswer(chat, alternative, first);
+    expect(selected_chat == chat, "Selecting a newest-turn alternative unexpectedly branched.");
+    co_await send(*service, chat, model, QStringLiteral("Descendant prompt"));
+    co_await until([&] { return finished == 3; });
+    const auto branch = co_await service->regenerate(chat, first, other);
+    co_await until([&] { return finished == 4; });
+    const auto branched = co_await service->get(branch);
+    const auto original = co_await service->get(chat);
+    expect(branch != chat && branched.executions.size() == 1 && original.executions.size() == 2 &&
+        original.executions.front().reply == first && branched.summary.options.model == model &&
+        branched.executions.front().model == other && inference.last_request.messages.size() == 2 &&
+        branched.alternatives.size() == 2, "Regenerating an earlier turn changed its descendants or the chat model.");
+
+    const auto exported = co_await service->answerExport(chat, first, true);
+    expect(exported.messages.size() == 2 && exported.messages.front().markdown == QStringLiteral("Original prompt 🧪") &&
+        exported.messages.back().markdown == "final" && exported.messages.back().model == model,
+        "An answer export lost its visible text or included reasoning.");
+    Note note;
+    note.title = QStringLiteral("Answer note");
+    note.markdown = QStringLiteral("Résumé\n\n```cpp\nint main() {}\n```");
+    const auto note_id = co_await service->saveNote(note, chat, first);
+    const auto private_chat = co_await service->create({.title = "Private answer", .storage = StoragePolicy::MemoryOnly});
+    inference.expected_storage = StoragePolicy::MemoryOnly;
+    co_await send(*service, private_chat, model, QStringLiteral("Private source"));
+    co_await until([&] { return finished == 5; });
+    const auto private_snapshot = co_await service->get(private_chat);
+    auto private_note = note;
+    private_note.title = QStringLiteral("Private canary note");
+    const auto private_id = co_await service->saveNote(private_note, private_chat, private_snapshot.executions.front().reply);
+    const auto notes = co_await service->notes();
+    expect(notes.size() == 2 && notes.front().id == private_id && notes.front().private_session == private_chat,
+        "A note copied from a private chat was not marked session-only.");
+    co_await service->remove(private_chat);
+    expect((co_await service->notes()).size() == 1, "Ending the private chat kept its private note.");
+
+    co_await service->deleteAnswer(chat, first);
+    auto after_delete = co_await service->get(chat);
+    expect(after_delete.executions.front().reply == alternative && after_delete.alternatives.empty() &&
+        after_delete.executions.front().detail.contains("alternative"),
+        "Deleting a selected answer did not explicitly select its surviving alternative.");
+    co_await service->deleteAnswer(chat, alternative);
+    co_await service->setTools(chat, all_chat_tools & ~web_tools, WebFetch);
+    co_await service->shutdown();
+
+    service = chat::make_service(inference, registry, events, {}, {}, path);
+    co_await service->restore();
+    after_delete = co_await service->get(chat);
+    expect(after_delete.executions.size() == 2 && after_delete.executions.front().deleted &&
+        after_delete.messages.at(1).content.empty() && after_delete.executions.front().tool_rounds.empty() &&
+        after_delete.messages.front().role == Message::Role::User &&
+        after_delete.summary.options.web_subset == WebFetch &&
+        (after_delete.summary.options.enabled_tools & web_tools) == 0,
+        "Reopening restored deleted content or discarded the prompt or tool settings.");
+    auto reopened_notes = co_await service->notes();
+    expect(reopened_notes.size() == 1 && reopened_notes.front().id == note_id &&
+        reopened_notes.front().markdown == note.markdown,
+        "Deleting an answer removed its independent note or persisted private notes.");
+    co_await service->removeNote(note_id);
+    expect((co_await service->notes()).empty(), "The deleted note survived a storage read.");
+    inference.expected_storage = StoragePolicy::Persistent;
+    co_await send(*service, chat, model, QStringLiteral("After deletion"));
+    co_await until([&] { return finished == 6; });
+    expect(inference.last_request.messages.size() == 5 && inference.last_request.messages.at(1).role == Message::Role::User &&
+        inference.last_request.messages.at(2).role == Message::Role::User,
+        "Rebuilt context included deleted answer text or discarded its originating prompt.");
+    co_await service->remove(chat);
+    co_await service->remove(branch);
+    co_await service->shutdown();
+    inference.expected_storage = StoragePolicy::MemoryOnly;
+}
+
 void open_row_menu(QQuickWindow &window, QQuickItem &entry)
 {
     auto *row = find_item(entry, QStringLiteral("sidebarRowButton"));
@@ -674,6 +782,17 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
 
     QTemporaryDir preferences;
     expect(preferences.isValid(), "Could not create chat model preferences.");
+#ifdef Q_OS_UNIX
+    const auto saved_path = qgetenv("PATH");
+    const auto restore_path = qScopeGuard([&] { qputenv("PATH", saved_path); });
+    QFile speech_fixture{preferences.filePath("espeak-ng")};
+    expect(speech_fixture.open(QIODevice::WriteOnly), "Could not create the speech fixture.");
+    speech_fixture.write("#!/bin/sh\ncat >/dev/null\nexec sleep 3\n");
+    speech_fixture.close();
+    expect(speech_fixture.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner),
+        "Could not enable the test speech executable.");
+    qputenv("PATH", QFile::encodeName(preferences.path()) + ':' + saved_path);
+#endif
     QSettings profile{preferences.filePath("preferences.ini"), QSettings::IniFormat};
     ChatModel chat{service, models, events, nullptr, &profile};
     VoiceModel voice{profile, preferences.filePath("whisper")};
@@ -728,7 +847,9 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         chat.setDraft({});
         auto *composer = pane->findChild<QQuickItem *>("chatComposer");
         auto *divider = pane->findChild<QQuickItem *>("chatComposerDivider");
-        expect(composer && divider && pane->property("enterToSend").toBool(),
+        auto *meter = pane->findChild<QQuickItem *>("chatContextMeter");
+        auto *more = pane->findChild<QQuickItem *>("chatComposerMore");
+        expect(composer && divider && meter && more && pane->property("enterToSend").toBool(),
             "Resizable composer controls or the default Enter shortcut are missing.");
         pane->setHeight(285);
         pane->setProperty("uiScale", 2);
@@ -746,10 +867,13 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
             transcript->height() > 0 && prompt->width() > 0,
             "The picker did not update after explicitly classifying the provider as private.");
         pane->setProperty("composerHeight", 1);
-        co_await until([&] { return qFuzzyCompare(composer->height(), 60.0); });
+        co_await until([&] {
+            return composer->height() > 60.0 && more->isVisible() && meter->isVisible();
+        });
+        const auto min_composer = composer->height();
         divider->forceActiveFocus();
         press_key(window, Qt::Key_Up);
-        co_await until([&] { return composer->height() > 60; });
+        co_await until([&] { return composer->height() > min_composer; });
         pane->setProperty("composerHeight", 2000);
         co_await until([&] { return qFuzzyCompare(transcript->height(), 60.0); });
         pane->setProperty("composerHeight", 120);
@@ -798,6 +922,7 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         prompt->setProperty("text", QStringLiteral("private diagnostic test prompt"));
         expect(chat.draft() == "private diagnostic test prompt" && button->isEnabled(), "Editing the prompt did not enable Send.");
         inference.paced = true;
+        inference.hold = true;
         press_key(window, Qt::Key_Return);
         QQuickItem *reasoning = nullptr;
         QQuickItem *toggle = nullptr;
@@ -822,11 +947,12 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         inference.next_stage = 2;
         co_await until([&] { return answer_view->isVisible() && !reasoning->isVisible(); });
         expect(toggle->isVisible(), "The reasoning toggle disappeared when the answer started.");
-        const auto rendered = answer_view->property("text").toString();
-        expect(rendered.contains("font-weight:700") && rendered.contains("partial") &&
-            !rendered.contains("**partial**") && !rendered.contains("<img") && !rendered.contains("probe.png") &&
-            rendered.contains("&lt;img"),
-            "The reply did not render Markdown safely.");
+        co_await until([&] {
+            const auto rendered = answer_view->property("text").toString();
+            return rendered.contains("font-weight:700") && rendered.contains("partial") &&
+                !rendered.contains("**partial**") && !rendered.contains("<img") && !rendered.contains("probe.png") &&
+                rendered.contains("&lt;img");
+        });
         copy_selection(window, *answer_view, QStringLiteral("partial"));
         QMetaObject::invokeMethod(toggle, "clicked");
         expect(reasoning->isVisible() && reasoning->property("text").toString() == "think more now",
@@ -845,6 +971,24 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
             chat.data(chat.index(1), Qt::UserRole + 3).toString() == "think more now" &&
             chat.data(chat.index(1), Qt::UserRole + 4).toString() == "Reply stopped.",
             "The transcript lost stopped output, separate reasoning or cancellation status.");
+        QQuickItem *copy_answer = nullptr;
+        co_await until([&] {
+            copy_answer = find_item(*transcript, QStringLiteral("copyAnswerButton"));
+            return copy_answer && copy_answer->isVisible();
+        });
+        auto *copy_formats = copy_answer->findChild<QObject *>("copyAnswerMenu");
+        expect(copy_formats, "The answer footer did not expose copy formats.");
+        QMetaObject::invokeMethod(copy_answer, "clicked");
+        co_await until([&] { return copy_formats->property("visible").toBool(); });
+        expect(copy_formats->property("count").toInt() == 3, "The answer Copy menu did not offer all three formats.");
+        QQuickItem *json = nullptr;
+        expect(QMetaObject::invokeMethod(copy_formats, "itemAt", Q_RETURN_ARG(QQuickItem *, json), Q_ARG(int, 2)) &&
+            json && QMetaObject::invokeMethod(json, "triggered"), "Could not choose JSON copy for an answer.");
+        QMetaObject::invokeMethod(copy_formats, "close");
+        co_await until([&] { return QGuiApplication::clipboard()->text().startsWith("{"); });
+        const auto copied_json = QJsonDocument::fromJson(QGuiApplication::clipboard()->text().toUtf8()).object();
+        expect(copied_json.value("role") == "assistant" && copied_json.value("content").toString().startsWith("**partial**") &&
+            !copied_json.contains("reasoning"), "Answer JSON leaked reasoning or lost the Markdown source.");
         auto *private_entry = find_item(*list, QStringLiteral("sidebarEntry"));
         auto *menu = pane->findChild<QObject *>("chatContextMenu");
         auto *copy = pane->findChild<QObject *>("copyChatMenuItem");
@@ -856,13 +1000,21 @@ QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelS
         co_await until([&] { return QGuiApplication::clipboard()->text().contains("## Assistant"); });
         const auto copied = QGuiApplication::clipboard()->text();
         expect(copied.startsWith("# Test chat name") && copied.contains("private diagnostic test prompt") &&
-            copied.contains("> think more now") && copied.contains("**partial**"),
-            "The chat clipboard export omitted Markdown, prompts or reasoning.");
+            !copied.contains("think more now") && copied.contains("**partial**"),
+            "The chat clipboard export lost the visible content or included reasoning.");
 
+#ifdef Q_OS_UNIX
+        const auto transcript_snapshot = co_await service.get({QUuid(chat.currentChat())});
+        const auto reply_key = transcript_snapshot.executions.back().reply.value.toString(QUuid::WithoutBraces);
+        expect(chat.speechAvailable(), "The local speech fixture was not discovered.");
+        chat.answerAction(chat.currentChat(), reply_key, "speech");
+        co_await until([&] { return chat.speakingAnswer() == reply_key && !chat.commandPending(); });
+#endif
         auto *new_saved = pane->findChild<QQuickItem *>("newChatButton");
         expect(new_saved, "The saved-chat creation action is missing.");
         QMetaObject::invokeMethod(new_saved, "clicked");
         co_await until([&] { return chat.chats().size() == 2; });
+        expect(chat.speakingAnswer().isEmpty(), "Changing chats did not stop reading the answer.");
         expect(chat.currentModel() == last_model && !profile.contains("chat/lastUsedModel"),
             "A new saved chat did not inherit the private chat's last model in memory, or private use was persisted.");
         const auto entries = chat.chats();
@@ -1099,6 +1251,7 @@ int main(int argc, char **argv)
         const auto database_path = directory.filePath("test.sqlite");
         expect(QCoro::waitFor(storage::initialize_database(database_path)), "Cannot create the fixture database.");
         QCoro::waitFor(check_history(database_path, events, registry, inference));
+        QCoro::waitFor(check_answer_actions(database_path, events, registry, inference));
         const auto models = make_model_service(database_path, events);
         const auto ui_service = chat::make_service(inference, registry, events,
             [] { return InferenceTimeouts{303s, 80s}; }, session_log, database_path);
