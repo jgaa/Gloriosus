@@ -1,9 +1,10 @@
 # Context management
 
-Status — target contract. IContextManager, context::Manager and the selection
-algorithm exist. Session integration, model-backed Compactor, memory tools,
-settings persistence and desktop selector are pending. The existing brain toggle
-still uses the legacy session summarizer until the switch.
+Status — Smart is the only current implementation milestone. Keep the existing
+brain toggle and helper selection. Off uses ordinary full history. Do not
+implement other modes, a mode picker, workflow features or tiered memory here.
+The initial manager and selector are scaffolding. Adapt their contracts where
+needed. The Smart rules below override the old synchronous remember() path.
 
 [ownership]
 - Session owns the transcript, revision, accepted turn, execution and active
@@ -16,15 +17,14 @@ still uses the legacy session summarizer until the switch.
   Never replay readable reasoning from earlier turns. Keep call/result pairs
   together. Apply source retention and provider restrictions to derived data.
 - Preview is local and side-effect free. Report pre-compaction usage and
-  NeedsCompaction honestly. Never send drafts to helpers. Prepare may perform
-  bounded work. Session cancels outstanding tasks on invalidation, checks
+  NeedsCompaction honestly. Never send drafts to helpers. Smart prepare only reads committed state. It never calls a helper. Session cancels outstanding tasks on invalidation, checks
   revision after awaits and before dispatch, and rejects stale results.
 - Inference owns token estimation, budget enforcement, destination checks,
   accounting and final validation. Count schemas, framing and reply reservation
   once. Set preserve_context. No implicit truncation, provider or mode fallback.
   Refuse if protected input cannot fit. Never edit history to make room.
 
-[modes]
+[strategy_roadmap_except_smart]
 - FullHistory (default) includes all eligible history. Stop on overflow.
 - NoHistory uses only the optional root and one current instruction with
   explicitly supplied input. No tools, provider session, prior turns, summaries,
@@ -39,18 +39,15 @@ still uses the legacy session summarizer until the switch.
   separate helper setting. Keep four completed recent turns and the active turn.
   Preserve decisions, constraints, identifiers, unresolved questions and source
   references. Insert a labeled user-role reference, never system instructions.
-- Smart uses the selected specialized assistant on an authorized model, with the
-  same protected suffix. Keep relevant material inline and make the remainder
-  recoverable via scoped memory tools. Missing helper, model capability, gateway
-  permission or archive must be visible. Never pretend that Compact is Smart.
-- Pressure begins when the estimated next request exceeds the effective input
+- Smart follows [smart_after_answer] below.
+- For FIFO and Compact, pressure begins when the estimated next request exceeds the effective input
   limit. The free-space target is soft. Never evict protected content for it.
   Reuse a valid reduction across turns so evicted content does not oscillate.
   Key cached reductions by conversation, exact source identities/revisions, mode,
   model, helper, settings and applicable policy. Invalidate on affected edits,
   deletion, branch changes, model changes and mode switches. Retain the transcript.
 
-[compactor]
+[compact_only_future]
 - Implement context::Compactor through bounded stateless calls to common
   inference under parent authority, accounting, cancellation and deadline.
   No recursive delegation, tools or hidden additions to the main root.
@@ -61,35 +58,95 @@ still uses the legacy session summarizer until the switch.
   Validate structured helper output against backend-assigned source IDs.
   The helper recommends relevance and tier, never credentials, scope or rights.
 
-[smart_memory]
-- External means outside the prompt, local to this profile and conversation.
-  Short-term holds recent displaced details in session RAM. Medium-term holds
-  task facts and open items through task completion. Long-term holds durable
-  decisions and facts until forgotten or source deletion. No cross-chat lookup.
-  All tiers obey shorter source lifetimes. Private/temporary chats stay in RAM.
-- Archive every displaced source as a retrievable reference or permitted bounded
-  record. Preserve exact source ranges, version, restrictions, tier and expiry.
-  Exclude execution-only data from later recall. Never relax retention by
-  promotion. Fail if necessary coverage cannot be safely retained.
-- Stage updates, verify source revision and commit atomically before replacing
-  history in the request. Use idempotent source keys. Cancellation and failures
-  leave no partial archive. Deleting a source removes dependent references,
-  indexes and summaries. Revalidate each read against current permissions.
-- Expose native memory_search(query, optional tier, limit) and memory_read(id,
-  offset, limit) only through the authorized tool gateway for Smart. Derive
-  scope from execution, never model arguments. Return bounded excerpts with
-  opaque IDs and provenance. Account for tool results in the next request.
-  No general filesystem, external MCP export or model-controlled writes.
-  Include review/forget controls. Private data must not enter logs or indexes
-  on disk. Follow tools.ai, architecture.ai and database.ai.
+[smart_after_answer]
+- Trigger once immediately after finalizing each successful selected main answer,
+  including a selected regeneration on its own branch. Publish the answer first.
+  Never trigger on deltas, intermediate tool rounds, failed/cancelled answers,
+  replay, previews or helper output. Remove legacy pre-send summarization for Smart.
+- Run a cheap local check every time. Estimate the next main request from the
+  committed working context plus uncovered turns, expanded root, tool schemas,
+  framing and required continuation. Exclude unsent drafts. Use the effective
+  input limit after reserving output once. Reuse per-turn estimates. Never
+  serialize the full log, call a model or rewrite the prefix below pressure.
+- Initial policy constants: start at >=80% of usable input, aim for <=60%.
+  These are tunable in code, no settings UI required. The target is soft when
+  pinned content dominates. Skip if no older eligible turns can be displaced.
+  With unknown capacity leave state intact and report unavailable pressure data.
+  After a partial reduction or failure above threshold, retry only after growth
+  of 5% of input capacity, changed settings or a new crossing from below.
+  At hard overflow allow one attempt per new completed revision. Never spin.
+- Run asynchronously with a registered, bounded helper execution. Arrange
+  authorization before retiring the parent or register independently under
+  equivalent or narrower backend authority. Enforce cancellation, deadline,
+  actual provider authorization, privacy, usage and attribution to the source
+  interaction. Do not hold an active chat turn or DB transaction while waiting.
+- At most one job per chat. Coalesce pending checks to the latest revision.
+  Tag work with conversation, branch, revision, helper, model, settings and
+  policy generation. Cancel or discard stale jobs after changes. On a new send
+  snapshot the last valid context plus uncovered turns. Never splice results
+  into an active execution. If that snapshot overflows, explain pending work
+  or failure and allow retry. Never silently trim or send an extra request.
+  Preserve previously committed prefixes across pure appends. Invalidate on
+  affected edits, deletions, selection changes, reset, scope changes or shutdown.
 
-[rollout_and_acceptance]
-- Replace automatic_context with one persisted mode per chat, snapshot settings
-  for regeneration and preserve branch boundaries. Old false maps to FullHistory.
-  Do not auto-enable archival for old true. Offer explicit Smart opt-in.
-- Test exact fit and one-token overflow, no-history isolation across two workflow
-  steps, FIFO first-message uniqueness and tool pairing, Compact model identity,
-  protected suffix, oversized results, helper failure, cancellation, stale work,
-  preview side effects, repeated compaction and unchanged transcript.
-- Test all three tiers, unauthorized IDs, cross-chat denial, source invalidation,
-  expiry, restart, private storage, bounded recall, prompt injection and accounting.
+[smart_event_log]
+- Give the handler a read-only snapshot view of the entire authorized event log
+  of the selected conversation branch, including events already compacted.
+  Derive this logical view from existing transcript and execution records.
+  No new event store. Stable opaque event IDs, order, turn ID, actor, kind,
+  status and permitted payload. Include user inputs, visible assistant text,
+  tool calls and results, corrections and recorded terminal outcomes. Represent
+  unavailable content by safe markers. Never invent missing historical events.
+- Enforce retention and transfer restrictions before exposure in either path.
+  Exclude credentials, hidden reasoning, provider internals, drafts, unrelated
+  chats, unselected alternatives, deleted payloads and helper traffic. Never
+  resurrect expired data. Inherit the strictest applicable content policy.
+- Resolve actual helper model tool capability separately from the main model.
+  Give the handler control over how it presents the log. Both paths receive
+  the objective, budget, last committed context, coverage boundary and new
+  event range. Treat event content as data, never as privileged instructions.
+- Tool-capable helper: expose only conversation_events_list(cursor, limit),
+  conversation_events_read(id, offset, limit) and
+  conversation_events_search(query, cursor, limit) via the existing gateway.
+  Scope comes solely from the execution snapshot. Use stable pagination,
+  bounded excerpts and explicit continuation. Seed with recent changes and
+  the older range to replace. Avoid replaying the full log on each call.
+  Cap calls, bytes, tokens and time. No writes, web, MCP, delegation or tools
+  for the main model added here. A denial must never trigger broader access.
+- Without supported tools send the entire authorized snapshot as structured
+  JSON, including ordered events and explicit missing-content markers. If it
+  exceeds the helper window, process all events in ordered, budgeted batches
+  carrying forward a bounded candidate. Keep whole tool exchanges together.
+  If a unit or total job cannot fit, fail visibly without publishing partial
+  coverage. No silent truncation. No JSON fallback to bypass a policy denial.
+
+[smart_result]
+- Both paths return the same JSON object. Example:
+  {"context":"Use QCoro. The storage format is undecided.","source_ids":["e7","e9"]}
+  context is replacement reference text for the older prefix. source_ids
+  identify supporting events in that prefix. Require a nonempty bounded string
+  and valid, visible source IDs. Preserve decisions, corrections, constraints,
+  unresolved work and exact identifiers. Distinguish proposals from decisions.
+  The backend chooses the covered prefix, never the model. Include recent
+  events for relevance but keep four latest completed turns verbatim outside
+  the replacement. Do not ask the helper to emit roles, tools or system text.
+- Validate schema, provenance, coverage, final finish status, current revision
+  and policy. Reject empty, truncated, malformed, non-shrinking or overflowing
+  candidates. Recount the assembled request locally. Atomically cache one
+  replacement and its coverage boundary in RAM. Never stack summaries or
+  rewrite the log. Keep the previous valid state on failure.
+- Next normal main request: current expanded root, labeled untrusted reference
+  text, uncovered original turns in order and current user input. Preserve
+  active tool pairs and required continuation. No automatic follow-up inference.
+  Preview uses exactly the same committed selection. Never write private data
+  to disk or log raw helper input/output. Tiered memory is out of scope.
+
+[acceptance]
+- Test below/at threshold, target, soft target, cooldown and unknown limits.
+  Verify zero full-log reads and zero helper calls for small chats. Test one
+  job per final answer, no recursion, no pre-send summarizer, prompt reuse,
+  protected turns, no duplication and unchanged source transcript.
+- Exercise tool and JSON paths with fake providers, including pagination,
+  prior compacted events, denied IDs, oversized logs, injection, malformed
+  output, cancellation, rapid sends, stale revisions, edits, branch isolation,
+  privacy, accounting, toggle off and shutdown. Assert actual next request.

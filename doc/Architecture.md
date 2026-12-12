@@ -350,18 +350,26 @@ separates the conversation we store from the request we send. The selection
 planner and manager are available for integration. The desktop still uses the
 original session summarizer. See the [integration contract](../specs/context-management.ai).
 
-| Mode | On a new request |
+| Planned mode | Behaviour |
 |---|---|
 | Full history | Keep eligible history. Stop when full. |
 | No history | Use the root and explicit input alone, including for translation and workflow steps. |
 | FIFO | Pin the first user message and discard older complete turns from the request as needed. |
 | Compact | Ask the current model to summarize older turns under pressure. |
-| Smart | Use a specialized assistant to keep relevant context and organize displaced material for tool-based recall. |
+| Smart | After a completed answer, check locally whether the next turn needs a smaller context. |
 
-The initial cleanup target is 20% free input space after reserving the reply.
-Compact and Smart protect four completed turns plus the current one. Smart's
-short-, medium- and long-term memory remains scoped to the conversation and
-inherits source restrictions. Switching the mode never grants storage permission.
+The current milestone covers Smart alone, using the existing brain toggle.
+At 80% of the input budget, a background helper aims to reduce occupancy to
+60%. Below the threshold the backend reuses the current history and appends
+new turns. The helper can inspect the authorized conversation log through
+read-only list, search and read tools. A model without tools receives the
+full authorized log as JSON, in bounded batches if necessary.
+
+The helper returns a proposed working context for the next main-model call.
+The backend validates it and preserves the root and four latest completed
+turns. The original conversation remains available. The helper never triggers
+a second main-model answer. Tiered memory and the other strategy controls
+are deferred.
 
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
 

@@ -25,12 +25,12 @@ Left to right:
   Remember the subset when toggled off. Explain the active subset in the tooltip.
   Disabling excludes these tools from subsequent requests and blocks new dispatches.
   Enabling never grants permissions or bypasses proxy, approval or content policies.
-- Brain opens the context mode menu even without a helper. Offer Full history
-  (default), No history, FIFO, Compact and Smart per context-management.ai.
-  Show current selection, progress, affected turns and errors. Only Smart requires
-  a dedicated helper. Explain unavailable choices and scope of memory, and link
-  to helper settings. Switching modes preserves the transcript and refreshes the
-  meter. Distinguish pending compaction from a hard overflow.
+- Brain toggles Smart using the configured helper. Keep the current chat
+  control and helper settings. No five-mode picker in this milestone.
+  Show working state only during actual work and surface safe failures.
+  Answer display and editing stay responsive. Show the committed context
+  in the meter and refresh after atomic replacement. Never count an unfinished
+  candidate as available space. Turning off cancels work and drops derived state.
 - Give other configured tool groups direct toggles where space permits.
 - Flexible space.
 - Effort shows the selected value and a dropdown only for models offering effort.
