@@ -1,0 +1,55 @@
+# Automatic model capability discovery and media attachments
+# Follow architecture.ai, model-profiles.ai, chat-input.ai, tools.ai and ../agents.md.
+# MUST/SHOULD/DEFER have the meanings defined in architecture.ai.
+
+[discovery]
+MUST distinguish actual deployment capabilities, model conventions, provider transport support and chat permissions.
+MUST maintain per-field Unknown/Unsupported/Supported state, source and observation timestamp keyed by provider instance ID + exact native model ID.
+MUST reuse existing model profile and override mechanisms; explicit overrides are not overwritten by discovery and cannot bypass transport constraints or policy.
+MUST refresh available metadata at enumeration, selection and before use when missing/stale; retain cached values provisionally and invalidate on endpoint, model, template or relevant configuration changes.
+MUST inspect llama.cpp /models or /v1/models and /props?model=NAME&autoload=false for loaded models; verify identity, including model_alias. Never load/swap a model solely for discovery.
+MUST automatically inspect after a model becomes loaded for normal use, even if it was unloaded during selection; retry on subsequent use if inspection failed. Coalesce concurrent refreshes; discard results for superseded configurations.
+MUST refresh before dispatch when a requested feature needs validation; if unknown and model is unloaded, allow ordinary text inference to load it, or use the normal provider loading path for an explicitly requested feature. Do not silently drop requested features.
+MUST interpret modalities as deployment support and chat_template_caps as template compatibility, not evidence of model reliability. Missing fields are Unknown, not false.
+MUST expose reported reasoning_effort_levels as provider-specific strings; respect reasoning_effort_rejected. Offer Default (omit override), and a separate disable option only when supported; do not infer off from its absence in the lists.
+MUST preserve model-profiles.ai precedence, including deterministic name fallback for conventions; never infer media support or authorization from model family.
+MUST use asynchronous QCoro, bounded requests, deadlines and cancellation; no UI blocking, private content in probes or unrelated endpoint access.
+MUST persist eligible discovery metadata using existing storage policy; private-only observations remain in RAM unless independently obtained through ordinary provider discovery.
+MUST notify UI on effective changes; snapshot effective settings for each invocation.
+DEFER active inference probes until passive discovery is insufficient; future probes use bounded synthetic inputs and no executable tools or private content.
+
+[chat_permissions]
+MUST all unsafe tools/capabilities default OFF for every new chat, including web search/fetch, MCP, filesystem, command/code execution, external services and autonomous side effects.
+MUST distinguish globally configured/available tools from chat opt-in. Existing globally enabled search sources do not enable web access in a new chat.
+MUST user explicitly enable each unsafe tool or group in chat controls; retain explicit choices under chat storage policy. Discovery, model switching, assistant defaults and provider updates must not grant or widen permissions.
+MUST backend enforce enabled state and existing approvals at tool advertisement and dispatch; disabling blocks subsequent dispatches. Unknown tool compatibility must not enable execution.
+MUST enforce existing privacy, endpoint and outbound payload policies independently.
+
+[media_ui]
+MUST automatically offer Images, Videos and Audio in the '+' attachment menu when effective native input support for the respective modality is Supported. Unknown is not advertised as supported.
+MUST accept explicitly selected local files without enabling arbitrary filesystem or network tools. User selection authorizes the specific attachment for the intended inference, subject to privacy and provider policies.
+MUST keep dictation/local transcription independent of native audio input.
+MUST validate attachments and selected destination before dispatch and on model switch or regeneration. Explain incompatible or missing files; never silently drop, convert or forward to another provider.
+
+[attachment_representation]
+MUST use ordered typed content parts in canonical messages; text and media parts can be interleaved. Extend existing value types rather than add a second message model.
+MUST media descriptors contain media type, MIME type, display filename and a typed storage reference.
+MUST define a C++ enum class AttachmentStorage with ExternalFile and ManagedAsset values (or equivalent names consistent with existing types). Storage location is independent of media type and wire encoding.
+MUST initially implement ExternalFile only: reference the original user-selected local file, without copying it to application storage. Use a backend-authorized reference to that file; never accept arbitrary paths from models/tools.
+MUST retain reference metadata under conversation storage policy; private/temporary chat references stay in RAM. Never delete or modify the original file when deleting an attachment/chat.
+MUST verify file availability, readability, type, size and identity at use; detect replacement/change using recorded identity/metadata and require explicit reconfirmation before sending changed bytes. Bind validation and reading to the same opened file where possible. Explain that external files may disappear or change and history is not a self-contained snapshot.
+DEFER ManagedAsset implementation: reference a backend-managed asset ID rather than an external path; later support clipboard media, temporary files and explicit import/copy into the internal document/asset repository. Private assets must follow RAM-only policy. No implicit copy or persistence.
+MUST keep file paths, storage references and asset IDs out of model-visible payloads unless explicitly needed and authorized.
+
+[transport]
+MUST initially read authorized original bytes at request construction and encode inline Base64 in provider-specific typed content parts; never persist Base64 in transcript/database or send local filesystem paths to remote inference servers.
+MUST provider adapters own serialization, supported formats and limits; for llama.cpp use supported image data URLs and native audio/video representations only where supported by the deployed build.
+MUST bound file sizes, aggregate request size (including Base64 expansion), memory and media processing; perform blocking file IO/encoding off UI thread. Validate final payload and do not log encoded media.
+MUST not allow model-generated URLs or file references to trigger media fetch/read; treat media contents as untrusted.
+DEFER remote URL media, provider file uploads, automatic conversion, clipboard import and large-file streaming upload protocols.
+
+[tests]
+MUST test unloaded/loaded transitions, missing/malformed metadata, stale refreshes, identity isolation, override precedence, effort rejection, and no discovery-triggered model swap.
+MUST test default-off unsafe tools, independent chat opt-in, model switching and backend dispatch enforcement.
+MUST test attachment menu changes, mixed content ordering, exact Base64 round-trip, missing/changed files, size limits, cancellation, private storage, and no path/payload leakage or original-file deletion.
+MUST follow existing test registration and test-entry-point maintenance rules.
