@@ -1,10 +1,9 @@
 # Context management
 
-Status — Smart is the only current implementation milestone. Keep the existing
-brain toggle and helper selection. Off uses ordinary full history. Do not
-implement other modes, a mode picker, workflow features or tiered memory here.
-The initial manager and selector are scaffolding. Adapt their contracts where
-needed. The Smart rules below override the old synchronous remember() path.
+Status — shared lifecycle for all five modes. Smart is the current feature
+milestone. Preserve all existing strategies and tests. Keep the brain toggle
+(FullHistory / Smart) and helper selection. No new picker, workflows or tiered
+memory in this milestone. Adapt the initial selector and manager as needed.
 
 [ownership]
 - Session owns the transcript, revision, accepted turn, execution and active
@@ -16,15 +15,19 @@ needed. The Smart rules below override the old synchronous remember() path.
   Build ContextTurn values from eligible selected completed history only.
   Never replay readable reasoning from earlier turns. Keep call/result pairs
   together. Apply source retention and provider restrictions to derived data.
-- Preview is local and side-effect free. Report pre-compaction usage and
-  NeedsCompaction honestly. Never send drafts to helpers. Smart prepare only reads committed state. It never calls a helper. Session cancels outstanding tasks on invalidation, checks
-  revision after awaits and before dispatch, and rejects stale results.
+- preview() and prepare() read committed state plus any uncovered eligible
+  turns according to the active policy. Neither starts maintenance, invokes
+  a helper nor mutates history. Count the actual draft locally on both paths.
+  If a sudden large draft or smaller model causes overflow, report it before
+  dispatch. Allow an explicit maintenance request against completed history
+  only, using the same policy, so recovery does not require another answer.
+  Never send drafts to helpers. Recheck revision after awaits and before use.
 - Inference owns token estimation, budget enforcement, destination checks,
   accounting and final validation. Count schemas, framing and reply reservation
   once. Set preserve_context. No implicit truncation, provider or mode fallback.
   Refuse if protected input cannot fit. Never edit history to make room.
 
-[strategy_roadmap_except_smart]
+[strategies]
 - FullHistory (default) includes all eligible history. Stop on overflow.
 - NoHistory uses only the optional root and one current instruction with
   explicitly supplied input. No tools, provider session, prior turns, summaries,
@@ -34,20 +37,15 @@ needed. The Smart rules below override the old synchronous remember() path.
   is independent. A workflow may opt out of creating any visible transcript.
 - Fifo retains the first eligible user message exactly once, even when removing
   its answer. Evict oldest completed turns until the newest suffix fits with
-  20 percent of the effective input allowance free, where possible.
+  40 percent of the effective input allowance free, where possible.
 - Compact summarizes the old prefix with the exact selected model, without a
   separate helper setting. Keep four completed recent turns and the active turn.
   Preserve decisions, constraints, identifiers, unresolved questions and source
   references. Insert a labeled user-role reference, never system instructions.
-- Smart follows [smart_after_answer] below.
-- For FIFO and Compact, pressure begins when the estimated next request exceeds the effective input
-  limit. The free-space target is soft. Never evict protected content for it.
-  Reuse a valid reduction across turns so evicted content does not oscillate.
-  Key cached reductions by conversation, exact source identities/revisions, mode,
-  model, helper, settings and applicable policy. Invalidate on affected edits,
-  deletion, branch changes, model changes and mode switches. Retain the transcript.
+- Smart uses a dedicated authorized helper per [smart_event_log] and
+  [smart_result]. Only Smart receives log access.
 
-[compact_only_future]
+[compact_only]
 - Implement context::Compactor through bounded stateless calls to common
   inference under parent authority, accounting, cancellation and deadline.
   No recursive delegation, tools or hidden additions to the main root.
@@ -58,24 +56,44 @@ needed. The Smart rules below override the old synchronous remember() path.
   Validate structured helper output against backend-assigned source IDs.
   The helper recommends relevance and tier, never credentials, scope or rights.
 
-[smart_after_answer]
+[shared_after_answer]
+- Add a backend-local IContextManager::afterAnswer coroutine or equivalent.
+  Session notifies only the selected strategy, never all five. Pass a stable
+  turn identity, revision, latest complete turn, budget snapshot and a lazy
+  authorized history view. Do not copy the full transcript on ordinary appends.
+  Deduplicate by branch and execution. The strategy owns the decision, not
+  Session, the UI or the inference provider.
+- FullHistory includes the new turn and never reduces. NoHistory carries
+  nothing into the next request, irrespective of transcript persistence.
+  Both return without any pressure checks or model calls.
+- FIFO, Compact and Smart first account for the new turn exactly once.
+  Below pressure keep the previous working prefix and append that turn.
+  On pressure FIFO advances an eviction boundary locally, Compact merges
+  its prior summary and newly displaced turns using the main model, and
+  Smart delegates to the specialized helper. Preserve each mode's pins.
+  Commit boundary and replacement together. Never re-add evicted originals
+  on the next append. A failed reduction must not lose the latest turn.
 - Trigger once immediately after finalizing each successful selected main answer,
   including a selected regeneration on its own branch. Publish the answer first.
   Never trigger on deltas, intermediate tool rounds, failed/cancelled answers,
-  replay, previews or helper output. Remove legacy pre-send summarization for Smart.
-- Run a cheap local check every time. Estimate the next main request from the
+  replay, previews or helper output. Remove legacy pre-send summarization.
+- For the three reducing modes check locally. Estimate the next main request from the
   committed working context plus uncovered turns, expanded root, tool schemas,
   framing and required continuation. Exclude unsent drafts. Use the effective
   input limit after reserving output once. Reuse per-turn estimates. Never
   serialize the full log, call a model or rewrite the prefix below pressure.
-- Initial policy constants: start at >=80% of usable input, aim for <=60%.
+- Default pressure rule for all three: <=20% free input triggers cleanup,
+  target >=40% free. Keep trigger and target distinct. Strategy-specific
+  local context signals (e.g. a large tool result or a pinned suffix) may
+  guide selection and whether useful work is possible. No model-based check.
   These are tunable in code, no settings UI required. The target is soft when
   pinned content dominates. Skip if no older eligible turns can be displaced.
   With unknown capacity leave state intact and report unavailable pressure data.
   After a partial reduction or failure above threshold, retry only after growth
   of 5% of input capacity, changed settings or a new crossing from below.
   At hard overflow allow one attempt per new completed revision. Never spin.
-- Run asynchronously with a registered, bounded helper execution. Arrange
+- For Compact and Smart run model work asynchronously under a registered,
+  bounded execution. FIFO never requires model work. Arrange
   authorization before retiring the parent or register independently under
   equivalent or narrower backend authority. Enforce cancellation, deadline,
   actual provider authorization, privacy, usage and attribution to the source
@@ -142,6 +160,11 @@ needed. The Smart rules below override the old synchronous remember() path.
   to disk or log raw helper input/output. Tiered memory is out of scope.
 
 [acceptance]
+- Test all five afterAnswer decisions with the same sequence of turns,
+  duplicate notifications, threshold boundaries and a sudden oversized draft.
+  Verify no history leakage, no FullHistory eviction, FIFO pins and no calls,
+  Compact uses the selected model, Smart uses its helper. Ensure preview
+  and prepare never start maintenance and no displaced turns reappear.
 - Test below/at threshold, target, soft target, cooldown and unknown limits.
   Verify zero full-log reads and zero helper calls for small chats. Test one
   job per final answer, no recursion, no pre-send summarizer, prompt reuse,

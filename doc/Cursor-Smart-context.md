@@ -1,17 +1,22 @@
-# Implement Smart context management only
+# Implement the shared post-answer hook and Smart context management
 
 Work in Gloriosus. Read agents.md and specs/context-management.ai first,
 then the applicable architecture, chat-input, prompts, assistants, tools,
-model capability and storage rules. The Smart sections define acceptance.
+model capability and storage rules. Follow shared and Smart acceptance criteria.
 Inspect the actual checkout. Treat the existing manager and tests as a
 starting point. Plan briefly, then implement and test in this task.
 
 Keep the existing brain toggle and helper selector. Replace the old
-pre-send summary path for Smart. Leave other modes and unrelated features
-alone. No five-mode menu, tiered memory, vector database or workflow work.
+pre-send summary path for Smart. Preserve the other strategies and tests. Implement
+the shared afterAnswer lifecycle for all five at the backend boundary.
+Dispatch once to the active manager. Full history retains the turn, No
+history carries nothing forward. FIFO, Compact and Smart append until
+pressure warrants reduction. FIFO evicts locally, Compact uses the main
+model, Smart uses its helper. Keep the decision outside Session. Test
+all five paths. Only Smart needs new feature integration in the desktop. No five-mode menu, tiered memory, vector database or workflow work.
 
 1. After each successful final main answer, publish it immediately and run
-   the local pressure check. Use 80% to trigger and 60% as the target, with
+   the selected policy hook. For reducing policies use the local check. Use 80% to trigger and 60% as the target, with
    the specified cooldown. Below pressure, do no helper inference or full
    log serialization. Measure the working context, not transcript length.
 2. Build a scoped read-only snapshot of the complete conversation event

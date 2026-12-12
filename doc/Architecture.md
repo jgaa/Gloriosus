@@ -358,7 +358,14 @@ original session summarizer. See the [integration contract](../specs/context-man
 | Compact | Ask the current model to summarize older turns under pressure. |
 | Smart | After a completed answer, check locally whether the next turn needs a smaller context. |
 
-The current milestone covers Smart alone, using the existing brain toggle.
+The session publishes a completed answer and calls the selected manager’s
+`afterAnswer()` once. Full history retains the turn and No history carries
+nothing forward. FIFO, Compact and Smart normally append just the latest turn.
+When free input falls to 20% or less they aim to restore 40% free. FIFO
+evicts locally and Compact uses the main model. Preview and send only read
+the committed selection and any uncovered turns.
+
+Smart uses the existing brain toggle in this milestone.
 At 80% of the input budget, a background helper aims to reduce occupancy to
 60%. Below the threshold the backend reuses the current history and appends
 new turns. The helper can inspect the authorized conversation log through
