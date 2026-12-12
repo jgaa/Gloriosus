@@ -22,10 +22,8 @@ RowLayout {
     readonly property bool autoContext: chat.chatSettings.automaticContext ?? false
     readonly property bool idle: !chat.commandPending && !chat.generating
     readonly property var groups: [
-        { bit: 4, name: qsTr("Calculator") },
-        { bit: 8, name: qsTr("Time and dates") },
-        { bit: 16, name: qsTr("Computation") },
-        { bit: 32, name: qsTr("MCP tools") }
+        { mask: 4 | 8 | 16, name: qsTr("Safe tools"), icon: "icons/tools.svg" },
+        { mask: 32, name: qsTr("MCP tools"), icon: "icons/mcp.svg" }
     ]
     readonly property var effort: state.effort ?? ({})
     readonly property bool offersEffort: (effort.schema?.enum?.length ?? 0) > 0
@@ -57,6 +55,7 @@ RowLayout {
     component ComposerButton: ToolButton {
         id: control
         property string help: Accessible.name
+        property bool tooltipHovered: hovered
         implicitWidth: Math.max(implicitContentWidth + leftPadding + rightPadding, 28 * tools.uiScale)
         implicitHeight: Math.max(implicitContentHeight + topPadding + bottomPadding, 28 * tools.uiScale)
         display: AbstractButton.IconOnly
@@ -65,7 +64,7 @@ RowLayout {
         icon.color: palette.buttonText
         RoundedToolTip {
             uiScale: tools.uiScale
-            visible: control.hovered || control.visualFocus
+            visible: control.tooltipHovered || control.visualFocus
             text: control.help
         }
     }
@@ -74,6 +73,7 @@ RowLayout {
         id: insertButton
         objectName: "chatInsert"
         text: "+"
+        display: AbstractButton.TextOnly
         Accessible.name: qsTr("Insert into draft")
         onClicked: insertMenu.popup(insertButton, 0, -insertMenu.implicitHeight)
         Menu {
@@ -150,17 +150,30 @@ RowLayout {
 
     Repeater {
         model: tools.groups
-        ComposerButton {
+        Item {
+            id: group
             required property var modelData
             visible: !tools.compact
-            text: ((tools.enabledTools & modelData.bit) ? "✓" : "○")
-            icon.source: modelData.bit === 32 ? "icons/mcp.svg" : "icons/tools.svg"
-            icon.width: 14 * tools.uiScale
-            icon.height: 14 * tools.uiScale
-            Accessible.name: modelData.name
-            help: (tools.enabledTools & modelData.bit) ? qsTr("%1 on").arg(modelData.name) : qsTr("%1 off").arg(modelData.name)
-            enabled: (tools.availableTools & modelData.bit) !== 0 && !tools.chat.commandPending
-            onClicked: tools.chat.setComposerTool(modelData.bit)
+            implicitWidth: button.implicitWidth
+            implicitHeight: button.implicitHeight
+
+            HoverHandler { id: groupHover }
+
+            ComposerButton {
+                id: button
+                anchors.fill: parent
+                icon.source: group.modelData.icon
+                icon.width: 14 * tools.uiScale
+                icon.height: 14 * tools.uiScale
+                checkable: true
+                checked: enabled && (tools.enabledTools & tools.availableTools & group.modelData.mask) !== 0
+                enabled: (tools.availableTools & group.modelData.mask) !== 0 && !tools.chat.commandPending
+                Accessible.name: group.modelData.name
+                tooltipHovered: groupHover.hovered
+                help: !enabled ? qsTr("%1 is unavailable").arg(group.modelData.name)
+                    : checked ? qsTr("%1 on").arg(group.modelData.name) : qsTr("%1 off").arg(group.modelData.name)
+                onClicked: tools.chat.setComposerTool(group.modelData.mask)
+            }
         }
     }
 
@@ -214,9 +227,9 @@ RowLayout {
                     required property var modelData
                     text: modelData.name
                     checkable: true
-                    checked: (tools.enabledTools & modelData.bit) !== 0
-                    enabled: (tools.availableTools & modelData.bit) !== 0 && !tools.chat.commandPending
-                    onTriggered: tools.chat.setComposerTool(modelData.bit)
+                    checked: enabled && (tools.enabledTools & tools.availableTools & modelData.mask) !== 0
+                    enabled: (tools.availableTools & modelData.mask) !== 0 && !tools.chat.commandPending
+                    onTriggered: tools.chat.setComposerTool(modelData.mask)
                 }
             }
             MenuItem {

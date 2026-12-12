@@ -566,12 +566,13 @@ void ChatModel::setComposerTool(int mask, int subset)
     if (shutting_down_ || command_pending_ || !selected_.isValid() || mask <= 0 ||
         (quint32(mask) & ~all_chat_tools) || subset < 0 || (quint32(subset) & ~web_tools))
         return;
+    const auto group = quint32(mask);
     const auto available = composer_.value("availableTools").toUInt();
-    if (!(available & quint32(mask)))
+    if (!(available & group))
         return;
     auto enabled = composer_.value("enabledTools").toUInt();
     auto web_subset = composer_.value("webSubset", web_tools).toUInt();
-    if (quint32(mask) == web_tools) {
+    if (group == web_tools) {
         if (subset)
             web_subset = quint32(subset) & available;
         const quint32 selected = web_subset & available;
@@ -582,7 +583,11 @@ void ChatModel::setComposerTool(int mask, int subset)
         if ((subset || !on) && web_subset)
             enabled |= web_subset;
     } else {
-        enabled ^= quint32(mask) & available;
+        const bool on = (enabled & available & group) != 0;
+        if (on)
+            enabled &= ~group;
+        else
+            enabled |= group;
     }
     command_task_ = run(updateTools(selected_, enabled, web_subset));
 }
