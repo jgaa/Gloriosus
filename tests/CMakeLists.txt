@@ -93,3 +93,8 @@ add_test(NAME assistants COMMAND assistant_test "${CMAKE_CURRENT_BINARY_DIR}/ass
 set_tests_properties(assistants PROPERTIES
     TIMEOUT 25
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+
+add_executable(context_selection_test context_selection_test.cpp)
+target_compile_features(context_selection_test PRIVATE cxx_std_20)
+target_include_directories(context_selection_test PRIVATE ../include)
+add_test(NAME context_selection COMMAND context_selection_test)

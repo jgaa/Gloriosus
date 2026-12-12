@@ -26,6 +26,7 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 
 - Read `specs/tools.ai` when implementing or reviewing tool contracts, registry, native/network/MCP tools, approvals or agent loop.
 - Read `specs/assistants.ai` when implementing or reviewing assistants, personalities, default bootstrap, chat association, assistant invocation or related UI. Follow its explicit layout and acceptance criteria.
+- Read `specs/context-management.ai` for context selection, compaction, memory tools and workflow isolation.
 - Read `specs/prompts.ai` when implementing or reviewing root prompts, macro expansion, chat prompt settings or context construction.
 
 - Read `specs/network-proxy.ai` for proxy settings, controlled HTTP routing and related tests. Implement this before expanding web tools.

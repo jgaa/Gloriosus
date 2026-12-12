@@ -1,4 +1,5 @@
 #include "inference_service.h"
+#include "token_estimate.h"
 #include "../models/inference_options.h"
 
 #include "accounting.h"
@@ -42,6 +43,8 @@ quint64 estimated_tokens(const QJsonValue &value)
     return (QJsonDocument(QJsonArray{value}).toJson(QJsonDocument::Compact).size() + 2) / 3;
 }
 
+} // namespace
+
 quint64 estimated_message_tokens(const Message &message)
 {
     quint64 tokens = 8; // Message framing and role.
@@ -68,6 +71,8 @@ quint64 estimated_message_tokens(const Message &message)
     }
     return tokens;
 }
+
+namespace {
 
 ContextUsage measure_context(const InferenceRequest &request, const InferenceTarget &target,
                              std::optional<quint64> chat_limit, bool explicit_output)
