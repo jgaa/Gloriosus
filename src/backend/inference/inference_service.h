@@ -8,6 +8,7 @@
 #include <memory>
 
 namespace gloriosus {
+class IModelService;
 namespace execution { class Registry; }
 
 namespace inference {
@@ -17,6 +18,6 @@ using CatalogAuthorization = std::function<bool(ExecutionId, InferenceId, const 
 /** @brief Backend-local gateway. Registry and accounting outlive all awaited invocations. */
 std::unique_ptr<IInferenceService> make_service(QString database_path, execution::Registry &registry,
                                                 Accounting &accounting, SessionLog session_log = {},
-                                                CatalogAuthorization catalog = {});
+                                                CatalogAuthorization catalog = {}, IModelService *models = nullptr);
 } // namespace inference
 } // namespace gloriosus

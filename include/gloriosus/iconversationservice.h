@@ -2,6 +2,7 @@
 
 #include "conversation.h"
 #include <QCoroTask>
+#include <QUrl>
 #include <stdexcept>
 #include <stop_token>
 
@@ -23,9 +24,14 @@ public:
      */
     virtual QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) = 0;
 
-    virtual QCoro::Task<ComposerState> composer(ConversationId, QString, std::optional<ModelId>)
+    virtual QCoro::Task<ComposerState> composer(ConversationId, QString, std::optional<ModelId>, std::vector<AttachmentContent> = {}, bool = false)
     {
         co_return ComposerState{};
+    }
+    /** @brief Authorize one file explicitly selected through a trusted application control. */
+    virtual QCoro::Task<AttachmentContent> authorizeAttachment(ConversationId, QUrl, Modality, std::optional<ModelId>)
+    {
+        throw std::invalid_argument{"Media attachments are unavailable."};
     }
     virtual QCoro::Task<void> setTools(ConversationId, quint32, quint32)
     {

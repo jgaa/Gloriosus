@@ -73,7 +73,7 @@ std::vector<ParameterDescriptor> composer_parameters(const ModelDescriptor &mode
                 continue;
             QJsonArray allowed;
             for (const auto &choice : parameter.schema.value("enum").toArray())
-                if (std::ranges::find(effort_names, choice.toString()) != effort_names.end() && !allowed.contains(choice))
+                if (choice.isString() && !choice.toString().isEmpty() && choice.toString().size() <= 64 && !allowed.contains(choice))
                     allowed.append(choice);
             if (allowed.isEmpty())
                 continue;
@@ -107,6 +107,8 @@ QJsonValue parameter_value(const InferenceOptions &values, const ParameterDescri
     if (!parameter.parameter)
         return values.extensions.value(parameter.key);
     if (parameter.parameter == Parameter::ReasoningEffort) {
+        if (values.reasoning && values.reasoning->provider_effort)
+            return *values.reasoning->provider_effort;
         if (values.reasoning && values.reasoning->effort)
             return QLatin1String(effort_names.at(std::size_t(*values.reasoning->effort)));
         return {};
@@ -127,16 +129,17 @@ void set_parameter(InferenceOptions &options, const ParameterDescriptor &paramet
         if (reset) {
             if (options.reasoning) {
                 options.reasoning->effort.reset();
+                options.reasoning->provider_effort.reset();
                 if (!options.reasoning->enabled && !options.reasoning->token_budget)
                     options.reasoning.reset();
             }
         } else {
-            const auto found = std::ranges::find(effort_names, value.toString());
-            if (found == effort_names.end() || !parameter.schema.value("enum").toArray().contains(value))
+            if (!value.isString() || !parameter.schema.value("enum").toArray().contains(value))
                 throw invalid();
             if (!options.reasoning)
                 options.reasoning.emplace();
-            options.reasoning->effort = static_cast<Effort>(found - effort_names.begin());
+            options.reasoning->effort.reset();
+            options.reasoning->provider_effort = value.toString();
         }
         return;
     }
@@ -191,7 +194,10 @@ void merge_options(InferenceOptions &current, const InferenceOptions &next)
         if (!current.reasoning)
             current.reasoning.emplace();
         apply(current.reasoning->enabled, next.reasoning->enabled);
-        apply(current.reasoning->effort, next.reasoning->effort);
+        if (next.reasoning->effort || next.reasoning->provider_effort) {
+            current.reasoning->effort = next.reasoning->effort;
+            current.reasoning->provider_effort = next.reasoning->provider_effort;
+        }
         apply(current.reasoning->token_budget, next.reasoning->token_budget);
     }
     for (auto it = next.extensions.begin(); it != next.extensions.end(); ++it)

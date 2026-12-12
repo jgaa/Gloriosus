@@ -25,6 +25,7 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(QString currentModel READ currentModel NOTIFY currentModelChanged FINAL)
     Q_PROPERTY(QVariantMap chatSettings READ chatSettings NOTIFY chatSettingsChanged FINAL)
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY draftChanged FINAL)
+    Q_PROPERTY(QVariantList draftAttachments READ draftAttachments NOTIFY draftAttachmentsChanged FINAL)
     Q_PROPERTY(bool generating READ generating NOTIFY executionChanged FINAL)
     Q_PROPERTY(bool stopping READ stopping NOTIFY executionChanged FINAL)
     Q_PROPERTY(bool commandPending READ commandPending NOTIFY commandPendingChanged FINAL)
@@ -48,6 +49,7 @@ public:
     QString currentModel() const;
     QVariantMap chatSettings() const { return chat_settings_; }
     QString draft() const;
+    QVariantList draftAttachments() const;
     void setDraft(const QString &text);
     bool generating() const;
     bool stopping() const;
@@ -77,6 +79,8 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void refreshComposer();
     Q_INVOKABLE void draftInsert(const QString &text);
+    Q_INVOKABLE void attachFile(const QString &chat, const QString &model, const QUrl &file, int modality);
+    Q_INVOKABLE void removeAttachment(int index);
     Q_INVOKABLE void insertTextFile(const QString &chat, const QUrl &file);
     Q_INVOKABLE void setComposerTool(int mask, int subset = 0);
     Q_INVOKABLE void setComposerParameter(const QString &name, const QVariant &value = {});
@@ -92,6 +96,7 @@ public:
 
 signals:
     void composerChanged();
+    void draftAttachmentsChanged();
     void notesChanged();
     void noteSaved(const QString &id);
     void noteDeleted(const QString &id);
@@ -142,6 +147,7 @@ private:
     QCoro::Task<void> refresh();
     QCoro::Task<void> updateComposer(quint64 revision, ConversationId id, QString draft);
     QCoro::Task<void> actOnAnswer(ConversationId id, MessageId answer, QString action, QVariant argument);
+    QCoro::Task<void> attach(ConversationId id, QUrl file, Modality type, ModelId model);
     QCoro::Task<void> insertFile(ConversationId id, QString path);
     QCoro::Task<void> exportFile(ConversationId id, MessageId answer, QUrl file, int format, bool thread);
     QCoro::Task<void> createNote(Note note, ConversationId origin, MessageId answer);
@@ -168,6 +174,7 @@ private:
     QVariantList models_;
     QHash<QString, ModelId> model_ids_;
     QHash<QUuid, QString> drafts_;
+    QHash<QUuid, std::vector<AttachmentContent>> draft_attachments_;
     ConversationId selected_;
     struct ExecutionState {
         ExecutionId id;

@@ -577,7 +577,9 @@ Pane {
                     objectName: "chatComposer"
                     Layout.fillWidth: true
                     visible: pane.chat.currentChat.length > 0
-                    Layout.minimumHeight: toolbar.implicitHeight + toolbar.implicitHeight + 23 * pane.uiScale
+                    Layout.minimumHeight: topPadding + bottomPadding + toolbar.implicitHeight
+                        + Math.ceil(promptMetrics.lineSpacing) + composerContents.spacing
+                        + (attachmentStrip.visible ? attachmentStrip.Layout.preferredHeight + composerContents.spacing : 0)
                     Layout.preferredHeight: Math.max(Layout.minimumHeight,
                         Math.min(conversationArea.maximumComposerHeight, pane.composerHeight * pane.uiScale))
                     padding: 5 * pane.uiScale
@@ -589,12 +591,19 @@ Pane {
                     }
 
                     ColumnLayout {
+                        id: composerContents
                         anchors.fill: parent
                         spacing: 2 * pane.uiScale
+
+                        FontMetrics {
+                            id: promptMetrics
+                            font: prompt.font
+                        }
 
                         ScrollView {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
+                            Layout.minimumHeight: 0
                             contentWidth: availableWidth
                             clip: true
 
@@ -628,6 +637,62 @@ Pane {
                                         event.accepted = true
                                         if (!event.isAutoRepeat && !pane.chat.generating && submit.enabled)
                                             pane.chat.send()
+                                    }
+                                }
+                            }
+                        }
+
+                        ScrollView {
+                            id: attachmentStrip
+                            objectName: "chatDraftAttachments"
+                            visible: pane.chat.draftAttachments.length > 0
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.preferredHeight: attachmentChips.implicitHeight
+                            contentWidth: attachmentChips.implicitWidth
+                            contentHeight: attachmentChips.implicitHeight
+                            ScrollBar.vertical.policy: ScrollBar.AlwaysOff
+                            ScrollBar.horizontal.policy: ScrollBar.AsNeeded
+                            clip: true
+
+                            Row {
+                                id: attachmentChips
+                                spacing: 4 * pane.uiScale
+
+                                Repeater {
+                                    model: pane.chat.draftAttachments
+
+                                    ToolButton {
+                                        id: chip
+                                        required property int index
+                                        required property string modelData
+                                        objectName: "chatRemoveDraftAttachment"
+                                        text: qsTr("%1  ×").arg(modelData)
+                                        width: Math.min(implicitWidth, 160 * pane.uiScale, attachmentStrip.availableWidth)
+                                        enabled: !pane.chat.commandPending
+                                        Accessible.name: qsTr("Remove attachment %1").arg(modelData)
+                                        onClicked: pane.chat.removeAttachment(index)
+                                        onActiveFocusChanged: {
+                                            if (activeFocus) {
+                                                const viewport = attachmentStrip.contentItem as Flickable
+                                                const end = x + width - attachmentStrip.availableWidth
+                                                viewport.contentX = Math.max(0, Math.min(x, Math.max(viewport.contentX, end)))
+                                            }
+                                        }
+
+                                        contentItem: Label {
+                                            text: chip.text
+                                            textFormat: Text.PlainText
+                                            elide: Text.ElideMiddle
+                                            verticalAlignment: Text.AlignVCenter
+                                        }
+
+                                        RoundedToolTip {
+                                            uiScale: pane.uiScale
+                                            visible: chip.hovered || chip.visualFocus
+                                            text: qsTr("Remove %1. The original file is used when sending and may change or disappear.")
+                                                .arg(chip.modelData)
+                                        }
                                     }
                                 }
                             }
@@ -739,7 +804,7 @@ Pane {
                                 enabled: !pane.chat.commandPending && (pane.chat.generating
                                     ? !pane.chat.stopping
                                     : pane.effectiveModelAvailable && pane.chat.currentChat.length > 0
-                                      && pane.chat.draft.trim().length > 0)
+                                      && (pane.chat.draft.trim().length > 0 || pane.chat.draftAttachments.length > 0))
                                 RoundedToolTip {
                                     uiScale: pane.uiScale
                                     visible: submit.hovered || submit.visualFocus

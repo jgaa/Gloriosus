@@ -768,6 +768,90 @@ void press_key(QQuickWindow &window, int key, Qt::KeyboardModifiers modifiers = 
     QCoreApplication::sendEvent(&window, &release);
 }
 
+QCoro::Task<void> check_attachment_composer(IModelService &models)
+{
+    ProviderConfig provider;
+    provider.type = QStringLiteral("openai-compatible");
+    provider.deployment = ProviderConfig::Deployment::LocalServer;
+    provider.name = QStringLiteral("Attachment fixture");
+    provider.endpoint = QUrl(QStringLiteral("http://127.0.0.1:8080"));
+    provider.discovery_enabled = false;
+    ModelDescriptor descriptor;
+    descriptor.id.model = QStringLiteral("Image input");
+    descriptor.operations.emplace_back().combinations.push_back({{Modality::Text}, {Modality::Image}, {Modality::Text}});
+    descriptor.metadata.insert("native_inputs", QJsonObject{{QString::number(int(Modality::Image)),
+        QJsonObject{{"source", "model list architecture"}, {"observed_at", 1}, {"supported", true}}}});
+    std::vector<ModelDescriptor> catalog{descriptor};
+    provider.id = co_await models.addProviderWithCatalog(provider, {}, std::move(catalog));
+
+    QTemporaryDir directory;
+    QFile file{directory.filePath("attachment.png")};
+    const auto png = QByteArray::fromHex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d"
+        "4944415408d763f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082");
+    expect(directory.isValid() && file.open(QIODevice::WriteOnly) && file.write(png) == png.size(),
+        "Could not create the composer attachment.");
+    file.close();
+
+    IEventSource source;
+    execution::Registry registry;
+    Inference inference{registry};
+    inference.hold = false;
+    auto service = chat::make_service(inference, registry, source, {}, {}, {}, {}, &models);
+    ChatModel chat{*service, models, source};
+    QQmlEngine engine;
+    QQuickWindow window;
+    Themes themes;
+    themes.apply(QStringLiteral("Coffee"), 1);
+    window.resize(390, 350);
+    QQmlComponent component{&engine};
+    component.loadFromModule("Gloriosus", "ChatPane");
+    std::unique_ptr<QQuickItem> pane{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+        {"chat", QVariant::fromValue(&chat)}, {"uiScale", 2.0}, {"width", window.width()}, {"height", window.height()}
+    }))};
+    std::exception_ptr failure;
+    try {
+        if (!pane)
+            throw std::runtime_error{component.errorString().toStdString()};
+        pane->setParentItem(window.contentItem());
+        window.show();
+        chat.newChat(true);
+        co_await until([&] { return chat.composer().value("attachmentTypes").toList().contains(int(Modality::Image)); });
+        auto *send = pane->findChild<QQuickItem *>("chatSendStop");
+        auto *strip = pane->findChild<QQuickItem *>("chatDraftAttachments");
+        expect(send && strip && !send->isEnabled() && !strip->isVisible(),
+            "An empty draft displayed attachments or enabled Send.");
+        const auto attach = [&] {
+            chat.attachFile(chat.currentChat(), chat.composer().value("model").toString(),
+                QUrl::fromLocalFile(file.fileName()), int(Modality::Image));
+        };
+        attach();
+        co_await until([&] { return strip->isVisible() && send->isEnabled() && !chat.commandPending(); });
+        auto *remove = find_item(*strip, QStringLiteral("chatRemoveDraftAttachment"));
+        expect(remove && remove->property("text").toString().contains("attachment.png") && send->isVisible() &&
+            strip->mapToItem(pane.get(), {0, strip->height()}).y() <= pane->height(),
+            "The narrow composer clipped the attachment row or omitted its remove control.");
+        QMetaObject::invokeMethod(remove, "clicked");
+        expect(!strip->isVisible() && !send->isEnabled() && QFile::exists(file.fileName()),
+            "Removing a draft attachment left Send enabled or removed the original.");
+        attach();
+        co_await until([&] { return send->isEnabled() && !chat.commandPending(); });
+        QMetaObject::invokeMethod(send, "clicked");
+        co_await until([&] { return inference.calls == 1 && !chat.commandPending() && !chat.generating(); });
+        const auto &parts = inference.last_request.messages.back().content;
+        expect(parts.size() == 1 && std::holds_alternative<AttachmentContent>(parts.front()) &&
+            chat.draft().isEmpty() && !strip->isVisible() && !send->isEnabled(),
+            "The regular Send button did not submit and clear an attachment-only draft.");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    co_await chat.shutdown();
+    co_await service->shutdown();
+    co_await models.removeProvider(provider.id);
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
 QCoro::Task<void> check_ui(chat::Service &service, IEventSource &events, IModelService &models, Inference &inference)
 {
     ProviderConfig draft;
@@ -1256,6 +1340,7 @@ int main(int argc, char **argv)
         const auto ui_service = chat::make_service(inference, registry, events,
             [] { return InferenceTimeouts{303s, 80s}; }, session_log, database_path);
         inference.fail = false;
+        QCoro::waitFor(check_attachment_composer(*models));
         QCoro::waitFor(check_ui(*ui_service, events, *models, inference));
         QCoro::waitFor(check_mcp_ui(database_path));
         QCoro::waitFor(check_restricted_export(*models));

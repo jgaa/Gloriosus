@@ -17,7 +17,7 @@ ExecutionId Registry::registerExecution(Policy policy)
         budget.inactivity > 1h || budget.attempts == 0 || budget.attempts > 256 ||
         budget.per_attempt_output_tokens == 0 || budget.per_attempt_output_tokens > 1'000'000 ||
         budget.output_tokens == 0 || budget.output_tokens > 1'000'000 ||
-        budget.request_bytes <= 0 || budget.request_bytes > 4 * 1024 * 1024 ||
+        budget.request_bytes <= 0 || budget.request_bytes > 8 * 1024 * 1024 ||
         budget.response_bytes <= 0 || budget.response_bytes > 16 * 1024 * 1024 ||
         budget.tool_calls > 64 || budget.tool_bytes < 0 || budget.tool_bytes > 4 * 1024 * 1024 ||
         budget.tool_duration <= 0ms || budget.tool_duration > 60s || policy.tools.size() > 32 ||

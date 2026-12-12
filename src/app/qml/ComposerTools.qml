@@ -16,13 +16,14 @@ RowLayout {
     readonly property var state: chat.composer
     readonly property int availableTools: state.availableTools ?? 0
     readonly property int enabledTools: state.enabledTools ?? 0
-    readonly property bool compact: false
+    readonly property bool compact: parent && parent.width < (offersEffort ? 330 : 250) * uiScale
     readonly property bool webOn: (enabledTools & availableTools & 3) !== 0
     readonly property int subset: webOn ? enabledTools & availableTools & 3 : (state.webSubset ?? 3) & availableTools
     readonly property bool autoContext: chat.chatSettings.automaticContext ?? false
     readonly property bool idle: !chat.commandPending && !chat.generating
     readonly property var groups: [
-        { mask: 4 | 8 | 16, name: qsTr("Safe tools"), icon: "icons/tools.svg" },
+        { mask: 4 | 8, name: qsTr("Safe tools"), icon: "icons/tools.svg" },
+        { mask: 16, name: qsTr("Code execution"), icon: "icons/terminal.svg" },
         { mask: 32, name: qsTr("MCP tools"), icon: "icons/mcp.svg" }
     ]
     readonly property var effort: state.effort ?? ({})
@@ -41,7 +42,7 @@ RowLayout {
 
     function effortLabel(value: string): string {
         switch (value) {
-        case "none": return qsTr("None")
+        case "none": return qsTr("Disable reasoning")
         case "minimal": return qsTr("Minimal")
         case "low": return qsTr("Low")
         case "medium": return qsTr("Medium")
@@ -75,10 +76,32 @@ RowLayout {
         text: "+"
         display: AbstractButton.TextOnly
         Accessible.name: qsTr("Insert into draft")
+        help: tools.state.attachmentError || Accessible.name
         onClicked: insertMenu.popup(insertButton, 0, -insertMenu.implicitHeight)
         Menu {
             id: insertMenu
+            objectName: "chatInsertMenu"
             title: qsTr("Insert")
+            Repeater {
+                model: (tools.state.attachmentTypes ?? []).map(type => ({
+                    type: type,
+                    label: type === 1 ? qsTr("Images…") : type === 3 ? qsTr("Videos…") : qsTr("Audio…"),
+                    filter: type === 1 ? qsTr("Images (*.png *.jpg *.jpeg *.gif *.bmp)")
+                        : type === 3 ? qsTr("Videos (*.mp4 *.webm)") : qsTr("Audio (*.wav *.mp3 *.flac)")
+                }))
+                MenuItem {
+                    required property var modelData
+                    text: modelData.label
+                    enabled: tools.idle
+                    onTriggered: {
+                        mediaFile.chatId = tools.chat.currentChat
+                        mediaFile.modelId = tools.state.model
+                        mediaFile.attachmentType = modelData.type
+                        mediaFile.nameFilters = [modelData.filter]
+                        mediaFile.open()
+                    }
+                }
+            }
             MenuItem {
                 text: qsTr("Paste text")
                 onTriggered: tools.pasteRequested()
@@ -124,7 +147,8 @@ RowLayout {
     }
     ComposerButton {
         id: webDisclosure
-        visible: false
+        visible: !tools.compact && (tools.availableTools & 3) === 3
+        display: AbstractButton.TextOnly
         text: "▾"
         Accessible.name: qsTr("Web access options")
         onClicked: webMenu.popup(webDisclosure, 0, -webMenu.implicitHeight)
@@ -181,6 +205,7 @@ RowLayout {
         id: overflow
         visible: tools.compact
         objectName: "chatComposerMore"
+        display: AbstractButton.TextOnly
         text: "⋯"
         Accessible.name: qsTr("More composer controls")
         onClicked: more.popup(overflow, 0, -more.implicitHeight)
@@ -246,6 +271,8 @@ RowLayout {
     ComposerButton {
         id: effortButton
         objectName: "chatEffort"
+        Layout.maximumWidth: 145 * tools.uiScale
+        display: AbstractButton.TextOnly
         visible: !tools.compact && tools.offersEffort
         text: qsTr("Effort: %1 ▾").arg(tools.effort.value ? tools.effortLabel(tools.effort.value)
             : tools.effort.inherited ? qsTr("%1 (default)").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Default"))
@@ -305,6 +332,15 @@ RowLayout {
         title: qsTr("Insert text file")
         nameFilters: [qsTr("Text and Markdown (*.txt *.md)"), qsTr("All files (*)")]
         onAccepted: tools.chat.insertTextFile(chatId, selectedFile)
+    }
+
+    FileDialog {
+        id: mediaFile
+        property string chatId
+        property string modelId
+        property int attachmentType
+        title: qsTr("Select an attachment")
+        onAccepted: tools.chat.attachFile(chatId, modelId, selectedFile, attachmentType)
     }
 
     Connections {

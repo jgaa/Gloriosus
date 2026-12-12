@@ -1,8 +1,11 @@
 #include "inference_service.h"
+#include "../media/attachments.h"
 #include "../models/inference_options.h"
 
 #include "accounting.h"
 #include "openai_compatible/openai_provider.h"
+#include "openai_compatible/model_discovery.h"
+#include <QCoroTimer>
 #include "../models/catalog_values.h"
 #include "../models/model_service.h"
 
@@ -48,6 +51,10 @@ quint64 estimated_message_tokens(const Message &message)
     for (const auto &part : message.content) {
         if (const auto *text = std::get_if<TextContent>(&part)) {
             tokens += estimated_tokens(text->text);
+        } else if (const auto *attachment = std::get_if<AttachmentContent>(&part)) {
+            // Patch counts or audio token rates depend on the deployment. Keep a
+            // local estimate without putting bytes on the network to count them.
+            tokens += 64 + quint64(attachment->size()) / 1024;
         } else if (const auto *reasoning = std::get_if<ReasoningContent>(&part)) {
             tokens += estimated_tokens(reasoning->text);
         } else if (const auto *call = std::get_if<ToolCallContent>(&part)) {
@@ -163,6 +170,24 @@ bool constrain_request(InferenceRequest &request, const InferenceTarget &target,
 {
     const auto &effective = target.model.effective;
     const auto &policy = lease.policy();
+    if (ExternalAttachments::present(request.messages)) {
+        if (policy.purpose != execution::Purpose::Chat || request.stateless_helper)
+            throw std::invalid_argument{"Only chat inference can send user-selected attachments."};
+        qsizetype remaining = policy.budget.request_bytes;
+        for (const auto &message : request.messages) {
+            for (const auto &part : message.content) {
+                const auto *attachment = std::get_if<AttachmentContent>(&part);
+                if (!attachment)
+                    continue;
+                ExternalAttachments::validateDestination(*attachment, target.provider);
+                if (message.role != Message::Role::User || !ExternalAttachments::supported(effective, attachment->type()))
+                    throw std::invalid_argument{"This model does not support one of the selected attachments. Select a compatible model or remove the attachment."};
+                remaining -= ((attachment->size() + 2) / 3) * 4 + 128;
+                if (remaining < 0)
+                    throw std::invalid_argument{"The attachments exceed the inference request size limit."};
+            }
+        }
+    }
     InferenceOptions merged;
     const auto model_defaults = request.model_defaults.value_or(std::array{
         effective.defaults, target.provider.defaults, target.model.config.defaults});
@@ -192,16 +217,30 @@ bool constrain_request(InferenceRequest &request, const InferenceTarget &target,
     const bool output_configured = merged.max_output_tokens.has_value();
     merged.max_output_tokens = std::min(output_limit, merged.max_output_tokens.value_or(output_limit));
 
-    if (request.preserve_context && merged.reasoning && merged.reasoning->effort) {
-        const auto settings = catalog::composer_parameters(effective);
-        if (!std::ranges::any_of(settings, [&](const auto &parameter) {
-                return parameter.parameter == InferenceParameter::ReasoningEffort &&
-                    parameter.schema.value("enum").toArray().contains(catalog::parameter_value(merged, parameter));
-            })) {
-            merged.reasoning->effort.reset();
-            if (!merged.reasoning->enabled && !merged.reasoning->token_budget)
-                merged.reasoning.reset();
-        }
+    if (merged.reasoning && (merged.reasoning->effort || merged.reasoning->provider_effort)) {
+        const auto validate_effort = [&](const ModelDescriptor &model, bool require_advertised) {
+            bool advertised = false;
+            for (const auto &operation : model.operations) {
+                if (operation.operation != request.operation)
+                    continue;
+                for (const auto &parameter : operation.parameters) {
+                    if (parameter.parameter != InferenceParameter::ReasoningEffort)
+                        continue;
+                    advertised = true;
+                    const auto value = catalog::parameter_value(merged, parameter);
+                    if (parameter.support == Support::Unsupported ||
+                        parameter.schema.value("rejected").toArray().contains(value) ||
+                        (parameter.schema.value("enum").isArray() &&
+                            !parameter.schema.value("enum").toArray().contains(value)))
+                        throw std::invalid_argument{"The model does not accept this reasoning effort. Select Default or a supported effort."};
+                }
+            }
+            if (require_advertised && !advertised)
+                throw std::invalid_argument{"This model does not advertise reasoning effort. Select Default."};
+        };
+        validate_effort(effective, request.preserve_context);
+        if (target.model.discovered)
+            validate_effort(*target.model.discovered, false);
     }
 
     using Feature = OperationDescriptor::Feature;
@@ -302,9 +341,9 @@ private:
 class Service final : public IInferenceService {
 public:
     Service(QString database_path, execution::Registry &registry, Accounting &accounting, SessionLog session_log,
-            CatalogAuthorization catalog)
+            CatalogAuthorization catalog, IModelService *models)
         : database_path_{std::move(database_path)}, registry_{registry}, accounting_{accounting},
-          session_log_{std::move(session_log)}, catalog_{std::move(catalog)} {}
+          session_log_{std::move(session_log)}, catalog_{std::move(catalog)}, models_{models} {}
 
     QCoro::Task<std::optional<std::array<InferenceOptions, 3>>> snapshotDefaults(ModelId model) override
     {
@@ -315,7 +354,13 @@ public:
     QCoro::Task<ContextUsage> previewContext(InferenceRequest request, ExecutionContext context) override
     {
         auto lease = registry_.acquire(context.id, request.model);
-        const auto target = co_await load_inference_target(database_path_, request.model, false);
+        auto target = co_await load_inference_target(database_path_, request.model, false);
+        if (models_ && lease.policy().storage != StoragePolicy::Persistent && ExternalAttachments::present(request.messages)) {
+            const auto observed = co_await models_->refreshCapabilities(request.model, lease.policy().storage,
+                false, context.cancellation);
+            if (observed)
+                target.model = catalog::resolve_model(std::move(target.model.config), observed);
+        }
         const bool output_configured = constrain_request(request, target, lease);
         co_return measure_context(request, target, lease.policy().chat_context_tokens, output_configured);
     }
@@ -357,9 +402,61 @@ public:
 
         // Resolve current settings once per actual request, including the
         // destination's classification and credentials. No caller-supplied URL.
-        auto target = co_await load_inference_target(database_path_, request.model);
+        const auto model = request.model;
+        std::optional<ModelDescriptor> observed;
+        if (models_)
+            observed = co_await models_->refreshCapabilities(model, policy.storage, false, linked.get_token());
+        auto target = co_await load_inference_target(database_path_, model);
+        if (observed && policy.storage != StoragePolicy::Persistent)
+            target.model = catalog::resolve_model(std::move(target.model.config), observed);
         if (stopped())
             throw std::runtime_error{"Inference was interrupted before dispatch."};
+        const bool media = ExternalAttachments::present(request.messages);
+        const auto asks_effort = [](const InferenceOptions &options) {
+            return options.reasoning && (options.reasoning->effort || options.reasoning->provider_effort);
+        };
+        const bool explicit_feature = media || asks_effort(request.options) ||
+            (!request.stateless_helper && asks_effort(policy.conversation_defaults));
+        const auto &deployment = target.model.discovered;
+        if (models_ && explicit_feature && deployment && deployment->metadata.value("llama_cpp").toBool()) {
+            using State = ModelDescriptor::LoadState;
+            const auto prior_state = deployment->loadState;
+            if (prior_state == State::Unloaded || prior_state == State::Loading) {
+                for (const auto &message : request.messages)
+                    for (const auto &part : message.content)
+                        if (const auto *attachment = std::get_if<AttachmentContent>(&part))
+                            ExternalAttachments::validateDestination(*attachment, target.provider);
+                if (prior_state == State::Unloaded)
+                    co_await openai::load_for_inference(target.provider, target.secret, model, linked.get_token());
+                const auto load_deadline = Clock::now() + std::chrono::seconds{12};
+                while (!stopped() && Clock::now() < load_deadline) {
+                    const auto refreshed = co_await models_->refreshCapabilities(model, policy.storage, true, linked.get_token());
+                    if (refreshed && refreshed->loadState == State::Loaded &&
+                        !refreshed->metadata.value("props_provisional").toBool() &&
+                        refreshed->metadata.contains("props_observed_at")) {
+                        auto current = co_await load_inference_target(database_path_, model);
+                        if (current.provider.endpoint != target.provider.endpoint ||
+                            current.provider.options != target.provider.options || current.secret != target.secret)
+                            throw std::runtime_error{"Provider settings changed while the model was loading."};
+                        current.model = catalog::resolve_model(std::move(current.model.config), refreshed);
+                        target = std::move(current);
+                        break;
+                    }
+                    if (refreshed && refreshed->loadState == State::Failed)
+                        throw std::runtime_error{"The inference provider failed to load the selected model."};
+                    co_await QCoro::sleepFor(Milliseconds{250});
+                }
+                if (stopped() || target.model.effective.loadState != State::Loaded)
+                    throw std::runtime_error{"The selected model's capabilities could not be validated after loading."};
+            }
+        }
+        if (media && models_) {
+            for (const auto &message : request.messages)
+                for (const auto &part : message.content)
+                    if (const auto *attachment = std::get_if<AttachmentContent>(&part);
+                        attachment && !ExternalAttachments::verified(target.model.effective, attachment->type()))
+                        throw std::invalid_argument{"The provider's current support for an attachment could not be verified. Select a compatible model or remove the attachment."};
+        }
         if (!request.tools.empty() && (!catalog_ || !catalog_(context.id, id, request.tools)))
             throw std::invalid_argument{"Inference tools do not match the authorized invocation catalog."};
         const bool tool_content = std::ranges::any_of(request.messages, [](const auto &message) {
@@ -402,6 +499,7 @@ public:
                 if (const auto *result = std::get_if<ToolResultContent>(&part))
                     output_policy.restrictWith(result->policy);
         const bool content_logging = output_policy.retention == ContentRetention::PersistentAllowed;
+        const bool log_request = content_logging && !media;
         const SessionLog no_content_log;
         Attempt attempt{id, policy.interaction.value_or(context.id), request.model,
             request.stateless_helper ? execution::Purpose::Helper : policy.purpose,
@@ -417,7 +515,7 @@ public:
                 sink.start();
                 LFLOG_DEBUG << "Dispatching inference " << log_id
                             << " with " << output_tokens << " reserved output tokens";
-                if (content_logging && session_log_.tracePrivateData())
+                if (log_request && session_log_.tracePrivateData())
                     session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),
                                        QString::fromUtf8(body));
             }};
@@ -445,6 +543,13 @@ public:
                     std::make_exception_ptr(std::runtime_error{"Inference with restricted content failed."});
             }
         }
+        if (models_ && sink.started() && !stopped()) {
+            try {
+                co_await models_->refreshCapabilities(model, policy.storage, true, linked.get_token());
+            } catch (const std::exception &) {
+                // Inference already completed. Metadata failures do not change its outcome.
+            }
+        }
         timer.stop();
 
         if (sink.started()) {
@@ -464,14 +569,15 @@ private:
     Accounting &accounting_;
     SessionLog session_log_;
     CatalogAuthorization catalog_;
+    IModelService *models_;
 };
 
 } // namespace
 
 std::unique_ptr<IInferenceService> make_service(QString database_path, execution::Registry &registry,
-                                                Accounting &accounting, SessionLog session_log, CatalogAuthorization catalog)
+                                                Accounting &accounting, SessionLog session_log, CatalogAuthorization catalog, IModelService *models)
 {
-    return std::make_unique<Service>(std::move(database_path), registry, accounting, std::move(session_log), std::move(catalog));
+    return std::make_unique<Service>(std::move(database_path), registry, accounting, std::move(session_log), std::move(catalog), models);
 }
 
 } // namespace gloriosus::inference

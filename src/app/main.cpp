@@ -339,7 +339,7 @@ int main(int argc, char **argv)
     const auto inference = gloriosus::inference::make_service(database_path, executions, accounting, session_log,
         [&tools](auto execution, auto invocation, const auto &definitions) {
             return tools.matches(execution, invocation, definitions);
-        });
+        }, model_service.get());
     const auto profile_timeouts = [&settings] {
         using namespace gloriosus;
         const auto read_timeout = [&settings](const char *key, std::chrono::seconds fallback,

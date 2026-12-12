@@ -73,6 +73,15 @@ public:
      */
     virtual QCoro::Task<void> removeModelConfig(ModelId id) = 0;
 
+    /** @brief Refresh stale passive metadata for the exact deployment.
+     *  Private observations may only be retained in memory.
+     */
+    virtual QCoro::Task<std::optional<ModelDescriptor>> refreshCapabilities(
+        ModelId, StoragePolicy, bool = false, std::stop_token = {})
+    {
+        co_return std::nullopt;
+    }
+
     /** @brief Await discovery and an atomic catalog update for one configured instance.
      *  Publish catalog/status events and a terminal execution outcome.
      *  Reject disabled or unsupported discovery before assigning an execution ID.

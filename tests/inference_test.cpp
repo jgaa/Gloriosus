@@ -537,6 +537,7 @@ QCoro::Task<void> check_composer(QString path)
     provider.deployment = ProviderConfig::Deployment::LocalServer;
     provider.name = QStringLiteral("Composer fixture");
     provider.endpoint = server.endpoint();
+    provider.discovery_enabled = false;
     provider.defaults.temperature = 0.3;
     config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
     auto unsupported = config;
@@ -647,7 +648,8 @@ QCoro::Task<void> check_composer(QString path)
 }
 
 QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
-                                   StoragePolicy chat_storage = StoragePolicy::Persistent, Outcome terminal = Outcome::Completed)
+                                   StoragePolicy chat_storage = StoragePolicy::Persistent, Outcome terminal = Outcome::Completed,
+                                   bool revoke_before_approval = false)
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize the agent fixture database.");
     Fixture server;
@@ -663,6 +665,7 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
     provider.deployment = ProviderConfig::Deployment::LocalServer;
     provider.name = QStringLiteral("Agent fixture");
     provider.endpoint = server.endpoint();
+    provider.discovery_enabled = false;
     config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
 
     execution::Registry registry;
@@ -691,6 +694,19 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
     options.storage = chat_storage;
     options.context_tokens = 4096;
     const auto id = co_await chat->create(options);
+    expect((co_await chat->get(id)).summary.options.enabled_tools == safe_chat_tools,
+        "A new chat inherited unsafe tool permissions.");
+    const auto independent = co_await chat->create({.title = "Independent tool permissions", .storage = chat_storage});
+    if (restricted)
+        co_await chat->setTools(id, safe_chat_tools | WebSearch, WebSearch);
+    auto independent_options = (co_await chat->get(independent)).summary.options;
+    independent_options.enabled_tools = all_chat_tools;
+    independent_options.model = config.id;
+    co_await chat->update(independent, independent_options);
+    expect((co_await chat->get(independent)).summary.options.enabled_tools == safe_chat_tools,
+        "An opt-in leaked into another chat or a model selection widened its permissions.");
+    co_await chat->remove(independent);
+
     options.prompt_mode = PromptMode::Extend;
     options.root_prompt = QStringLiteral("Use the configured calculation tool.");
     const auto preview = co_await chat->preview(id, options);
@@ -755,8 +771,12 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
         for (int attempt = 0; attempt < 100; ++attempt) {
             if (restricted && server.requests == 1) {
                 const auto pending = co_await approvals.pending(execution);
-                if (!pending.empty())
-                    co_await approvals.resolve(pending.front().id, ApprovalDecision::Once, ApprovalScope::Specific);
+                if (!pending.empty()) {
+                    if (revoke_before_approval)
+                        co_await chat->setTools(id, safe_chat_tools, WebSearch);
+                    else
+                        co_await approvals.resolve(pending.front().id, ApprovalDecision::Once, ApprovalScope::Specific);
+                }
             }
             if (terminal == Outcome::Cancelled && server.requests == 2 && !cancelled) {
                 co_await chat->cancel(execution);
@@ -772,6 +792,13 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
     };
     co_await run_turn(QStringLiteral("What is 2 + 3?"));
     co_await chat->shutdown();
+    if (revoke_before_approval) {
+        const auto snapshot = co_await chat->get(id);
+        expect(snapshot.executions.back().outcome == Outcome::Cancelled && fixture->calls == 0 &&
+            snapshot.summary.options.enabled_tools == safe_chat_tools && server.requests == 1,
+            "Disabling a tool allowed the pending invocation to dispatch.");
+        co_return;
+    }
     expect(correct_followup && server.requests == 2, "The agent did not complete the first tool round over Chat Completions.");
     if (restricted) {
         const auto check_result = [&] (const Conversation &snapshot) {
@@ -834,6 +861,8 @@ int main(int argc, char **argv)
             QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("restricted-%1.sqlite3").arg(int(storage))), true, storage));
         QCoro::waitFor(check_agent_chat(directory.filePath("failed.sqlite3"), true, StoragePolicy::Persistent, Outcome::Failed));
         QCoro::waitFor(check_agent_chat(directory.filePath("cancelled.sqlite3"), true, StoragePolicy::Persistent, Outcome::Cancelled));
+        QCoro::waitFor(check_agent_chat(directory.filePath("revoked.sqlite3"), true, StoragePolicy::Persistent,
+            Outcome::Cancelled, true));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

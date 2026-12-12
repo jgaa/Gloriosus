@@ -300,6 +300,14 @@ QString ChatModel::currentModel() const
 
 QString ChatModel::draft() const { return drafts_.value(selected_.value); }
 
+QVariantList ChatModel::draftAttachments() const
+{
+    QVariantList values;
+    for (const auto &attachment : draft_attachments_.value(selected_.value))
+        values.append(attachment.filename());
+    return values;
+}
+
 void ChatModel::setDraft(const QString &text)
 {
     if (!selected_.isValid() || draft() == text)
@@ -433,7 +441,8 @@ QCoro::Task<void> ChatModel::preview(ConversationId id, PromptMode mode, QString
 
 void ChatModel::send()
 {
-    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() && !draft().trimmed().isEmpty())
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
+        (!draft().trimmed().isEmpty() || draft_attachments_.contains(selected_.value)))
         command_task_ = run(submit(selected_, draft()));
 }
 
@@ -480,7 +489,10 @@ QCoro::Task<void> ChatModel::updateComposer(quint64 revision, ConversationId id,
         co_return;
     QVariantMap result;
     try {
-        const auto state = co_await conversations_.composer(id, std::move(draft), fallbackModel());
+        const auto state = co_await conversations_.composer(id, std::move(draft), fallbackModel(), draft_attachments_.value(id.value));
+        QVariantList attachment_types;
+        for (const auto type : state.attachment_types)
+            attachment_types.append(int(type));
         QVariantList parameters;
         QVariantMap effort;
         for (const auto &parameter : state.parameters) {
@@ -507,6 +519,7 @@ QCoro::Task<void> ChatModel::updateComposer(quint64 revision, ConversationId id,
         result = {{"model", state.model ? key(*state.model) : QString{}},
             {"label", state.model ? modelLabel(*state.model) : QString{}},
             {"parameters", parameters}, {"effort", effort}, {"enabledTools", state.enabled_tools},
+            {"attachmentTypes", attachment_types}, {"attachmentError", state.attachment_error},
             {"availableTools", state.available_tools}, {"webSubset", state.web_subset},
             {"managingContext", state.managing_context}, {"contextError", state.context_error},
             {"occupied", format(usage.occupied)}, {"capacity", format(usage.capacity)}, {"free", format(usage.free())},
@@ -531,6 +544,38 @@ void ChatModel::draftInsert(const QString &text)
         updated.append(text);
         setDraft(updated);
     }
+}
+
+void ChatModel::attachFile(const QString &chat, const QString &model, const QUrl &file, int modality)
+{
+    const auto selected_model = model_ids_.constFind(model);
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
+        chat == currentChat() && model == composer_.value("model").toString() && selected_model != model_ids_.cend())
+        command_task_ = run(attach(selected_, file, Modality(modality), *selected_model));
+}
+
+QCoro::Task<void> ChatModel::attach(ConversationId id, QUrl file, Modality type, ModelId model)
+{
+    if (draft_attachments_.value(id.value).size() >= 8)
+        throw std::invalid_argument{"Attach up to eight files per message."};
+    auto attachment = co_await conversations_.authorizeAttachment(id, std::move(file), type, model);
+    draft_attachments_[id.value].push_back(std::move(attachment));
+    if (id == selected_) {
+        emit draftAttachmentsChanged();
+        refreshComposer();
+    }
+}
+
+void ChatModel::removeAttachment(int index)
+{
+    auto found = draft_attachments_.find(selected_.value);
+    if (command_pending_ || found == draft_attachments_.end() || index < 0 || index >= std::ssize(*found))
+        return;
+    found->erase(found->begin() + index);
+    if (found->empty())
+        draft_attachments_.erase(found);
+    emit draftAttachmentsChanged();
+    refreshComposer();
 }
 
 void ChatModel::insertTextFile(const QString &chat, const QUrl &file)
@@ -847,6 +892,7 @@ QCoro::Task<void> ChatModel::remove(ConversationId id)
 {
     co_await conversations_.remove(id);
     drafts_.remove(id.value);
+    draft_attachments_.remove(id.value);
     if (selected_ == id)
         setChat({});
 }
@@ -900,19 +946,40 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
 QCoro::Task<void> ChatModel::updateModel(ConversationId id, std::optional<ModelId> model)
 {
     auto snapshot = co_await conversations_.get(id);
+    const bool has_attachments = draft_attachments_.contains(id.value) ||
+        std::ranges::any_of(snapshot.messages, [](const auto &message) {
+            return std::ranges::any_of(message.content, [](const auto &part) {
+                return std::holds_alternative<AttachmentContent>(part);
+            });
+        });
     auto options = std::move(snapshot.summary.options);
     options.model = model;
     co_await conversations_.update(id, std::move(options), !model);
-    if (id == selected_)
+    if (id == selected_) {
         show(co_await conversations_.get(id));
+        if (id == selected_ && has_attachments) {
+            const auto checked = co_await conversations_.composer(id, draft(), fallbackModel(),
+                draft_attachments_.value(id.value), true);
+            if (id == selected_ && !checked.attachment_error.isEmpty())
+                setError(checked.attachment_error);
+        }
+    }
 }
 
 QCoro::Task<void> ChatModel::submit(ConversationId id, QString text)
 {
-    SubmitMessage message{{TextContent{text}}, {}, {}, {}};
+    SubmitMessage message{{}, {}, {}, {}};
+    if (!text.isEmpty())
+        message.content.emplace_back(TextContent{text});
+    for (const auto &attachment : draft_attachments_.value(id.value))
+        message.content.emplace_back(attachment);
     if (const auto fallback = model_ids_.constFind(last_used_model_); fallback != model_ids_.cend())
         message.fallback_model = *fallback;
     co_await conversations_.submit(id, std::move(message));
+    if (draft_attachments_.remove(id.value) && id == selected_) {
+        emit draftAttachmentsChanged();
+        refreshComposer();
+    }
     auto snapshot = co_await conversations_.get(id);
     if (snapshot.summary.last_model) {
         last_used_model_ = key(*snapshot.summary.last_model);
@@ -1065,6 +1132,7 @@ void ChatModel::setChat(ConversationId id)
     endResetModel();
     setError({});
     emit currentChatChanged();
+    emit draftAttachmentsChanged();
     emit currentModelChanged();
     emit draftChanged();
     emit executionChanged();
@@ -1094,6 +1162,8 @@ void ChatModel::show(Conversation snapshot)
         for (const auto &part : message.content) {
             if (const auto *answer = std::get_if<TextContent>(&part))
                 row.answer += answer->text;
+            else if (const auto *attachment = std::get_if<AttachmentContent>(&part))
+                row.answer += QStringLiteral("\n%1\n").arg(tr("Attachment: %1").arg(attachment->filename().simplified()));
             else if (const auto *reasoning = std::get_if<ReasoningContent>(&part))
                 row.reasoning += reasoning->text;
         }

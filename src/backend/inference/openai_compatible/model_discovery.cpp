@@ -7,9 +7,11 @@
 #include <QCoreApplication>
 #include <QCoroNetworkReply>
 #include <QCryptographicHash>
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QSet>
 #include <QTimer>
@@ -110,20 +112,34 @@ void read_parameters(OperationDescriptor &operation, const QJsonArray &supported
             QCoreApplication::translate("ChatParameters", spec.help), schema,
             value.isDouble() || value.isBool() ? std::optional{value} : std::nullopt, spec.parameter, Support::Supported});
     }
-    const auto choices = constraints.value("reasoning_effort").toObject().value("enum").toArray();
-    if (!choices.isEmpty() && std::ranges::find(operation.parameters, QStringLiteral("reasoning_effort"),
-             &ParameterDescriptor::key) == operation.parameters.end()) {
+    const auto effort = constraints.value("reasoning_effort").toObject();
+    const auto choices = effort.value("enum").toArray();
+    const auto rejected = effort.value("rejected").toArray();
+    if ((!choices.isEmpty() || !rejected.isEmpty() || effort.value("enum").isArray()) &&
+        std::ranges::find(operation.parameters, QStringLiteral("reasoning_effort"),
+            &ParameterDescriptor::key) == operation.parameters.end()) {
         QJsonArray supported_choices;
+        QJsonArray rejected_choices;
+        const auto append_choice = [](QJsonArray &values, const QJsonValue &candidate) {
+            const auto value = display_text(candidate, 64);
+            if (!value.isEmpty() && value == candidate.toString() && !values.contains(candidate) && values.size() < 64)
+                values.append(candidate);
+        };
+        for (const auto &choice : rejected)
+            append_choice(rejected_choices, choice);
         for (const auto &choice : choices)
-            if (choice.isString() && choice.toString().size() <= 16 && !supported_choices.contains(choice))
-                supported_choices.append(choice);
-        if (supported_choices.isEmpty())
-            return;
+            if (!rejected_choices.contains(choice))
+                append_choice(supported_choices, choice);
+        QJsonObject schema{{"type", "string"}, {"rejected", rejected_choices}};
+        if (effort.value("enum").isArray())
+            schema.insert("enum", supported_choices);
         const auto value = defaults.value("reasoning_effort");
-        operation.parameters.push_back({QStringLiteral("reasoning_effort"), QCoreApplication::translate("ChatParameters", "Reasoning effort"),
-            {}, QJsonObject{{"type", "string"}, {"enum", supported_choices}},
-            supported_choices.contains(value) ? std::optional{value} : std::nullopt, Parameter::ReasoningEffort, Support::Supported});
+        operation.parameters.push_back({QStringLiteral("reasoning_effort"),
+            QCoreApplication::translate("ChatParameters", "Reasoning effort"), {}, schema,
+            supported_choices.contains(value) ? std::optional{value} : std::nullopt, Parameter::ReasoningEffort,
+            supported_choices.isEmpty() ? Support::Unknown : Support::Supported});
     }
+
 }
 
 void read_capabilities(ModelDescriptor &model, const QJsonObject &item)
@@ -181,6 +197,7 @@ ModelDescriptor read_model(const QJsonObject &item)
     const auto listed_context = positive_integer(item.value(QStringLiteral("context_length")));
     const auto runtime_context = positive_integer(meta.value(QStringLiteral("n_ctx")));
     if (is_llama(item)) {
+        model.metadata.insert("llama_cpp", true);
         // The router's context_length is GGUF training metadata, even on a loaded row.
         model.contextTokens = runtime_context;
         const auto trained = positive_integer(meta.value(QStringLiteral("n_ctx_train")));
@@ -202,8 +219,11 @@ ModelDescriptor read_model(const QJsonObject &item)
         model.loadState = State::Loaded;
     else if (state == QStringLiteral("loading"))
         model.loadState = State::Loading;
-    else if (state == QStringLiteral("unloaded") || state == QStringLiteral("sleeping"))
+    else if (state == QStringLiteral("unloaded") || state == QStringLiteral("sleeping")) {
         model.loadState = State::Unloaded;
+        if (state == QStringLiteral("sleeping"))
+            model.metadata.insert("sleeping", true);
+    }
 
     const auto defaults = item.value(QStringLiteral("default_parameters")).toObject();
     const auto temperature = defaults.value(QStringLiteral("temperature")).toDouble(-1);
@@ -216,6 +236,20 @@ ModelDescriptor read_model(const QJsonObject &item)
     if (!model.defaults.max_output_tokens)
         model.defaults.max_output_tokens = positive_integer(defaults.value(QStringLiteral("max_tokens")));
     read_capabilities(model, item);
+    const auto listed_at = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
+    model.metadata.insert("listed_at", listed_at);
+    if (!is_llama(item) || model.loadState == State::Loaded) {
+        const auto architecture = item.value("architecture").toObject();
+        const auto input = modalities(architecture.value("input_modalities"));
+        QJsonObject reported;
+        for (const auto type : {Modality::Image, Modality::Audio, Modality::Video}) {
+            if ((type == Modality::Image || is_llama(item)) && std::ranges::find(input, type) != input.end())
+                reported.insert(QString::number(int(type)), QJsonObject{
+                    {"source", "model list architecture"}, {"observed_at", listed_at}, {"supported", true}});
+        }
+        if (!reported.isEmpty())
+            model.metadata.insert("native_inputs", reported);
+    }
     return model;
 }
 
@@ -361,32 +395,68 @@ void apply_llama_props(ModelDescriptor &model, const QJsonObject &props)
     }
 
     const auto capabilities = props.value(QStringLiteral("chat_template_caps")).toObject();
+    const auto observed_at = QDateTime::currentDateTimeUtc().toMSecsSinceEpoch();
+    model.metadata.insert("props_observed_at", observed_at);
+    if (model.operations.empty())
+        model.operations.emplace_back();
+    auto &operation = model.operations.front();
     const auto tools = capabilities.value(QStringLiteral("supports_tools"));
     const auto calls = capabilities.value(QStringLiteral("supports_tool_calls"));
-    const bool unsupported = (tools.isBool() && !tools.toBool()) || (calls.isBool() && !calls.toBool());
-    if (unsupported || (tools.toBool() && calls.toBool())) {
-        if (model.operations.empty())
-            model.operations.emplace_back();
-        auto &features = model.operations.front().features;
-        const auto current = std::ranges::find(features, Feature::ToolCalling, &OperationDescriptor::FeatureSupport::feature);
-        if (current == features.end())
-            features.push_back({Feature::ToolCalling, unsupported ? Support::Unsupported : Support::Supported});
+    const bool incompatible = (tools.isBool() && !tools.toBool()) || (calls.isBool() && !calls.toBool());
+    if (incompatible || (tools.toBool() && calls.toBool())) {
+        const auto support = incompatible ? Support::Unsupported : Support::Supported;
+        const auto current = std::ranges::find(operation.features, Feature::ToolCalling, &OperationDescriptor::FeatureSupport::feature);
+        if (current == operation.features.end())
+            operation.features.push_back({Feature::ToolCalling, support});
+        else if (incompatible)
+            current->support = support;
+        model.metadata.insert("template_tool_compatibility", QJsonObject{
+            {"source", "llama.cpp /props chat_template_caps"}, {"observed_at", observed_at}, {"supported", !incompatible}});
     }
+
+    const auto levels = capabilities.value("reasoning_effort_levels");
+    const auto rejected = capabilities.value("reasoning_effort_rejected");
+    if (levels.isArray() || rejected.isArray()) {
+        auto effort = QJsonObject{{"rejected", rejected}};
+        if (levels.isArray()) {
+            effort.insert("enum", levels);
+        } else {
+            const auto previous = std::ranges::find(operation.parameters, InferenceParameter::ReasoningEffort,
+                &ParameterDescriptor::parameter);
+            if (previous != operation.parameters.end())
+                effort.insert("enum", previous->schema.value("enum"));
+        }
+        std::erase_if(operation.parameters, [](const auto &parameter) {
+            return parameter.parameter == InferenceParameter::ReasoningEffort;
+        });
+        read_parameters(operation, {}, QJsonObject{{"reasoning_effort", effort}}, sampling);
+        model.metadata.insert("reasoning_effort_observation", QJsonObject{
+            {"source", "llama.cpp /props chat_template_caps"}, {"observed_at", observed_at}});
+    }
+
     const auto modalities = props.value(QStringLiteral("modalities")).toObject();
-    ModalityCombination combination;
+    auto observed_modalities = model.metadata.value("native_inputs").toObject();
     for (const auto &[name, modality] : {std::pair{"vision", Modality::Image},
             {"audio", Modality::Audio}, {"video", Modality::Video}}) {
-        if (modalities.value(QLatin1String(name)).toBool())
-            combination.optionalInput.push_back(modality);
-    }
-    if (!combination.optionalInput.empty()) {
-        if (model.operations.empty())
-            model.operations.emplace_back();
-        if (model.operations.front().combinations.empty()) {
-            combination.requiredInput.push_back(Modality::Text);
-            model.operations.front().combinations.push_back(std::move(combination));
+        const auto value = modalities.value(QLatin1String(name));
+        if (!value.isBool())
+            continue;
+        observed_modalities.insert(QString::number(int(modality)), QJsonObject{
+            {"source", "llama.cpp /props modalities"}, {"observed_at", observed_at}, {"supported", value.toBool()}});
+        if (operation.combinations.empty() && value.toBool())
+            operation.combinations.push_back({{Modality::Text}, {}, {Modality::Text}});
+        for (auto &mode : operation.combinations) {
+            if (value.toBool()) {
+                if (std::ranges::find(mode.requiredInput, modality) == mode.requiredInput.end() &&
+                    std::ranges::find(mode.optionalInput, modality) == mode.optionalInput.end())
+                    mode.optionalInput.push_back(modality);
+            } else {
+                std::erase(mode.requiredInput, modality);
+                std::erase(mode.optionalInput, modality);
+            }
         }
     }
+    model.metadata.insert("native_inputs", observed_modalities);
 
     const auto chat_template = props.value(QStringLiteral("chat_template")).toString();
     if (!chat_template.isEmpty()) {
@@ -418,7 +488,7 @@ struct DiscoveryReply {
 };
 
 QCoro::Task<DiscoveryReply> get_metadata(QNetworkAccessManager &network, QUrl url, const QString &secret,
-                                         std::stop_token cancellation, std::chrono::milliseconds timeout)
+                                         std::stop_token cancellation, std::chrono::milliseconds timeout, QByteArray body_to_post = {})
 {
     if (cancellation.stop_requested())
         throw std::runtime_error{"Model refresh cancelled."};
@@ -428,7 +498,12 @@ QCoro::Task<DiscoveryReply> get_metadata(QNetworkAccessManager &network, QUrl ur
     if (!secret.isEmpty())
         request.setRawHeader("Authorization", "Bearer " + secret.toUtf8());
 
-    auto *reply = network.get(request);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+    if (!body_to_post.isEmpty())
+        request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    auto *reply = body_to_post.isEmpty() ? network.get(request) : network.post(request, body_to_post);
     reply->setReadBufferSize(64 * 1024);
     QByteArray body;
     bool too_large = false;
@@ -472,10 +547,21 @@ QUrl model_list_url(const ProviderConfig &provider)
 }
 
 QCoro::Task<std::vector<ModelDescriptor>> discover_openai(ProviderConfig provider, QString secret,
-                                                          std::stop_token cancellation)
+    std::stop_token cancellation, std::optional<Clock::time_point> deadline)
 {
     QNetworkAccessManager network;
-    const auto reply = co_await get_metadata(network, model_list_url(provider), secret, cancellation, 15s);
+    network.setProxy(QNetworkProxy::NoProxy);
+    const auto list_deadline = std::min(deadline.value_or(Clock::time_point::max()), Clock::now() + 15s);
+    const auto timeout = std::chrono::floor<std::chrono::milliseconds>(list_deadline - Clock::now());
+    if (timeout <= 0ms)
+        throw std::runtime_error{"The model discovery deadline expired."};
+    auto reply = co_await get_metadata(network, model_list_url(provider), secret, cancellation, timeout);
+    if (reply.status == 404 && !provider.options.contains("models_path") && !cancellation.stop_requested()) {
+        const auto remaining = std::chrono::floor<std::chrono::milliseconds>(list_deadline - Clock::now());
+        if (remaining > 0ms)
+            reply = co_await get_metadata(network, append_path(provider.endpoint, QStringLiteral("/models")),
+                secret, cancellation, remaining);
+    }
     if (reply.expired)
         throw std::runtime_error{"The server did not return a model list in time."};
     if (reply.too_large)
@@ -495,7 +581,7 @@ QCoro::Task<std::vector<ModelDescriptor>> discover_openai(ProviderConfig provide
                 << " listed, " << llama_rows.size() << " identified as llama.cpp";
     if (llama_rows.empty())
         LFLOG_DEBUG << "Model discovery: skipped GET /props because the listing did not identify llama.cpp models";
-    const auto enrichment_deadline = Clock::now() + 5s;
+    const auto enrichment_deadline = std::min(deadline.value_or(Clock::time_point::max()), Clock::now() + 5s);
     for (const auto index : llama_rows) {
         auto &model = models[index];
         auto url = append_path(provider.endpoint, QStringLiteral("/props"));
@@ -547,10 +633,27 @@ QCoro::Task<std::vector<ModelDescriptor>> discover_openai(ProviderConfig provide
                     << ", supports_tools=" << bool_state(caps.toObject().value(QStringLiteral("supports_tools")))
                     << ", supports_tool_calls=" << bool_state(caps.toObject().value(QStringLiteral("supports_tool_calls")));
         apply_llama_props(model, values);
+        if (!values.value("is_sleeping").toBool())
+            model.loadState = ModelDescriptor::LoadState::Loaded;
     }
     for (const auto &model : models)
         LFLOG_TRACE << "Model discovery capabilities for provider " << provider_id << ": " << capabilities_summary(model);
     co_return models;
+}
+
+QCoro::Task<void> load_for_inference(ProviderConfig provider, QString secret, ModelId model,
+    std::stop_token cancellation)
+{
+    if (!provider.enabled || !provider.discovery_enabled || provider.id != model.provider ||
+        provider.deployment != ProviderConfig::Deployment::LocalServer)
+        throw std::invalid_argument{"The selected provider cannot load this model for media or reasoning."};
+    QNetworkAccessManager network;
+    network.setProxy(QNetworkProxy::NoProxy);
+    const auto body = QJsonDocument(QJsonObject{{"model", model.model}}).toJson(QJsonDocument::Compact);
+    const auto reply = co_await get_metadata(network, append_path(provider.endpoint, QStringLiteral("/models/load")),
+        secret, cancellation, 10s, body);
+    if (!reply.ok() || QJsonDocument::fromJson(reply.body).object().value("success") != true)
+        throw std::runtime_error{"The inference provider could not load the selected model for the requested feature."};
 }
 
 } // namespace gloriosus::inference::openai

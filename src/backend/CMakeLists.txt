@@ -14,6 +14,7 @@ add_library(gloriosus-backend STATIC
     inference/openai_compatible/chat_response.cpp
     inference/openai_compatible/model_discovery.cpp
     inference/openai_compatible/openai_provider.cpp
+    media/attachments.cpp
     models/catalog_values.cpp
     models/inference_options.cpp
     models/model_service.cpp

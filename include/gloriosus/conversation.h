@@ -22,7 +22,8 @@ struct InferenceTimeouts {
 
 enum ChatTool : quint32 { WebSearch = 1, WebFetch = 2, Math = 4, Clock = 8, Compute = 16, Mcp = 32 };
 inline constexpr quint32 web_tools = WebSearch | WebFetch;
-inline constexpr quint32 all_chat_tools = web_tools | Math | Clock | Compute | Mcp;
+inline constexpr quint32 safe_chat_tools = Math | Clock;
+inline constexpr quint32 all_chat_tools = web_tools | safe_chat_tools | Compute | Mcp;
 
 struct ComposerState {
     std::optional<ModelId> model;
@@ -33,6 +34,8 @@ struct ComposerState {
     QString context_error;
     ContextUsage usage;
     quint32 available_tools = 0;
+    std::vector<Modality> attachment_types;
+    QString attachment_error;
     quint32 enabled_tools = 0;
     quint32 web_subset = web_tools;
 };
@@ -49,7 +52,7 @@ struct ConversationOptions {
     PromptMode prompt_mode = PromptMode::Inherit;
     std::optional<quint64> context_tokens;
     std::optional<ModelId> effort_model;
-    quint32 enabled_tools = all_chat_tools;
+    quint32 enabled_tools = safe_chat_tools;
     quint32 web_subset = web_tools;
     assistant::AssistantId context_helper;
     assistant::AssistantId translation_helper;

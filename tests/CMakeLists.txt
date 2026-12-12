@@ -30,7 +30,7 @@ set_tests_properties(profile_startup PROPERTIES
 )
 
 qt_add_executable(model_catalog_test model_catalog_test.cpp)
-target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models Qt6::Network)
+target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models Qt6::Network QCoro6::Core)
 add_test(NAME model_catalog COMMAND model_catalog_test)
 set_tests_properties(model_catalog PROPERTIES TIMEOUT 10)
 
@@ -38,6 +38,11 @@ qt_add_executable(sse_parser_test sse_parser_test.cpp)
 target_link_libraries(sse_parser_test PRIVATE gloriosus-backend)
 add_test(NAME sse_parser COMMAND sse_parser_test)
 set_tests_properties(sse_parser PROPERTIES TIMEOUT 5)
+
+qt_add_executable(attachments_test attachments_test.cpp)
+target_link_libraries(attachments_test PRIVATE gloriosus-backend QCoro6::Core)
+add_test(NAME attachments COMMAND attachments_test)
+set_tests_properties(attachments PROPERTIES TIMEOUT 10)
 
 qt_add_executable(inference_test inference_test.cpp)
 target_link_libraries(inference_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core)

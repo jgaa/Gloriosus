@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 13;
+    constexpr int latest_version = 14;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -118,6 +118,7 @@ int main(int argc, char **argv)
         DROP TABLE conversation_alternatives;
         DROP TABLE notes;
         ALTER TABLE conversation_turns DROP COLUMN answer_snapshot;
+        ALTER TABLE conversation_turns DROP COLUMN prompt_parts;
         ALTER TABLE conversations DROP COLUMN effort_model;
         ALTER TABLE conversations DROP COLUMN effort_provider;
         ALTER TABLE conversations DROP COLUMN automatic_context;

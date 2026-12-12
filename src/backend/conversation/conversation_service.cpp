@@ -3,6 +3,7 @@
 #include "../assistant/service.h"
 #include "history.h"
 #include "../models/inference_options.h"
+#include "../media/attachments.h"
 
 #include "../execution/execution_registry.h"
 #include "../agent/runtime.h"
@@ -77,13 +78,9 @@ struct Chat {
 InferenceOptions chat_defaults(const ConversationOptions &options, const std::optional<ModelDescriptor> &model)
 {
     auto values = options.defaults;
-    if (values.reasoning && values.reasoning->effort && options.effort_model &&
-        (!model || model->id != *options.effort_model ||
-         !std::ranges::any_of(catalog::composer_parameters(*model), [&](const auto &parameter) {
-             return parameter.parameter == InferenceParameter::ReasoningEffort &&
-                 parameter.schema.value("enum").toArray().contains(catalog::parameter_value(values, parameter));
-         }))) {
+    if (values.reasoning && options.effort_model && (!model || model->id != *options.effort_model)) {
         values.reasoning->effort.reset();
+        values.reasoning->provider_effort.reset();
         if (!values.reasoning->enabled && !values.reasoning->token_budget)
             values.reasoning.reset();
     }
@@ -213,7 +210,7 @@ quint32 tool_group(const ToolId &id)
         return Clock;
     if (id.name_space == "native.compute")
         return Compute;
-    return Mcp;
+    return id.name_space.startsWith(u"mcp.") ? Mcp : 0;
 }
 
 class QuietSink final : public IInferenceEventSink {
@@ -423,6 +420,7 @@ public:
     {
         accept();
         validate(options);
+        options.enabled_tools &= safe_chat_tools;
         const bool persistent = options.storage == StoragePolicy::Persistent;
         const auto resolved = co_await resolve_assistant(options.assistant);
         options.assistant = resolved.definition.id;
@@ -462,6 +460,8 @@ public:
         if (options.storage != chat.conversation.summary.options.storage)
             throw std::invalid_argument{"Chat storage policy cannot be changed."};
         QScopedValueRollback writing{chat.writing, true};
+        options.enabled_tools = chat.conversation.summary.options.enabled_tools;
+        options.web_subset = chat.conversation.summary.options.web_subset;
         const auto previous = chat.conversation.summary.options.assistant;
         if (!options.assistant.isValid())
             options.assistant = previous;
@@ -527,7 +527,8 @@ public:
         co_return preview;
     }
 
-    QCoro::Task<ComposerState> composer(ConversationId id, QString draft, std::optional<ModelId> fallback) override
+    QCoro::Task<ComposerState> composer(ConversationId id, QString draft, std::optional<ModelId> fallback,
+        std::vector<AttachmentContent> attachments, bool verify_files) override
     {
         const auto conversation = co_await get(id);
         const auto &options = conversation.summary.options;
@@ -545,7 +546,11 @@ public:
         }
         if (!model)
             co_return state;
+        *model = co_await refresh_chat_model(*model, options.storage);
         state.model = model->id;
+        for (const auto type : {Modality::Image, Modality::Video, Modality::Audio})
+            if (ExternalAttachments::supported(*model, type))
+                state.attachment_types.push_back(type);
         state.parameters = catalog::composer_parameters(*model);
         auto model_defaults = co_await inference_.snapshotDefaults(model->id);
         auto defaults = InferenceOptions{};
@@ -564,7 +569,12 @@ public:
             if (!value.isNull() && !value.isUndefined())
                 state.overrides.insert(parameter.key, value);
         }
+        ContentPolicy policy;
+        auto messages = text_history(conversation, policy);
+        const bool media = !attachments.empty() || ExternalAttachments::present(messages);
         execution::Budget budget;
+        if (media)
+            budget.request_bytes = ExternalAttachments::max_request_bytes;
         budget.per_attempt_output_tokens = budget.output_tokens;
         const auto scope = registry_.registerExecution({
             .storage = options.storage, .models = {model->id}, .budget = budget,
@@ -581,21 +591,48 @@ public:
             state.available_tools |= tool_group(tool.descriptor.id);
         std::erase_if(catalog, [&](const auto &tool) { return !(tool_group(tool.descriptor.id) & options.enabled_tools); });
 
-        ContentPolicy policy;
-        auto messages = text_history(conversation, policy);
         apply_summary(*find(id), options, model->id, messages);
         const auto profile = profile_prompt_ ? profile_prompt_() : RootTemplate{};
         const auto root = expand_root(options, resolved, profile, QDateTime::currentDateTimeUtc(), model, catalog);
         if (!root.text.isEmpty())
             messages.insert(messages.begin(), Message{{}, Message::Role::System, {TextContent{root.text}}});
-        messages.push_back({{}, Message::Role::User, {TextContent{std::move(draft)}}});
+        std::vector<Content> parts{TextContent{std::move(draft)}};
+        for (auto &attachment : attachments)
+            parts.emplace_back(std::move(attachment));
+        messages.push_back({{}, Message::Role::User, std::move(parts)});
         InferenceRequest request{model->id, Operation::Generate, std::move(messages), {Modality::Text}};
         request.model_defaults = std::move(model_defaults);
         request.assistant_defaults = resolved.definition.defaults;
         for (const auto &tool : catalog)
             request.tools.push_back(tool.definition);
-        state.usage = co_await inference_.previewContext(std::move(request), ExecutionContext{scope, {}, {}});
+        try {
+            if (verify_files && media)
+                co_await ExternalAttachments::validateFiles(request.messages);
+            state.usage = co_await inference_.previewContext(std::move(request), ExecutionContext{scope, {}, {}});
+        } catch (const std::invalid_argument &error) {
+            if (!media)
+                throw;
+            state.attachment_error = QString::fromUtf8(error.what());
+        }
         co_return state;
+    }
+
+    QCoro::Task<AttachmentContent> authorizeAttachment(ConversationId id, QUrl file, Modality type,
+        std::optional<ModelId> fallback) override
+    {
+        accept();
+        const auto summary = find(id)->conversation.summary;
+        const auto assistant = co_await resolve_assistant(summary.options.assistant);
+        auto model = co_await chat_model(summary.selectedModel(), assistant.definition.preferred_model, fallback);
+        if (model)
+            *model = co_await refresh_chat_model(*model, summary.options.storage);
+        if (!model || (fallback && model->id != *fallback) || !ExternalAttachments::supported(*model, type))
+            throw std::invalid_argument{"The selected model does not advertise this native media input."};
+        auto providers = co_await models_->providers();
+        const auto provider = std::ranges::find(providers, model->id.provider, &ProviderConfig::id);
+        if (provider == providers.end() || !provider->enabled)
+            throw std::invalid_argument{"The selected inference provider is unavailable."};
+        co_return co_await ExternalAttachments::authorize(std::move(file), type, *provider);
     }
 
     QCoro::Task<void> setParameter(ConversationId id, QString name, QJsonValue value, std::optional<ModelId> fallback) override
@@ -675,14 +712,31 @@ public:
         if (previous.executions.size() >= max_turns || transcript_size(previous) >= max_transcript)
             throw std::invalid_argument{"This chat has reached its session limit. Start a new chat to continue."};
 
-        const auto *text = message.content.size() == 1
-            ? std::get_if<TextContent>(&message.content.front()) : nullptr;
-        if (!text || text->text.size() > max_prompt || text->text.trimmed().isEmpty())
-            throw std::invalid_argument{"Enter a text message of up to 16384 characters."};
+        qsizetype prompt_size = 0;
+        qsizetype attachment_count = 0;
+        bool has_text = false;
+        if (message.content.size() > 2 * ExternalAttachments::max_parts_per_prompt + 1)
+            throw std::invalid_argument{"The prompt has too many content parts."};
+        for (const auto &part : message.content) {
+            if (const auto *text = std::get_if<TextContent>(&part)) {
+                if (text->text.size() > max_prompt - prompt_size)
+                    throw std::invalid_argument{"Enter a message of up to 16384 characters."};
+                prompt_size += text->text.size();
+                has_text |= !text->text.trimmed().isEmpty();
+            } else if (std::holds_alternative<AttachmentContent>(part)) {
+                ++attachment_count;
+            } else {
+                throw std::invalid_argument{"This content cannot be submitted as a chat prompt."};
+            }
+        }
+        if ((!has_text && !attachment_count) || attachment_count > ExternalAttachments::max_parts_per_prompt)
+            throw std::invalid_argument{"Enter a message or attach up to eight files."};
 
         const auto &preferred_model = resolved.definition.preferred_model;
         const auto selected_model = message.model ? message.model : previous.summary.selectedModel();
-        const auto descriptor = co_await chat_model(selected_model, preferred_model, message.fallback_model);
+        auto descriptor = co_await chat_model(selected_model, preferred_model, message.fallback_model);
+        if (descriptor)
+            *descriptor = co_await refresh_chat_model(*descriptor, options.storage);
         std::optional<ModelId> model;
         if (descriptor)
             model = descriptor->id;
@@ -695,7 +749,11 @@ public:
         const auto profile = profile_timeouts_ ? profile_timeouts_() : InferenceTimeouts{};
         const auto answer = options.timeouts.answer.value_or(profile.answer.value_or(0s));
         auto permissions = enable_tools ? tool_permissions(options.enabled_tools) : std::vector<execution::ToolPermission>{};
+        ContentPolicy input_policy;
+        auto history = text_history(previous, input_policy);
         execution::Budget budget;
+        if (attachment_count || ExternalAttachments::present(history))
+            budget.request_bytes = ExternalAttachments::max_request_bytes;
         budget.duration = answer > 0s ? std::optional<std::chrono::milliseconds>{answer} : std::nullopt;
         budget.inactivity = options.timeouts.http.value_or(profile.http.value_or(default_http_timeout));
         if (enable_tools) {
@@ -743,8 +801,6 @@ public:
         }
         const MessageId prompt{QUuid::createUuid()};
         const MessageId reply{QUuid::createUuid()};
-        ContentPolicy input_policy;
-        auto history = text_history(previous, input_policy);
         auto root = expand_root(options, resolved, root_profile, clock, descriptor, catalog);
         apply_summary(chat, options, *model, history);
         const auto root_snapshot = root.effective_template;
@@ -759,14 +815,16 @@ public:
         request.preserve_context = true;
         request.assistant_defaults = resolved.definition.defaults;
         request.model_defaults = std::move(model_defaults);
-        if (!helper) {
+        if (!helper || ExternalAttachments::present(request.messages)) {
             auto preview = request;
             for (const auto &tool : catalog)
                 preview.tools.push_back(tool.definition);
             const auto context = co_await inference_.previewContext(std::move(preview), ExecutionContext{execution, {}, {}});
-            if (context.overflows())
+            if (!helper && context.overflows())
                 throw std::invalid_argument{"The estimated input and reply reservation exceed this model’s context. Shorten the draft, change models, or manage context."};
         }
+        if (ExternalAttachments::present(request.messages))
+            co_await ExternalAttachments::validateFiles(request.messages);
         auto summary = previous.summary;
         if (message.model == model)
             summary.options.model = message.model;
@@ -912,7 +970,9 @@ public:
         const auto wanted = choice ? choice : original.model;
         if (!wanted || (!choice && !original.root_snapshot))
             throw std::invalid_argument{"The original model or settings are unknown. Choose another model to answer this prompt."};
-        const auto descriptor = co_await chat_model(std::nullopt, wanted);
+        auto descriptor = co_await chat_model(std::nullopt, wanted);
+        if (descriptor)
+            *descriptor = co_await refresh_chat_model(*descriptor, snapshot.summary.options.storage);
         if (models_ && (!descriptor || descriptor->id != *wanted))
             throw std::invalid_argument{"The requested model is unavailable for this chat."};
 
@@ -956,6 +1016,8 @@ public:
         const auto profile = profile_timeouts_ ? profile_timeouts_() : InferenceTimeouts{};
         const auto &options = snapshot.summary.options;
         execution::Budget budget;
+        if (ExternalAttachments::present(request.messages))
+            budget.request_bytes = ExternalAttachments::max_request_bytes;
         const auto timeout = original.timeouts.answer.value_or(options.timeouts.answer.value_or(profile.answer.value_or(0s)));
         budget.duration = timeout > 0s ? std::optional<std::chrono::milliseconds>{timeout} : std::nullopt;
         budget.inactivity = original.timeouts.http.value_or(options.timeouts.http.value_or(profile.http.value_or(default_http_timeout)));
@@ -971,6 +1033,8 @@ public:
         const auto context = co_await inference_.previewContext(request, ExecutionContext{execution, {}, {}});
         if (context.overflows())
             throw std::invalid_argument{"The prompt and earlier context do not fit this model’s window with the reserved reply."};
+        if (ExternalAttachments::present(request.messages))
+            co_await ExternalAttachments::validateFiles(request.messages);
         auto &selected = snapshot.messages.at(at * 2 + 1);
         snapshot.alternatives.push_back({prompt.id, std::move(selected), original});
         const MessageId reply{QUuid::createUuid()};
@@ -1170,6 +1234,9 @@ private:
 
     static bool supports_tools(const ModelDescriptor &model)
     {
+        const auto observed = model.metadata.value("template_tool_compatibility").toObject().value("supported");
+        if (observed.isBool() && !observed.toBool())
+            return false;
         const auto operation = std::ranges::find(model.operations, Operation::Generate, &OperationDescriptor::operation);
         return operation != model.operations.end() && accepts_text_exchange(*operation) &&
             std::ranges::any_of(operation->features, [](const auto &feature) {
@@ -1212,6 +1279,18 @@ private:
         if (id.isValid() && id != transient)
             throw std::invalid_argument{"The selected assistant no longer exists."};
         co_return assistant::Resolved{{transient, QStringLiteral("Zen")}, {assistant::neutral_id, status("Neutral")}};
+    }
+
+    QCoro::Task<ModelDescriptor> refresh_chat_model(ModelDescriptor model, StoragePolicy storage)
+    {
+        const auto observed = co_await models_->refreshCapabilities(model.id, storage);
+        if (observed) {
+            auto records = co_await models_->modelRecords(model.id.provider);
+            const auto entry = std::ranges::find_if(records, [&](const auto &record) { return record.config.id == model.id; });
+            if (entry != records.end())
+                co_return catalog::resolve_model(std::move(entry->config), observed).effective;
+        }
+        co_return model;
     }
 
     QCoro::Task<std::optional<ModelDescriptor>> chat_model(std::optional<ModelId> selected_model,
@@ -1313,6 +1392,7 @@ private:
                 !contentMayPersist(alternative.execution.reply_policy.retention, StoragePolicy::Persistent);
         });
         snapshot.summary.id = {QUuid::createUuid()};
+        snapshot.summary.options.enabled_tools &= safe_chat_tools;
         snapshot.summary.options.title = status("%1 (branch)").arg(snapshot.summary.options.title.left(100));
         snapshot.summary.updated_at = QDateTime::currentMSecsSinceEpoch();
         return snapshot;
@@ -1357,7 +1437,9 @@ private:
             return;
         const auto matching = std::ranges::search(messages, chat.summary->prefix,
             std::equal_to{}, &Message::id, std::identity{});
-        if (matching.empty())
+        if (matching.empty() || std::ranges::any_of(matching, [](const auto &message) {
+                return ExternalAttachments::present(message);
+            }))
             return;
         const auto position = messages.erase(matching.begin(), matching.end());
         messages.insert(position, Message{{}, Message::Role::User,
@@ -1376,7 +1458,8 @@ private:
         QString input;
         for (std::size_t turn = 0; turn < max_pairs; ++turn) {
             const auto &answer = conversation.executions[turn];
-            if (answer.outcome != Outcome::Completed || answer.deleted || !answer.tool_rounds.empty() ||
+            if (ExternalAttachments::present(conversation.messages[turn * 2]) ||
+                answer.outcome != Outcome::Completed || answer.deleted || !answer.tool_rounds.empty() ||
                 !answer.retention_markers.empty() || !contentMayPersist(answer.reply_policy.retention, StoragePolicy::Persistent)) {
                 if (summary.prefix.empty())
                     continue;

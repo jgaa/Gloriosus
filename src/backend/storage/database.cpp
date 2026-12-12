@@ -245,6 +245,9 @@ constexpr std::array migrations{
         ) STRICT;
         CREATE INDEX idx_inference_stats_conversation ON inference_statistics(conversation_id);
     )sql",
+    R"sql(
+        ALTER TABLE conversation_turns ADD COLUMN prompt_parts TEXT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

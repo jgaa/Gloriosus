@@ -50,6 +50,7 @@ void fields(T &value, F field)
     field("enabled", value.enabled);
     field("effort", value.effort);
     field("token_budget", value.token_budget);
+    field("provider_effort", value.provider_effort);
 }
 
 template<class T, class F>
@@ -142,6 +143,7 @@ void fields(T &value, F field)
     field("max_input_tokens", value.max_input_tokens);
     field("max_output_tokens", value.max_output_tokens);
     field("defaults", value.defaults);
+    field("metadata", value.metadata);
 }
 
 constexpr auto last_value(Operation) { return Operation::Classify; }
@@ -267,7 +269,14 @@ T unpack(const QString &json)
         LFLOG_TRACE << "Read model catalog: expected JSON version 1, observed " << version.toInt(-1);
         throw std::runtime_error{"Unsupported catalog data version."};
     }
-    const auto data = object.value(QStringLiteral("data"));
+    auto data = object.value(QStringLiteral("data"));
+    if constexpr (std::is_same_v<T, ModelDescriptor>) {
+        if (data.isObject() && !data.toObject().contains("metadata")) {
+            auto legacy = data.toObject();
+            legacy.insert("metadata", QJsonObject{});
+            data = std::move(legacy);
+        }
+    }
     T value;
     from_json(data, value);
     require(to_json(value) == data, "unexpected fields or values in stored catalog JSON");
@@ -319,6 +328,58 @@ void validate_defaults(const InferenceOptions &value)
     require(!value.top_p || (*value.top_p >= 0 && *value.top_p <= 1), "top-p must be between zero and one");
     require(!value.max_output_tokens || *value.max_output_tokens > 0, "output token default must be positive");
     validate_extensions(value.extensions);
+}
+
+QJsonObject discovery_metadata(const QJsonObject &metadata)
+{
+    QJsonObject result;
+    for (const auto key : {"llama_cpp", "sleeping", "props_provisional"}) {
+        const auto value = metadata.value(key);
+        if (value.isBool())
+            result.insert(key, value);
+    }
+    for (const auto key : {"listed_at", "props_observed_at"}) {
+        const auto value = metadata.value(key).toInteger();
+        if (value > 0)
+            result.insert(key, value);
+    }
+    static const QRegularExpression sha256{QStringLiteral(R"(\A[0-9a-f]{64}\z)")};
+    const auto hash = metadata.value("chat_template_sha256").toString();
+    if (sha256.match(hash).hasMatch())
+        result.insert("chat_template_sha256", hash);
+
+    const auto normalize_observation = [](const QJsonObject &value) {
+        QJsonObject observed;
+        const auto source = value.value("source").toString();
+        const auto timestamp = value.value("observed_at").toInteger();
+        if (timestamp <= 0 || (source != "llama.cpp /props modalities" &&
+            source != "llama.cpp /props chat_template_caps" && source != "model list architecture"))
+            return observed;
+        observed.insert("source", source);
+        observed.insert("observed_at", timestamp);
+        for (const auto key : {"supported", "provisional"}) {
+            const auto flag = value.value(key);
+            if (flag.isBool())
+                observed.insert(key, flag);
+        }
+        return observed;
+    };
+    for (const auto key : {"template_tool_compatibility", "reasoning_effort_observation"}) {
+        const auto observation = normalize_observation(metadata.value(key).toObject());
+        if (!observation.isEmpty())
+            result.insert(key, observation);
+    }
+    const auto inputs = metadata.value("native_inputs").toObject();
+    QJsonObject observed_inputs;
+    for (const auto type : {Modality::Image, Modality::Audio, Modality::Video}) {
+        const auto key = QString::number(int(type));
+        const auto observation = normalize_observation(inputs.value(key).toObject());
+        if (observation.contains("supported"))
+            observed_inputs.insert(key, observation);
+    }
+    if (!observed_inputs.isEmpty())
+        result.insert("native_inputs", observed_inputs);
+    return result;
 }
 
 void validate_descriptor(const ModelDescriptor &descriptor)
@@ -412,13 +473,16 @@ ModelOverrides decode_overrides(const QString &json) { return unpack<ModelOverri
 QString encode(const ModelDescriptor &descriptor)
 {
     validate_descriptor(descriptor);
-    return pack(descriptor);
+    auto stored = descriptor;
+    stored.metadata = discovery_metadata(descriptor.metadata);
+    return pack(stored);
 }
 
 ModelDescriptor decode_descriptor(const ModelId &id, const QString &json)
 {
     auto descriptor = unpack<ModelDescriptor>(json);
     descriptor.id = id;
+    descriptor.metadata = discovery_metadata(descriptor.metadata);
     validate_descriptor(descriptor);
     return descriptor;
 }

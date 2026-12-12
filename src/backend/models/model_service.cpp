@@ -8,8 +8,10 @@
 #include <gloriosus/logging.h>
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QFuture>
+#include <QHash>
 #include <QScopeGuard>
-#include <QSet>
 
 
 #include <stdexcept>
@@ -133,6 +135,64 @@ ModelRecord read_record(const Statement &row)
     return catalog::resolve_model(std::move(config), std::move(discovered));
 }
 
+void retain_provisional(ModelDescriptor &current, const ModelDescriptor &prior)
+{
+    if (!current.metadata.value("llama_cpp").toBool() || !prior.metadata.value("llama_cpp").toBool() ||
+        !prior.metadata.contains("props_observed_at"))
+        return;
+    const auto new_template = current.metadata.value("chat_template_sha256");
+    if (new_template.isString() && new_template != prior.metadata.value("chat_template_sha256"))
+        return;
+
+    if (!current.metadata.contains("props_observed_at")) {
+        current.metadata.insert("props_observed_at", prior.metadata.value("props_observed_at"));
+        current.metadata.insert("props_provisional", true);
+        if (!current.contextTokens)
+            current.contextTokens = prior.contextTokens;
+    }
+
+    auto media = current.metadata.value("native_inputs").toObject();
+    const auto prior_media = prior.metadata.value("native_inputs").toObject();
+    for (auto item = prior_media.begin(); item != prior_media.end(); ++item) {
+        if (!media.contains(item.key())) {
+            auto observation = item.value().toObject();
+            observation.insert("provisional", true);
+            media.insert(item.key(), observation);
+        }
+    }
+    if (!media.isEmpty())
+        current.metadata.insert("native_inputs", media);
+    for (const auto key : {"chat_template_sha256", "template_tool_compatibility", "reasoning_effort_observation"})
+        if (!current.metadata.contains(key) && prior.metadata.contains(key))
+            current.metadata.insert(key, prior.metadata.value(key));
+
+    if (prior.operations.empty())
+        return;
+    if (current.operations.empty())
+        current.operations.emplace_back();
+    auto &operation = current.operations.front();
+    const auto &prior_operation = prior.operations.front();
+    for (const auto &feature : prior_operation.features)
+        if (std::ranges::find(operation.features, feature.feature, &OperationDescriptor::FeatureSupport::feature) ==
+            operation.features.end())
+            operation.features.push_back(feature);
+    for (const auto &parameter : prior_operation.parameters)
+        if (std::ranges::find(operation.parameters, parameter.key, &ParameterDescriptor::key) == operation.parameters.end())
+            operation.parameters.push_back(parameter);
+
+    for (const auto type : {Modality::Image, Modality::Audio, Modality::Video}) {
+        if (!media.value(QString::number(int(type))).toObject().value("supported").toBool())
+            continue;
+        if (operation.combinations.empty())
+            operation.combinations.push_back({{Modality::Text}, {}, {Modality::Text}});
+        for (auto &mode : operation.combinations) {
+            if (std::ranges::find(mode.requiredInput, type) == mode.requiredInput.end() &&
+                std::ranges::find(mode.optionalInput, type) == mode.optionalInput.end())
+                mode.optionalInput.push_back(type);
+        }
+    }
+}
+
 void replace_snapshot(Database &db, ProviderId id, const std::vector<ModelDescriptor> &models)
 {
     const auto provider = uuid(id);
@@ -190,11 +250,20 @@ DiscoveryConnection read_connection(Database &db, ProviderId id)
     return {std::move(provider), read_secret(row)};
 }
 
+bool same_discovery_settings(const DiscoveryConnection &a, const DiscoveryConnection &b)
+{
+    return a.config.id == b.config.id && a.config.endpoint == b.config.endpoint &&
+        a.config.options == b.config.options && a.config.type == b.config.type &&
+        a.config.deployment == b.config.deployment && a.config.enabled == b.config.enabled &&
+        a.config.discovery_enabled == b.config.discovery_enabled && a.secret == b.secret;
+}
+
 QCoro::Task<std::vector<ModelDescriptor>> discover(ProviderConfig config, QString secret,
-                                                       std::stop_token cancellation)
+                                                       std::stop_token cancellation,
+    std::optional<std::chrono::steady_clock::time_point> deadline = {})
 {
     inference::openai::Provider provider{std::move(config), std::move(secret)};
-    auto models = co_await provider.discover(ExecutionContext{{}, cancellation, {}});
+    auto models = co_await provider.discover(ExecutionContext{{}, cancellation, deadline});
     if (!models)
         throw std::invalid_argument{"Discovery is disabled for this provider."};
     co_return std::move(*models);
@@ -266,9 +335,16 @@ public:
     QCoro::Task<void> updateProvider(ProviderConfig config, CredentialUpdate credential) override
     {
         const auto id = config.id;
+        ++configuration_revisions_[id.value];
+        private_observations_.remove(id.value);
         const auto update = [config = std::move(config), credential = std::move(credential)](Database &db) {
             catalog::validate(config);
             catalog::validate(credential);
+            auto row = db.prepare("SELECT endpoint, deployment, discovery_enabled, options FROM provider_config WHERE id = ?", uuid(config.id));
+            const bool invalidate = row.next() && (row.text(0) != QString::fromLatin1(config.endpoint.toEncoded()) ||
+                row.integer(1) != int(config.deployment) || row.integer(2) != int(config.discovery_enabled) ||
+                row.text(3) != catalog::encode(config.options) || credential.action != CredentialUpdate::Action::Keep);
+
             db.write(R"sql(
                 UPDATE provider_config SET name = ?, enabled = ?, deployment = ?, endpoint = ?,
                     discovery_enabled = ?, options = ?, defaults = ? WHERE id = ? AND type = ?
@@ -278,17 +354,34 @@ public:
             if (!db.changes())
                 throw std::invalid_argument{"The provider no longer exists or its type changed."};
             write_credential(db, config.id, credential);
+            if (invalidate) {
+                auto discovered = db.prepare("SELECT model_id FROM model_discovery WHERE provider_id = ?", uuid(config.id));
+                std::vector<QString> native_ids;
+                while (discovered.next())
+                    native_ids.push_back(discovered.text(0));
+                for (const auto &native_id : native_ids) {
+                    ModelDescriptor reset;
+                    reset.id = {config.id, native_id};
+                    db.write("UPDATE model_discovery SET descriptor = ? WHERE provider_id = ? AND model_id = ?",
+                        catalog::encode(reset), uuid(config.id), native_id);
+                }
+            }
         };
         co_await database_task(database_path_, "update provider", Access::Write, update);
+        private_observations_.remove(id.value);
+        retry_after_.clear();
         provider_changed(id);
         model_changed(id);
     }
 
     QCoro::Task<void> removeProvider(ProviderId id) override
     {
+        ++configuration_revisions_[id.value];
+        private_observations_.remove(id.value);
         co_await database_task(database_path_, "remove provider", Access::Write, [id](Database &db) {
             db.write("DELETE FROM provider_config WHERE id = ?", uuid(id));
         });
+        private_observations_.remove(id.value);
         provider_changed(id);
         model_changed(id);
     }
@@ -372,46 +465,154 @@ public:
         model_changed(id.provider, id);
     }
 
+    QCoro::Task<std::optional<ModelDescriptor>> refreshCapabilities(
+        ModelId id, StoragePolicy storage, bool after_use, std::stop_token cancellation) override
+    {
+        const auto revision = configuration_revisions_.value(id.provider.value);
+        const auto target = co_await load_inference_target(database_path_, id, false);
+        if (revision != configuration_revisions_.value(id.provider.value))
+            co_return std::nullopt;
+        if (!target.provider.discovery_enabled || cancellation.stop_requested())
+            co_return std::nullopt;
+        const bool persistent = storage == StoragePolicy::Persistent;
+        auto known = target.model.discovered;
+        if (!persistent) {
+            const auto rows = private_observations_.value(id.provider.value);
+            const auto match = std::ranges::find_if(rows, [&](const auto &model) { return model.id == id; });
+            if (match != rows.end() && (!known ||
+                match->metadata.value("listed_at").toInteger() >= known->metadata.value("listed_at").toInteger()))
+                known = *match;
+        }
+
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        const auto timestamp = known ? known->metadata.value("listed_at").toInteger() : 0;
+        const bool llama = known && known->metadata.value("llama_cpp").toBool();
+        const bool inspected = known && known->metadata.value("props_observed_at").toInteger() > 0;
+        const bool loaded = known && known->loadState == ModelDescriptor::LoadState::Loaded &&
+            !known->metadata.value("props_provisional").toBool();
+        const bool needs_properties = llama && (!inspected || !loaded);
+        if (!after_use && timestamp > 0 && timestamp <= now &&
+            now - timestamp < (needs_properties ? 10'000 : 60'000))
+            co_return known;
+        if (after_use && (!llama || (inspected && loaded)))
+            co_return known;
+        const auto key = refresh_key(id.provider, revision, persistent);
+        if (!after_use && retry_after_.value(key) > now && !in_flight_.contains(key))
+            co_return known;
+        try {
+            auto rows = co_await refresh_snapshot(id.provider, persistent, cancellation, true);
+            const auto match = std::ranges::find_if(rows, [&](const auto &model) { return model.id == id; });
+            if (match != rows.end())
+                co_return *match;
+            co_return std::nullopt;
+        } catch (const std::exception &) {
+            if (revision != configuration_revisions_.value(id.provider.value) || cancellation.stop_requested())
+                co_return std::nullopt;
+            retry_after_.insert(key, QDateTime::currentMSecsSinceEpoch() + 10'000);
+            co_return known;
+        }
+    }
+
     QCoro::Task<ExecutionId> refreshModels(ProviderId id, std::stop_token cancellation) override
     {
-        if (refreshing_.contains(id.value))
-            throw std::invalid_argument{"A refresh is already running for this provider."};
-        refreshing_.insert(id.value);
-        const auto release = qScopeGuard([&] { refreshing_.remove(id.value); });
-        const auto read = [id](Database &db) { return read_connection(db, id); };
-        auto connection = co_await database_task(database_path_, "read discovery settings", Access::Read, read);
+        co_await database_task(database_path_, "check discovery settings", Access::Read, [id](Database &db) {
+            read_connection(db, id);
+        });
         const ExecutionId execution{QUuid::createUuid()};
-        LFLOG_DEBUG << "Refreshing model catalog for provider " << uuid(id).toStdString()
-                    << ", discovery enabled=" << connection.config.discovery_enabled;
         emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionStarted{execution, std::nullopt}});
         try {
-            auto snapshot = co_await discover(connection.config, connection.secret, cancellation);
-            const auto replace = [id, cancellation, connection = std::move(connection),
-                                  snapshot = std::move(snapshot)](Database &db) {
-                if (cancellation.stop_requested())
-                    throw std::runtime_error{"Model refresh cancelled."};
-                const auto current = read_connection(db, id);
-                if (inference::openai::model_list_url(current.config) != inference::openai::model_list_url(connection.config) ||
-                    current.secret != connection.secret)
-                    throw std::runtime_error{"Provider connection settings changed during refresh."};
-                replace_snapshot(db, id, snapshot);
-                if (cancellation.stop_requested())
-                    throw std::runtime_error{"Model refresh cancelled."};
-            };
-            co_await database_task(database_path_, "merge discovered models", Access::Write, replace);
-            LFLOG_DEBUG << "Saved refreshed model catalog for provider " << uuid(id).toStdString();
+            co_await refresh_snapshot(id, true, cancellation);
         } catch (const std::exception &error) {
             const auto outcome = cancellation.stop_requested() ? Outcome::Cancelled : Outcome::Failed;
             emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionFinished{
                 execution, outcome, QString::fromUtf8(error.what())}});
             throw;
         }
-        model_changed(id);
         emit events_.eventReceived(BackendEvent{BackendEvent::ExecutionFinished{execution, Outcome::Completed, {}}});
         co_return execution;
     }
 
 private:
+    static QString refresh_key(ProviderId id, quint64 revision, bool persist)
+    {
+        return uuid(id) + (persist ? "/saved/" : "/session/") + QString::number(revision);
+    }
+
+    QCoro::Task<std::vector<ModelDescriptor>> refresh_snapshot(ProviderId id, bool persist, std::stop_token cancellation, bool automatic = false)
+    {
+        const auto revision = configuration_revisions_.value(id.value);
+        const auto key = refresh_key(id, revision, persist);
+        const auto superseded = [&] { return configuration_revisions_.value(id.value) != revision; };
+        if (const auto running = in_flight_.value(key); running.isValid()) {
+            auto result = co_await running;
+            if (cancellation.stop_requested())
+                throw std::runtime_error{"Model refresh cancelled."};
+            if (superseded())
+                throw std::runtime_error{"Provider settings changed during model refresh."};
+            co_return result;
+        }
+        QPromise<std::vector<ModelDescriptor>> promise;
+        promise.start();
+        in_flight_.insert(key, promise.future());
+        const auto complete = qScopeGuard([&] {
+            in_flight_.remove(key);
+            promise.finish();
+        });
+        try {
+            const auto connection = co_await database_task(database_path_, "read discovery settings", Access::Read,
+                [id](Database &db) { return read_connection(db, id); });
+            const auto deadline = automatic ? std::optional{std::chrono::steady_clock::now() + std::chrono::seconds{4}}
+                : std::nullopt;
+            auto snapshot = co_await discover(connection.config, connection.secret, cancellation, deadline);
+            for (auto &row : snapshot)
+                row.id.provider = id;
+            const auto prior_session = persist ? std::vector<ModelDescriptor>{} : private_observations_.value(id.value);
+            snapshot = co_await database_task(database_path_, "apply discovered capabilities", persist ? Access::Write : Access::Read,
+                [id, persist, connection, cancellation, prior_session, snapshot = std::move(snapshot)](Database &db) mutable {
+                    if (cancellation.stop_requested())
+                        throw std::runtime_error{"Model refresh cancelled."};
+                    if (!same_discovery_settings(read_connection(db, id), connection))
+                        throw std::runtime_error{"Provider connection settings changed during refresh."};
+                    for (auto &model : snapshot) {
+                        auto prior = db.prepare("SELECT descriptor FROM model_discovery WHERE provider_id = ? AND model_id = ?",
+                            uuid(id), model.id.model);
+                        const auto ram = std::ranges::find(prior_session, model.id, &ModelDescriptor::id);
+                        if (ram != prior_session.end())
+                            retain_provisional(model, *ram);
+                        else if (prior.next())
+                            retain_provisional(model, catalog::decode_descriptor(model.id, prior.text(0)));
+                    }
+                    if (persist)
+                        replace_snapshot(db, id, snapshot);
+                    if (cancellation.stop_requested())
+                        throw std::runtime_error{"Model refresh cancelled."};
+                    return std::move(snapshot);
+                });
+            if (cancellation.stop_requested())
+                throw std::runtime_error{"Model refresh cancelled."};
+            if (superseded())
+                throw std::runtime_error{"Provider settings changed during model refresh."};
+            if (persist) {
+                LFLOG_DEBUG << "Saved refreshed model catalog for provider " << uuid(id).toStdString();
+                model_changed(id);
+            } else {
+                const auto old = private_observations_.value(id.value);
+                const auto old_row = [&](const ModelDescriptor &row) {
+                    const auto match = std::ranges::find(old, row.id, &ModelDescriptor::id);
+                    return match != old.end() && catalog::encode(*match) == catalog::encode(row);
+                };
+                private_observations_.insert(id.value, snapshot);
+                if (old.size() != snapshot.size() || !std::ranges::all_of(snapshot, old_row))
+                    model_changed(id);
+            }
+            promise.addResult(snapshot);
+            co_return snapshot;
+        } catch (...) {
+            promise.setException(std::current_exception());
+            throw;
+        }
+    }
+
     QCoro::Task<ProviderId> add_provider(ProviderConfig config, CredentialUpdate credential,
                                        std::optional<ModelConfig> model,
                                        std::optional<std::vector<ModelDescriptor>> snapshot = std::nullopt)
@@ -460,7 +661,10 @@ private:
 
     QString database_path_;
     IEventSource &events_;
-    QSet<QUuid> refreshing_;
+    QHash<QString, QFuture<std::vector<ModelDescriptor>>> in_flight_;
+    QHash<QUuid, std::vector<ModelDescriptor>> private_observations_;
+    QHash<QString, qint64> retry_after_;
+    QHash<QUuid, quint64> configuration_revisions_;
 };
 
 } // namespace

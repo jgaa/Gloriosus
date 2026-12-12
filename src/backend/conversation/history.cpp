@@ -1,6 +1,7 @@
 #include "history.h"
 
 #include "../models/catalog_values.h"
+#include "../media/attachments.h"
 #include "../storage/database_task.h"
 
 #include <QCoreApplication>
@@ -22,6 +23,42 @@ QString key(Id<Tag> id)
 {
     return id.value.toString(QUuid::WithoutBraces);
 }
+
+std::pair<QString, std::optional<QString>> encode_prompt(const Message &message)
+{
+    QJsonArray parts;
+    QString plain;
+    for (const auto &part : message.content) {
+        if (const auto *text = std::get_if<TextContent>(&part)) {
+            plain += text->text;
+            parts.append(QJsonObject{{"text", text->text}});
+        } else {
+            parts.append(QJsonObject{{"attachment", ExternalAttachments::serialize(std::get<AttachmentContent>(part))}});
+        }
+    }
+    return {plain, message.content.size() != 1 || ExternalAttachments::present(message)
+        ? std::optional{QString::fromUtf8(QJsonDocument(parts).toJson(QJsonDocument::Compact))}
+        : std::nullopt};
+}
+
+std::vector<Content> decode_prompt(const Statement &row)
+{
+    if (row.isNull(9))
+        return {TextContent{row.text(3)}};
+    const auto doc = QJsonDocument::fromJson(row.text(9).toUtf8());
+    if (!doc.isArray() || doc.array().isEmpty() || doc.array().size() > 2 * ExternalAttachments::max_parts_per_prompt + 1)
+        throw std::runtime_error{"Invalid stored chat prompt parts."};
+    std::vector<Content> parts;
+    for (const auto &part : doc.array()) {
+        const auto item = part.toObject();
+        if (item.value("text").isString())
+            parts.emplace_back(TextContent{item.value("text").toString()});
+        else
+            parts.emplace_back(ExternalAttachments::restore(item.value("attachment").toObject()));
+    }
+    return parts;
+}
+
 
 QUuid read_id(const Statement &row, int column)
 {
@@ -380,14 +417,14 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
             throw std::runtime_error{"This conversation no longer exists in the database."};
         Conversation result{read_summary(header), {}, {}};
         auto turns = db.prepare(R"sql(
-            SELECT position, execution_id, prompt_id, prompt, reply_id, outcome, detail, tool_rounds, answer_snapshot
+            SELECT position, execution_id, prompt_id, prompt, reply_id, outcome, detail, tool_rounds, answer_snapshot, prompt_parts
             FROM conversation_turns WHERE conversation_id=? ORDER BY position
         )sql", key(id));
         while (turns.next()) {
             if (turns.integer(0) != std::ssize(result.executions))
                 throw std::runtime_error{"Invalid conversation turn sequence."};
             const MessageId reply{read_id(turns, 4)};
-            result.messages.push_back({{read_id(turns, 2)}, Message::Role::User, {TextContent{turns.text(3)}}});
+            result.messages.push_back({{read_id(turns, 2)}, Message::Role::User, decode_prompt(turns)});
             result.messages.push_back({reply, Message::Role::Assistant, {}});
             const bool unfinished = turns.isNull(5);
             result.executions.push_back({{read_id(turns, 1)}, reply,
@@ -472,11 +509,12 @@ QCoro::Task<void> History::begin(ConversationSummary summary, int position, Mess
     return database_task(path_, "save conversation prompt", Access::Write,
         [summary = std::move(summary), position, prompt = std::move(prompt), execution](Database &db) {
             write_summary(db, summary, update_sql);
+            const auto [plain, parts] = encode_prompt(prompt);
             db.write(R"sql(
-                INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id, answer_snapshot)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id, answer_snapshot, prompt_parts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             )sql", key(summary.id), position, key(execution.id), key(prompt.id),
-                std::get<TextContent>(prompt.content.at(0)).text, key(execution.reply), encode_answer(execution));
+                plain, key(execution.reply), encode_answer(execution), parts);
         });
 }
 
@@ -540,12 +578,13 @@ QCoro::Task<void> History::rewrite(Conversation conversation, bool create) const
                 const auto &prompt = conversation.messages.at(i * 2);
                 const auto &reply = conversation.messages.at(i * 2 + 1);
                 const auto &state = conversation.executions.at(i);
+                const auto [plain, parts] = encode_prompt(prompt);
                 db.write(R"sql(
                     INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt,
-                        reply_id, outcome, detail, tool_rounds, answer_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                )sql", key(id), i, key(state.id), key(prompt.id), std::get<TextContent>(prompt.content.at(0)).text,
+                        reply_id, outcome, detail, tool_rounds, answer_snapshot, prompt_parts) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )sql", key(id), i, key(state.id), key(prompt.id), plain,
                     key(reply.id), state.outcome ? std::optional{encode_outcome(*state.outcome)} : std::nullopt,
-                    safe_detail(state), encode_rounds(state), encode_answer(state));
+                    safe_detail(state), encode_rounds(state), encode_answer(state), parts);
                 write_parts(db, id, i, reply, state);
                 int position = 0;
                 for (const auto &alternative : conversation.alternatives) {

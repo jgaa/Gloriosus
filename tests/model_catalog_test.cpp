@@ -1,10 +1,12 @@
 #include "modelcatalog.h"
 #include "models/model_service.h"
 #include "storage/database.h"
+#include "storage/database_task.h"
 
 #include <gloriosus/logging.h>
 
 #include <QCoreApplication>
+#include <QJsonArray>
 #include <QEventLoop>
 #include <QTemporaryDir>
 #include <QTcpServer>
@@ -208,8 +210,10 @@ QCoro::Task<void> check_discovery(QString path, const std::ostringstream &logs)
     properties.insert(router_target, R"json({
         "model_alias":"loaded/variant+A% &","default_generation_settings":{"n_ctx":4096,
             "params":{"temperature":0.25,"top_p":0.9}},
-        "endpoint_props":false,"chat_template":"unlogged-template-canary","chat_template_caps":{"supports_tools":true,"supports_tool_calls":true},
-        "modalities":{"vision":true}
+        "endpoint_props":false,"chat_template":"unlogged-template-canary","chat_template_caps":{"supports_tools":true,"supports_tool_calls":true,
+            "reasoning_effort_levels":["quick","deliberate","none","rejected"],
+            "reasoning_effort_rejected":["rejected"]},
+        "modalities":{"vision":true,"audio":false,"video":"malformed"}
     })json");
     properties.insert("/proxy/props?model=text-only&autoload=false", R"json({
         "model_alias":"text-only","n_ctx":2048,
@@ -227,6 +231,16 @@ QCoro::Task<void> check_discovery(QString path, const std::ostringstream &logs)
         && router[0].metadata.contains("chat_template_sha256")
         && router[0].operations.front().combinations.front().optionalInput == std::vector{Modality::Image},
         "The loaded llama.cpp model lost its slot context, defaults, or capabilities.");
+    const auto &parameters = router.front().operations.front().parameters;
+    const auto effort = std::ranges::find_if(parameters, [](const auto &parameter) {
+        return parameter.parameter == InferenceParameter::ReasoningEffort;
+    });
+    const auto media = router.front().metadata.value("native_inputs").toObject();
+    expect(effort != parameters.end() && effort->schema.value("enum") == QJsonArray{"quick", "deliberate", "none"} &&
+        effort->schema.value("rejected") == QJsonArray{"rejected"} &&
+        media.value(QString::number(int(Modality::Audio))).toObject().value("supported") == false &&
+        !media.contains(QString::number(int(Modality::Video))),
+        "Discovery lost custom effort levels, explicit media support states, or rejection metadata.");
     expect(router[1].contextTokens == 2048 && tool_support(router[1]) == Support::Unsupported
         && router[2].contextTokens == 1024 && tool_support(router[2]) == Support::Unknown
         && !router[3].contextTokens && router[3].training_context_tokens == 131072
@@ -261,6 +275,61 @@ QCoro::Task<void> check_discovery(QString path, const std::ostringstream &logs)
     expect(updated != records.end() && updated->discovered && tool_support(*updated->discovered) == Support::Supported
         && updated->effective.context_budget == 3072 && tool_support(updated->effective) == Support::Unsupported,
         "Refresh replaced the model's explicit context budget or tool capability override.");
+
+    const auto sleeping_id = ModelId{id, "sleeping"};
+    response.replace(R"("id":"sleeping","owned_by":"llamacpp","context_length":131072,"status":{"value":"unloaded"})",
+        R"("id":"sleeping","owned_by":"llamacpp","context_length":131072,"status":{"value":"loaded"})");
+    properties.insert("/proxy/props?model=sleeping&autoload=false", R"json({
+        "model_alias":"sleeping","n_ctx":4096,"modalities":{"audio":true}
+    })json");
+    const auto awakened = co_await service->refreshCapabilities(sleeping_id, StoragePolicy::MemoryOnly, true);
+    expect(awakened && awakened->loadState == ModelDescriptor::LoadState::Loaded && awakened->contextTokens == 4096 &&
+        property_requests.contains("/proxy/props?model=sleeping&autoload=false"),
+        "After-use discovery missed the model loaded for private inference.");
+    records = co_await service->modelRecords(id);
+    const auto still_unloaded = std::ranges::find_if(records, [&](const auto &record) { return record.config.id == sleeping_id; });
+    expect(still_unloaded != records.end() && still_unloaded->discovered &&
+        still_unloaded->discovered->loadState == ModelDescriptor::LoadState::Unloaded,
+        "An observation made during private use entered persistent discovery storage.");
+    const auto ordinary = co_await service->refreshCapabilities(sleeping_id, StoragePolicy::Persistent, true);
+    expect(ordinary && ordinary->loadState == ModelDescriptor::LoadState::Loaded && ordinary->contextTokens == 4096,
+        "Ordinary use failed to refresh the now-loaded model independently.");
+
+    const auto already_fresh = property_requests.size();
+    co_await service->refreshCapabilities(loaded_id, StoragePolicy::Persistent);
+    expect(property_requests.size() == already_fresh, "A fresh deployment was needlessly re-inspected.");
+    co_await storage::database_task(path, "age discovery fixture", storage::Access::Write,
+        [id, loaded_id](storage::Database &db) {
+            db.write(R"sql(
+                UPDATE model_discovery SET descriptor = json_set(descriptor, '$.data.metadata.listed_at', 1)
+                WHERE provider_id = ? AND model_id = ?
+            )sql", id.value.toString(QUuid::WithoutBraces), loaded_id.model);
+        });
+    properties.insert(router_target, R"json({
+        "model_alias":"loaded/variant+A% &", "chat_template":"updated template",
+        "modalities":{"vision":false}
+    })json");
+    auto pending = service->refreshCapabilities(loaded_id, StoragePolicy::Persistent);
+    auto concurrent = service->refreshCapabilities(loaded_id, StoragePolicy::Persistent);
+    const auto changed = co_await pending;
+    const auto coalesced = co_await concurrent;
+    expect(changed && changed->metadata.value("native_inputs").toObject()
+        .value(QString::number(int(Modality::Image))).toObject().value("supported") == false &&
+        coalesced && coalesced->metadata == changed->metadata && property_requests.size() == already_fresh + 4,
+        "Stale capability observations survived a template refresh or concurrent refreshes did not coalesce.");
+    expect(!changed->metadata.value("native_inputs").toObject().contains(QString::number(int(Modality::Audio))),
+        "Template invalidation retained a provisional capability from the superseded template.");
+
+    co_await storage::database_task(path, "create legacy descriptor fixture", storage::Access::Write,
+        [id, loaded_id](storage::Database &db) {
+            db.write(R"sql(
+                UPDATE model_discovery SET descriptor = json_remove(descriptor, '$.data.metadata')
+                WHERE provider_id = ? AND model_id = ?
+            )sql", id.value.toString(QUuid::WithoutBraces), loaded_id.model);
+        });
+    const auto legacy = co_await load_inference_target(path, loaded_id, false);
+    expect(legacy.model.discovered && legacy.model.discovered->metadata.isEmpty(),
+        "A deployment saved before capability observations could no longer be loaded.");
 
     response = R"json({"data":[{"id":"single","owned_by":"llamacpp","meta":{"n_ctx":4096}}]})json";
     properties.insert("/proxy/props", R"json({"model_alias":"single","default_generation_settings":{"n_ctx":8192}})json");

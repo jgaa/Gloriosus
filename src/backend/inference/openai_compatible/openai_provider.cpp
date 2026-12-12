@@ -5,6 +5,9 @@
 #include "../http/http_transport.h"
 #include "../http/sse_parser.h"
 #include "model_discovery.h"
+#include "../../media/attachments.h"
+#include <QCoroFuture>
+#include <QtConcurrentRun>
 
 #include <QJsonDocument>
 
@@ -34,7 +37,7 @@ QCoro::Task<std::optional<std::vector<ModelDescriptor>>> Provider::discover(Exec
 {
     if (!config_.discovery_enabled)
         co_return std::nullopt;
-    co_return co_await discover_openai(config_, secret_, context.cancellation);
+    co_return co_await discover_openai(config_, secret_, context.cancellation, context.deadline);
 }
 
 QCoro::Task<InferenceResult> Provider::infer(InferenceRequest request, IInferenceEventSink &events,
@@ -44,9 +47,28 @@ QCoro::Task<InferenceResult> Provider::infer(InferenceRequest request, IInferenc
         throw std::invalid_argument{"The provider has no authorized inference dispatch."};
 
     const bool stream = request.options.streaming.value_or(false);
-    const auto payload = encode_chat(request, dispatch_->max_request_bytes);
-    const auto encoded = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    http::Request post{config_, chat_url(config_), dispatch_->external_endpoints, payload, encoded,
+    const auto encode = [&request, bytes = dispatch_->max_request_bytes, stop = context.cancellation] {
+        auto body = encode_chat(request, bytes, stop);
+        auto json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        if (json.size() > bytes)
+            throw std::invalid_argument{"The encoded inference request exceeds its size limit."};
+        return std::pair{std::move(body), std::move(json)};
+    };
+    std::pair<QJsonObject, QByteArray> wire;
+    if (ExternalAttachments::present(request.messages)) {
+        const auto future = QtConcurrent::run([&encode](QPromise<decltype(wire)> &result) {
+            try {
+                result.addResult(encode());
+            } catch (...) {
+                result.setException(std::current_exception());
+            }
+        });
+        wire = co_await future;
+    } else {
+        wire = encode();
+    }
+    auto &[payload, encoded] = wire;
+    http::Request post{config_, chat_url(config_), dispatch_->external_endpoints, std::move(payload), std::move(encoded),
         secret_, dispatch_->max_request_bytes, dispatch_->max_response_bytes, dispatch_->inactivity, stream};
 
     ChatResponse response{request, events, context.cancellation};
