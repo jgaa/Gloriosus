@@ -118,7 +118,6 @@ set_target_properties(gloriosus PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BIN
 install(TARGETS gloriosus RUNTIME DESTINATION bin)
 install(FILES "${PROJECT_SOURCE_DIR}/eu.lastviking.Gloriosus.desktop" DESTINATION share/applications)
 install(FILES icons/eu.lastviking.Gloriosus.png DESTINATION share/icons/hicolor/256x256/apps)
-install(FILES icons/eu.lastviking.Gloriosus.svg DESTINATION share/icons/hicolor/scalable/apps)
 
 if(TARGET gloriosus-luau-worker)
     add_dependencies(gloriosus gloriosus-luau-worker)
