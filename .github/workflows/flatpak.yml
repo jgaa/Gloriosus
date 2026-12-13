@@ -52,7 +52,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          sudo apt-get install -y --no-install-recommends elfutils flatpak flatpak-builder
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           manifest="$(flatpak-builder --show-manifest eu.lastviking.Gloriosus.yml)"
           runtime="$(jq -er '.runtime + "//" + .["runtime-version"]' <<< "$manifest")"
