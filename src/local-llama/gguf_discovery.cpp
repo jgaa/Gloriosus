@@ -1,0 +1,279 @@
+#include "gguf_discovery.h"
+#include "llama_runtime.h"
+
+#include <gguf.h>
+
+#include <QCoroFuture>
+#include <QCryptographicHash>
+#include <QDir>
+#include <QDirListing>
+#include <QFile>
+#include <QFileInfo>
+#include <QRegularExpression>
+#include <QSet>
+#include <QPromise>
+#include <QHash>
+#include <QtConcurrentRun>
+#include <QtEndian>
+
+#include <stdexcept>
+
+namespace gloriosus::local_llama {
+namespace {
+
+constexpr quint64 max_header = 32 * 1024 * 1024;
+constexpr auto max_tensors = 32768;
+constexpr auto max_shards = 128;
+constexpr auto max_models = 256;
+
+void require(bool valid, const char *reason)
+{
+    if (!valid)
+        throw std::invalid_argument{reason};
+}
+
+bool stopped(const ExecutionContext &context)
+{
+    return context.cancellation.stop_requested() ||
+        (context.deadline && std::chrono::steady_clock::now() >= *context.deadline);
+}
+
+void check_interrupted(const ExecutionContext &context)
+{
+    if (stopped(context))
+        throw std::runtime_error{"GGUF discovery was interrupted."};
+}
+
+using Gguf = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
+
+Gguf inspect_file(const QString &path, const ExecutionContext &context)
+{
+    check_interrupted(context);
+    const QFileInfo info(path);
+    require(info.isAbsolute() && info.isFile() && info.suffix().compare(u"gguf", Qt::CaseInsensitive) == 0,
+            "A registered GGUF file is unavailable or unsupported.");
+    QFile file{path};
+    require(file.open(QIODevice::ReadOnly), "A registered GGUF file could not be opened.");
+    const auto header = file.read(24);
+    require(header.size() == 24 && header.startsWith("GGUF") &&
+            qFromLittleEndian<quint64>(header.constData() + 8) <= max_tensors &&
+            qFromLittleEndian<quint64>(header.constData() + 16) <= 4096,
+            "A registered GGUF file has an invalid or oversized header.");
+    require(file.size() >= header.size(), "A registered GGUF file changed while opening it.");
+    const auto file_size = static_cast<quint64>(file.size());
+    const auto limit = std::min(file_size, max_header);
+    struct Input {
+        QFile &file;
+        const ExecutionContext &context;
+    } input{file, context};
+    const auto reader = [](void *user, void *target, uint64_t offset, size_t count) -> size_t {
+        const auto &source = *static_cast<const Input *>(user);
+        if (stopped(source.context) ||
+            (source.file.pos() != static_cast<qint64>(offset) && !source.file.seek(static_cast<qint64>(offset))))
+            return 0;
+        return static_cast<size_t>(std::max<qint64>(0, source.file.read(static_cast<char *>(target), count)));
+    };
+    Gguf result{gguf_init_from_callback(reader, &input, 64 * 1024, limit, {.no_alloc = true, .ctx = nullptr}), gguf_free};
+    check_interrupted(context);
+    require(result != nullptr, "A registered GGUF file has invalid or oversized metadata.");
+    const auto tensors = gguf_get_n_tensors(result.get());
+    const auto data_start = gguf_get_data_offset(result.get());
+    require(tensors > 0 && data_start <= file_size, "A registered GGUF file contains no tensor data.");
+    const auto last_offset = gguf_get_tensor_offset(result.get(), tensors - 1);
+    const auto last_size = gguf_get_tensor_size(result.get(), tensors - 1);
+    require(last_offset <= file_size - data_start && last_size <= file_size - data_start - last_offset,
+            "A registered GGUF file has truncated tensor data.");
+    return result;
+}
+
+QByteArrayView string_value(const gguf_context *metadata, const char *key)
+{
+    const auto id = gguf_find_key(metadata, key);
+    return id >= 0 && gguf_get_kv_type(metadata, id) == GGUF_TYPE_STRING
+        ? QByteArrayView(gguf_get_val_str(metadata, id)) : QByteArrayView{};
+}
+
+std::optional<quint64> unsigned_value(const gguf_context *metadata, const char *key)
+{
+    const auto id = gguf_find_key(metadata, key);
+    if (id < 0)
+        return std::nullopt;
+    switch (gguf_get_kv_type(metadata, id)) {
+    case GGUF_TYPE_UINT16: return gguf_get_val_u16(metadata, id);
+    case GGUF_TYPE_UINT32: return gguf_get_val_u32(metadata, id);
+    case GGUF_TYPE_UINT64: return gguf_get_val_u64(metadata, id);
+    case GGUF_TYPE_INT32: {
+        const auto value = gguf_get_val_i32(metadata, id);
+        if (value >= 0)
+            return static_cast<quint64>(value);
+        break;
+    }
+    default: break;
+    }
+    throw std::invalid_argument{"A registered GGUF file has malformed numeric metadata."};
+}
+
+bool projector(const gguf_context *metadata)
+{
+    return string_value(metadata, "general.architecture") == "clip";
+}
+
+const QRegularExpression &shard_pattern()
+{
+    static const QRegularExpression expression{QStringLiteral(R"(^(.+)-(\d{5})-of-(\d{5})\.gguf$)"),
+                                               QRegularExpression::CaseInsensitiveOption};
+    return expression;
+}
+
+void resolve_directory(LocalModelConfig &model, const ExecutionContext &context)
+{
+    if (model.files.size() != 1)
+        return;
+    const QFileInfo directory{model.files.front()};
+    if (!directory.isAbsolute() || !directory.isDir())
+        return;
+    constexpr int max_entries = 512;
+    int entries = 0;
+    QString primary;
+    for (const auto &entry : QDirListing(directory.absoluteFilePath())) {
+        check_interrupted(context);
+        require(++entries <= max_entries, "Too many entries in the registered GGUF directory.");
+        if (!entry.isFile() || entry.suffix().compare(u"gguf", Qt::CaseInsensitive) != 0)
+            continue;
+        const auto split = shard_pattern().match(entry.fileName());
+        if (split.hasMatch() && split.captured(2).toInt() != 1)
+            continue;
+        if (projector(inspect_file(entry.filePath(), context).get()))
+            continue;
+        require(primary.isEmpty(), "Multiple models were found. Register a specific GGUF file from this directory.");
+        primary = entry.filePath();
+    }
+    require(!primary.isEmpty(), "No GGUF model was found in the registered directory.");
+    model.files = {std::move(primary)};
+}
+
+QStringList ordered_files(QStringList files, quint64 declared_count)
+{
+    if (declared_count == 1) {
+        require(files.size() == 1, "A single-file GGUF model has multiple registered parts.");
+        const auto match = shard_pattern().match(QFileInfo(files.front()).fileName());
+        require(!match.hasMatch() || match.captured(3).toInt() == 1,
+                "A split GGUF filename does not agree with the file metadata.");
+        return files;
+    }
+    require(declared_count > 1 && declared_count <= max_shards,
+            "A GGUF model exceeds the supported number of parts.");
+    const QFileInfo primary{files.front()};
+    const auto match = shard_pattern().match(primary.fileName());
+    require(match.hasMatch() && match.captured(2).toInt() == 1 && match.captured(3).toULongLong() == declared_count,
+            "Register the first part of the split GGUF model.");
+    QStringList expected;
+    for (quint64 index = 1; index <= declared_count; ++index) {
+        const auto filename = QStringLiteral("%1-%2-of-%3.%4").arg(match.captured(1))
+            .arg(index, 5, 10, QLatin1Char('0')).arg(match.captured(3), primary.suffix());
+        expected.append(primary.dir().filePath(filename));
+    }
+    if (files.size() != 1)
+        require(files == expected, "Registered GGUF model parts are missing or out of order.");
+    return expected;
+}
+
+GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context)
+{
+    require(!model.files.empty() && model.files.size() <= max_shards, "Register a GGUF model file first.");
+    resolve_directory(model, context);
+    const auto first = inspect_file(model.files.front(), context);
+    const auto architecture = string_value(first.get(), "general.architecture");
+    require(!architecture.empty() && architecture.size() <= 64 && !projector(first.get()),
+            "The primary GGUF file does not describe a supported model.");
+    const auto count = unsigned_value(first.get(), "split.count").value_or(1);
+    model.files = ordered_files(std::move(model.files), count);
+    if (count > 1) {
+        const auto total = unsigned_value(first.get(), "split.tensors.count");
+        require(unsigned_value(first.get(), "split.no") == 0 && total && *total <= max_tensors,
+                "The first GGUF part is missing split metadata.");
+        QSet<QByteArray> tensor_names;
+        const auto add_tensors = [&](const gguf_context *metadata) {
+            const auto count = gguf_get_n_tensors(metadata);
+            require(count <= static_cast<qint64>(*total) - tensor_names.size(),
+                    "The GGUF parts exceed the total tensor count.");
+            for (qint64 index = 0; index < count; ++index) {
+                check_interrupted(context);
+                const QByteArray name{gguf_get_tensor_name(metadata, index)};
+                require(!tensor_names.contains(name), "The GGUF parts contain a duplicate tensor.");
+                tensor_names.insert(name);
+            }
+        };
+        add_tensors(first.get());
+        for (qsizetype index = 1; index < model.files.size(); ++index) {
+            const auto part = inspect_file(model.files[index], context);
+            const auto part_architecture = string_value(part.get(), "general.architecture");
+            require((part_architecture.empty() || part_architecture == architecture) &&
+                    unsigned_value(part.get(), "split.count") == count &&
+                    unsigned_value(part.get(), "split.no") == static_cast<quint64>(index) &&
+                    unsigned_value(part.get(), "split.tensors.count") == total,
+                    "The registered GGUF parts do not belong to one ordered split model.");
+            add_tensors(part.get());
+        }
+        require(static_cast<quint64>(tensor_names.size()) == *total, "The GGUF parts disagree with the total tensor count.");
+    }
+
+    ModelDescriptor descriptor;
+    descriptor.id = model.id;
+    descriptor.loadState = ModelDescriptor::LoadState::Unloaded;
+    const auto name = string_value(first.get(), "general.name");
+    descriptor.name = QString::fromUtf8(name.first(std::min<qsizetype>(256, name.size())));
+    if (descriptor.name.isEmpty())
+        descriptor.name = QFileInfo(model.files.front()).completeBaseName().left(256);
+    descriptor.metadata.insert("architecture", QString::fromUtf8(architecture));
+    descriptor.metadata.insert("source", "GGUF metadata");
+    if (const auto file_type = unsigned_value(first.get(), "general.file_type"); file_type && *file_type <= INT_MAX)
+        descriptor.metadata.insert("gguf_file_type", static_cast<int>(*file_type));
+    const auto context_key = architecture.toByteArray() + ".context_length";
+    if (const auto training = unsigned_value(first.get(), context_key.constData()); training && *training > 0)
+        descriptor.training_context_tokens = training;
+    if (const auto text = string_value(first.get(), "tokenizer.chat_template"); !text.empty())
+        descriptor.metadata.insert("chat_template_sha256", QString::fromLatin1(
+            QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex()));
+    if (model.projector) {
+        const auto projection = inspect_file(*model.projector, context);
+        require(projector(projection.get()), "The registered projector is not a GGUF projector.");
+        for (const auto *key : {"clip.has_vision_encoder", "clip.has_audio_encoder"}) {
+            const auto id = gguf_find_key(projection.get(), key);
+            if (id >= 0 && gguf_get_kv_type(projection.get(), id) == GGUF_TYPE_BOOL)
+                descriptor.metadata.insert(QLatin1String(key), gguf_get_val_bool(projection.get(), id));
+        }
+    }
+    return {std::move(model), std::move(descriptor), options};
+}
+
+} // namespace
+
+QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionContext context)
+{
+    require(profile.models.size() <= max_models, "Too many GGUF models are registered with this provider.");
+    const auto future = QtConcurrent::run([profile = std::move(profile), context](QPromise<std::vector<GgufModel>> &promise) {
+        try {
+            initialize_logging();
+            check_interrupted(context);
+            validate_profile(profile);
+            QHash<QUuid, QJsonObject> defaults;
+            for (const auto &group : profile.groups)
+                defaults.insert(group.id.value, group.load_defaults);
+            std::vector<GgufModel> result;
+            result.reserve(profile.models.size());
+            for (auto &model : profile.models) {
+                const auto options = resolve_load_options(profile.load_defaults, defaults.value(model.residency_group.value),
+                                                          model.load_overrides);
+                result.push_back(inspect_model(std::move(model), options, context));
+            }
+            check_interrupted(context);
+            promise.addResult(std::move(result));
+        } catch (...) {
+            promise.setException(std::current_exception());
+        }
+    });
+    co_return co_await future;
+}
+
+} // namespace gloriosus::local_llama

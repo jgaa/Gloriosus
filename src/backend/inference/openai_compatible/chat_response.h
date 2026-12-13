@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../http/sse_parser.h"
+
 #include <gloriosus/iinferenceeventsink.h>
 
 #include <QSet>
@@ -11,7 +13,7 @@ namespace gloriosus::inference::openai {
 class ChatResponse {
 public:
     ChatResponse(const InferenceRequest &request, IInferenceEventSink &sink, std::stop_token cancellation);
-    QCoro::Task<void> json(QByteArrayView payload);
+    QCoro::Task<void> consume(QByteArray payload);
     QCoro::Task<InferenceResult> finish();
 
 private:
@@ -26,6 +28,7 @@ private:
         QString arguments;
     };
 
+    QCoro::Task<void> json(QByteArrayView payload);
     QCoro::Task<void> choice(QJsonObject value);
     QCoro::Task<void> tool(QJsonObject value, int position);
     QCoro::Task<void> publish(quint64 part, InferenceEvent::Payload payload);
@@ -36,6 +39,9 @@ private:
     IInferenceEventSink &sink_;
     std::stop_token cancellation_;
 
+    http::SseParser parser_;
+    QByteArray json_;
+    bool terminal_ = false;
     Text reasoning_;
     Text answer_;
     std::map<int, Call> calls_;

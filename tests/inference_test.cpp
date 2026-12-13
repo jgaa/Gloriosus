@@ -294,6 +294,46 @@ QCoro::Task<void> check_translation(QString path)
         "Cancelled translation reached the provider or lacked a terminal log.");
 }
 
+QCoro::Task<void> check_embedded(QString path, QString model_file)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize embedded provider database.");
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    const auto types = co_await models->providerTypes();
+    expect(std::ranges::any_of(types, [](const auto &type) {
+        return type.key == QLatin1String(embedded_llama_type) && type.name == QStringLiteral("Embedded llama");
+    }), "Embedded llama is missing from Add provider.");
+    ProviderConfig draft;
+    draft.name = QStringLiteral("Private embedded fixture");
+    draft.type = QString::fromLatin1(embedded_llama_type);
+    draft.deployment = ProviderConfig::Deployment::LocalLibrary;
+    draft.options.insert("model_file", model_file);
+    const auto provider = co_await models->addProvider(draft, {});
+    const auto settings = co_await models->providers();
+    expect(settings.size() == 1 && settings.front().id == provider && settings.front().endpoint.isEmpty() &&
+               private_inference_provider(settings.front().deployment), "The embedded provider did not save as private and local.");
+    const auto catalog = co_await models->models();
+    expect(catalog.size() == 1 && catalog.front().id.provider == provider, "The GGUF model was not added to the catalog.");
+    inference::Accounting accounting(path);
+    execution::Registry registry;
+    auto service = inference::make_service(path, registry, accounting, {}, {}, models.get());
+    execution::Policy policy;
+    policy.models = {catalog.front().id};
+    policy.storage = StoragePolicy::MemoryOnly;
+    policy.budget.attempts = 2;
+    policy.budget.output_tokens = 64;
+    const auto execution = registry.registerExecution(policy);
+    for (const bool streaming : {true, false}) {
+        auto request = make_request(catalog.front().id, streaming);
+        request.options.max_output_tokens = 16;
+        request.messages.back().content = {TextContent{QStringLiteral("Tell me a story about a dragon.")}};
+        Sink sink;
+        const auto result = co_await service->infer(next_id(), request, sink, ExecutionContext{execution, {}, {}});
+        expect(!result.content.empty() && result.statistics.usage.outputTokens > 0,
+               "The embedded private model returned no normalized inference output.");
+    }
+}
+
 QCoro::Task<void> check_inference(QString path)
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize inference fixture database.");
@@ -1038,6 +1078,12 @@ int main(int argc, char **argv)
     const QTemporaryDir directory;
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
+        if (argc == 3 && QByteArrayView(argv[1]) == "--embedded") {
+            if (QByteArrayView(argv[2]).isEmpty())
+                return 77;
+            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2])));
+            return 0;
+        }
         QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
         QCoro::waitFor(check_composer(directory.filePath(QStringLiteral("composer.sqlite3"))));

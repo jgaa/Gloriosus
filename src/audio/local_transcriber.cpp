@@ -1,5 +1,9 @@
 #include "local_transcriber.h"
 
+#ifdef GLORIOSUS_LOCAL_LLAMA
+#include "llama_runtime.h"
+#endif
+
 #include <gloriosus/logging.h>
 
 #include <QCoroFuture>
@@ -47,6 +51,9 @@ TranscriptionResult recognize(const QString &path, const WhisperWeights &weights
 
     // The library can include decoder text and prompt tokens in diagnostics.
     static const bool logging_configured = [] {
+#ifdef GLORIOSUS_LOCAL_LLAMA
+        local_llama::initialize_logging();
+#endif
         whisper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
         return true;
     }();

@@ -3,7 +3,6 @@
 #include "chat_request.h"
 #include "chat_response.h"
 #include "../http/http_transport.h"
-#include "../http/sse_parser.h"
 #include "model_discovery.h"
 #include "../../media/attachments.h"
 #include <QCoroFuture>
@@ -72,34 +71,10 @@ QCoro::Task<InferenceResult> Provider::infer(InferenceRequest request, IInferenc
         secret_, dispatch_->max_request_bytes, dispatch_->max_response_bytes, dispatch_->inactivity, stream};
 
     ChatResponse response{request, events, context.cancellation};
-    http::SseParser parser;
-    QByteArray json;
-    bool terminal = false;
-    const http::Consumer consume = [&](QByteArray chunk) -> QCoro::Task<void> {
-        if (!stream) {
-            json.append(chunk);
-            co_return;
-        }
-        auto batch = parser.feed(chunk);
-        for (const auto &event : batch.events) {
-            if (terminal || event.type != "message")
-                throw std::runtime_error{"Unexpected event from the inference server."};
-            if (event.data == "[DONE]")
-                terminal = true;
-            else
-                co_await response.json(event.data);
-        }
-        if (batch.failed)
-            throw std::runtime_error{"The inference event stream exceeded a framing limit."};
+    const http::Consumer consume = [&](QByteArray chunk) {
+        return response.consume(std::move(chunk));
     };
     co_await http::post(std::move(post), context.cancellation, dispatch_->before_post, consume);
-
-    if (stream) {
-        if (!parser.finish() || !terminal)
-            throw std::runtime_error{"The inference event stream ended without a terminal marker."};
-    } else {
-        co_await response.json(json);
-    }
     co_return co_await response.finish();
 }
 

@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 16;
+    constexpr int latest_version = 17;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -76,6 +76,27 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
+
+    if (!run_sql(path, R"sql(
+        INSERT INTO provider_config VALUES ('fixture', 'openai-compatible', 'Fixture', 1, 1, 'http://localhost', 1, '{}', '{}');
+        INSERT INTO provider_credential VALUES ('fixture', 'fixture-key');
+        INSERT INTO model_config VALUES ('fixture', 'fixture-model', 1, 1, '{}', '{}');
+        INSERT INTO model_discovery VALUES ('fixture', 'fixture-model', '{}');
+        UPDATE config SET value=16 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, R"sql(
+        CREATE TEMP TABLE check_migration(ok INTEGER CHECK(ok=1));
+        INSERT INTO check_migration SELECT EXISTS (
+            SELECT 1 FROM provider_config AS p
+            JOIN provider_credential AS c ON c.provider_id=p.id
+            JOIN model_config AS m ON m.provider_id=p.id
+            JOIN model_discovery AS d USING (provider_id, model_id)
+            WHERE p.id='fixture' AND c.secret='fixture-key' AND d.descriptor='{}'
+        );
+    )sql")) {
+        std::cerr << "Provider migration did not preserve the credentials and catalog\n";
+        return 1;
+    }
 
     if (!run_sql(path, "UPDATE config SET value=2147483648 WHERE key='schema_version'") ||
         QCoro::waitFor(initialize_database(path)) || !has_version(path, 2147483648LL)) {

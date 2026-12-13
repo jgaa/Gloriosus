@@ -9,6 +9,7 @@
 #include "approvalmodel.h"
 #include "tools/approvals.h"
 #include "chatmodel.h"
+#include "modelcatalog.h"
 #include "conversation/conversation_service.h"
 #include "models/model_service.h"
 #include "storage/database.h"
@@ -1308,6 +1309,56 @@ QCoro::Task<void> check_restricted_export(IModelService &models)
     co_await model.shutdown();
 }
 
+QCoro::Task<void> check_embedded_settings(const QString &path, const QString &fixture)
+{
+    IEventSource source;
+    auto service = make_model_service(path, source);
+    ModelCatalog catalog{*service, source};
+    QQmlEngine engine;
+    QQuickWindow window;
+    window.resize(450, 580);
+    QQmlComponent component{&engine};
+    component.loadFromModule("Gloriosus", "ModelsPane");
+    std::unique_ptr<QQuickItem> pane{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+        {"catalog", QVariant::fromValue(&catalog)}, {"uiScale", 1.5},
+        {"width", window.width()}, {"height", window.height()}
+    }))};
+    if (!pane)
+        throw std::runtime_error{component.errorString().toStdString()};
+    pane->setParentItem(window.contentItem());
+    window.show();
+    std::exception_ptr failure;
+    try {
+        catalog.refresh();
+        co_await until([&] { return !catalog.busy() && !catalog.providerTypes().isEmpty(); });
+        QMetaObject::invokeMethod(pane.get(), "chooseProvider");
+        auto *dialog = pane->findChild<QObject *>("modelProviderDialog");
+        auto *content = dialog ? dialog->property("contentItem").value<QQuickItem *>() : nullptr;
+        expect(content != nullptr, "The Add provider dialog did not open.");
+        const auto choice = [&] { return find_item(*content, QStringLiteral("modelProviderType-local-llama")); };
+        co_await until([&] { return choice() != nullptr; });
+        QMetaObject::invokeMethod(choice(), "clicked");
+        auto *fields = pane->findChild<QQuickItem *>("modelProviderFields");
+        auto *endpoint = fields ? fields->findChild<QQuickItem *>("modelProviderEndpoint") : nullptr;
+        auto *secret = fields ? fields->findChild<QQuickItem *>("modelProviderSecret") : nullptr;
+        auto *picker = fields ? fields->findChild<QQuickItem *>("embeddedModelFilePicker") : nullptr;
+        auto *save = dialog->findChild<QQuickItem *>("saveModelProvider");
+        expect(picker && picker->isVisible() && endpoint && !endpoint->isVisible() && secret && !secret->isVisible() &&
+                   save && !save->isEnabled(), "Embedded llama showed unexpected settings before selecting a GGUF.");
+        fields->setProperty("modelFile", QUrl::fromLocalFile(fixture));
+        expect(save->isEnabled(), "Selecting a GGUF did not enable Save provider.");
+        QMetaObject::invokeMethod(save, "clicked");
+        co_await until([&] { return !catalog.busy() && catalog.providers().size() == 1; });
+        expect(catalog.providers().front().toMap().value("deployment").toInt() == int(ProviderConfig::Deployment::LocalLibrary),
+               "The settings saved the embedded provider with the wrong deployment.");
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    catalog.stop();
+    if (failure)
+        std::rethrow_exception(failure);
+}
+
 QCoro::Task<void> check_mcp_ui(const QString &path)
 {
     IEventSource source;
@@ -1392,6 +1443,16 @@ int main(int argc, char **argv)
     const inference::SessionLog session_log{&session_handler, {}};
     const auto service = chat::make_service(inference, registry, events, {}, session_log);
     try {
+        if (argc == 3 && QByteArrayView(argv[1]) == "--embedded-settings") {
+            if (QByteArrayView(argv[2]).isEmpty())
+                return 77;
+            const QTemporaryDir directory;
+            expect(directory.isValid(), "Cannot create embedded provider profile.");
+            const auto path = directory.filePath("embedded.sqlite");
+            expect(QCoro::waitFor(storage::initialize_database(path)), "Cannot create embedded settings database.");
+            QCoro::waitFor(check_embedded_settings(path, QString::fromLocal8Bit(argv[2])));
+            return 0;
+        }
         QCoro::waitFor(check(*service, events, inference));
         QCoro::waitFor(check_profile_options());
 
@@ -1416,7 +1477,7 @@ int main(int argc, char **argv)
         const auto contains = [](const std::string &text, const char *entry) {
             return text.find(entry) != std::string::npos;
         };
-        expect(contains(diagnostics, "/Variant: provider is not configured as a private server") &&
+        expect(contains(diagnostics, "/Variant: provider is not configured for private inference") &&
             contains(diagnostics, "/Variant: eligible for chat") && contains(diagnostics, "Starting chat execution") &&
             contains(diagnostics, "Safe server failure.") && !contains(diagnostics, "private diagnostic test prompt"),
             "Chat diagnostics did not record eligibility and execution outcomes safely.");

@@ -1,6 +1,10 @@
 #include "model_service.h"
 
 #include "catalog_values.h"
+
+#ifdef GLORIOSUS_LOCAL_LLAMA
+#include "../inference/embedded_llama_provider.h"
+#endif
 #include "../inference/openai_compatible/model_discovery.h"
 #include "../storage/database_task.h"
 #include "../inference/openai_compatible/openai_provider.h"
@@ -107,6 +111,11 @@ void write_model(Database &db, const ModelConfig &config, bool replace)
     if (!provider.next())
         throw std::invalid_argument{"The provider no longer exists."};
 
+    if (config.manual) {
+        auto kind = db.prepare("SELECT type FROM provider_config WHERE id = ?", uuid(config.id.provider));
+        if (kind.next() && kind.text(0) == QLatin1String(embedded_llama_type))
+            throw std::invalid_argument{"Change the GGUF file in Embedded llama provider settings."};
+    }
     auto existing = db.prepare(R"sql(
         SELECT m.manual OR d.model_id IS NOT NULL
         FROM model_config AS m LEFT JOIN model_discovery AS d USING (provider_id, model_id)
@@ -258,12 +267,37 @@ bool same_discovery_settings(const DiscoveryConnection &a, const DiscoveryConnec
         a.config.discovery_enabled == b.config.discovery_enabled && a.secret == b.secret;
 }
 
+bool embedded(const ProviderConfig &config)
+{
+    return config.type == QLatin1String(embedded_llama_type);
+}
+
+void validate_provider_credential(const ProviderConfig &config, const CredentialUpdate &credential)
+{
+    catalog::validate(credential);
+    if (embedded(config) && credential.action == CredentialUpdate::Action::Replace)
+        throw std::invalid_argument{"Embedded llama does not accept API credentials."};
+}
+
 QCoro::Task<std::vector<ModelDescriptor>> discover(ProviderConfig config, QString secret,
                                                        std::stop_token cancellation,
     std::optional<std::chrono::steady_clock::time_point> deadline = {})
 {
-    inference::openai::Provider provider{std::move(config), std::move(secret)};
-    auto models = co_await provider.discover(ExecutionContext{{}, cancellation, deadline});
+    std::optional<std::vector<ModelDescriptor>> models;
+    const ExecutionContext context{{}, cancellation, deadline};
+    if (embedded(config)) {
+#ifdef GLORIOSUS_LOCAL_LLAMA
+        if (!secret.isEmpty())
+            throw std::invalid_argument{"Embedded llama does not accept API credentials."};
+        inference::EmbeddedLlamaProvider provider{std::move(config)};
+        models = co_await provider.discover(context);
+#else
+        throw std::invalid_argument{"Embedded llama is unavailable in this build."};
+#endif
+    } else {
+        inference::openai::Provider provider{std::move(config), std::move(secret)};
+        models = co_await provider.discover(context);
+    }
     if (!models)
         throw std::invalid_argument{"Discovery is disabled for this provider."};
     co_return std::move(*models);
@@ -277,7 +311,7 @@ public:
     QCoro::Task<std::vector<ProviderType>> providerTypes() override
     {
         const QJsonObject path_schema{{QStringLiteral("type"), QStringLiteral("string")}};
-        co_return std::vector<ProviderType>{{
+        std::vector<ProviderType> types{{
             QString::fromLatin1(catalog::openai_compatible),
             QCoreApplication::translate("ModelService", "General OpenAI"),
             QCoreApplication::translate("ModelService", "OpenAI-compatible servers, including llama.cpp."),
@@ -289,6 +323,12 @@ public:
             },
             true
         }};
+#ifdef GLORIOSUS_LOCAL_LLAMA
+        types.push_back({QString::fromLatin1(embedded_llama_type),
+            QCoreApplication::translate("ModelService", "Embedded llama"),
+            QCoreApplication::translate("ModelService", "Load a GGUF model on this device for private chats."), {}, true});
+#endif
+        co_return types;
     }
 
     QCoro::Task<std::vector<ProviderConfig>> providers() override
@@ -314,7 +354,7 @@ public:
         CredentialUpdate credential, std::stop_token cancellation) override
     {
         catalog::validate(config);
-        catalog::validate(credential);
+        validate_provider_credential(config, credential);
         if (config.id.isValid() || !config.enabled || !config.discovery_enabled)
             throw std::invalid_argument{"Enable discovery to refresh a new provider."};
         co_return co_await discover(std::move(config), std::move(credential.secret), cancellation);
@@ -337,9 +377,13 @@ public:
         const auto id = config.id;
         ++configuration_revisions_[id.value];
         private_observations_.remove(id.value);
-        const auto update = [config = std::move(config), credential = std::move(credential)](Database &db) {
-            catalog::validate(config);
-            catalog::validate(credential);
+        catalog::validate(config);
+        validate_provider_credential(config, credential);
+        std::optional<std::vector<ModelDescriptor>> local_snapshot;
+        if (embedded(config))
+            local_snapshot = co_await discover(config, {}, {});
+        const auto update = [config = std::move(config), credential = std::move(credential),
+                             local_snapshot = std::move(local_snapshot)](Database &db) {
             auto row = db.prepare("SELECT endpoint, deployment, discovery_enabled, options FROM provider_config WHERE id = ?", uuid(config.id));
             const bool invalidate = row.next() && (row.text(0) != QString::fromLatin1(config.endpoint.toEncoded()) ||
                 row.integer(1) != int(config.deployment) || row.integer(2) != int(config.discovery_enabled) ||
@@ -354,7 +398,9 @@ public:
             if (!db.changes())
                 throw std::invalid_argument{"The provider no longer exists or its type changed."};
             write_credential(db, config.id, credential);
-            if (invalidate) {
+            if (local_snapshot) {
+                replace_snapshot(db, config.id, *local_snapshot);
+            } else if (invalidate) {
                 auto discovered = db.prepare("SELECT model_id FROM model_discovery WHERE provider_id = ?", uuid(config.id));
                 std::vector<QString> native_ids;
                 while (discovered.next())
@@ -390,15 +436,20 @@ public:
     {
         co_return co_await database_task(database_path_, "list selectable models", Access::Read, [](Database &db) {
             auto rows = db.prepare(R"sql(
-                SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor
+                SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor, p.type
                 FROM model_config AS m JOIN provider_config AS p ON p.id = m.provider_id
                 LEFT JOIN model_discovery AS d USING (provider_id, model_id)
                 WHERE m.enabled = 1 AND p.enabled = 1 AND (m.manual = 1 OR d.model_id IS NOT NULL)
                 ORDER BY p.name COLLATE NOCASE, p.id, m.model_id
             )sql");
             std::vector<ModelDescriptor> values;
-            while (rows.next())
+            while (rows.next()) {
+#ifndef GLORIOSUS_LOCAL_LLAMA
+                if (rows.text(7) == QLatin1String(embedded_llama_type))
+                    continue;
+#endif
                 values.push_back(read_record(rows).effective);
+            }
             return values;
         });
     }
@@ -476,6 +527,8 @@ public:
             co_return std::nullopt;
         const bool persistent = storage == StoragePolicy::Persistent;
         auto known = target.model.discovered;
+        if (embedded(target.provider))
+            co_return known;
         if (!persistent) {
             const auto rows = private_observations_.value(id.provider.value);
             const auto match = std::ranges::find_if(rows, [&](const auto &model) { return model.id == id; });
@@ -620,8 +673,15 @@ private:
         if (config.id.isValid() || (model && model->id.provider.isValid()))
             throw std::invalid_argument{"A new provider must use an assigned provider ID."};
         const ProviderId id{QUuid::createUuid()};
-        const bool has_models = model.has_value() || snapshot.has_value();
         config.id = id;
+        catalog::validate(config);
+        validate_provider_credential(config, credential);
+        if (embedded(config)) {
+            if (model)
+                throw std::invalid_argument{"Select a GGUF file to add an embedded model."};
+            snapshot = co_await discover(config, {}, {});
+        }
+        const bool has_models = model.has_value() || snapshot.has_value();
         const auto insert = [config = std::move(config), credential = std::move(credential),
                              model = std::move(model), snapshot = std::move(snapshot)](Database &db) mutable {
             insert_provider(db, config, credential);

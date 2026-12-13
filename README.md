@@ -15,6 +15,8 @@ The Qt desktop skeleton includes six panes for features currently in development
 
 Use CMake 3.24+, a C++20 compiler, Ninja, SQLite 3.37+ development files, and Qt 6.8+ with Qt Network, Qt Concurrent, Qt Multimedia, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
 
+For a native Linux build, install the [Vulkan build dependencies](#vulkan-on-linux) before running CMake. The Vulkan backend is enabled by default with Embedded llama.
+
 ```sh
 git submodule update --init externals/logfault externals/qcoro externals/luau externals/whisper.cpp externals/ggml
 cmake -S . -B build -G Ninja
@@ -28,6 +30,35 @@ The context tests use deterministic providers to exercise all five policies,
 including Smart's scoped event tools and batched JSON path.
 
 For Native Light and Dark on KDE, install the KF6 ColorScheme development package and the Breeze color schemes. CMake enables the KDE integration when KF6 ColorScheme is available. The Flatpak enables it through the KDE SDK.
+
+### Vulkan on Linux
+
+In addition to the general build dependencies above, install the Vulkan development files, the `glslc` shader compiler, and the SPIR-V headers. On Debian or Ubuntu, run:
+
+```sh
+sudo apt install libvulkan-dev glslc spirv-headers
+```
+
+From the repository root, initialize the submodules and configure with Vulkan enabled. The explicit CMake options also work with an existing build directory that cached older defaults.
+
+```sh
+git submodule update --init externals/logfault externals/qcoro externals/luau externals/whisper.cpp externals/ggml
+cmake -S . -B build -G Ninja -DGLORIOSUS_LOCAL_LLAMA=ON -DGGML_VULKAN=ON
+cmake --build build
+./build/bin/gloriosus
+```
+
+If CMake reports `missing: glslc`, install `glslc`. If it cannot find `SPIRV-HeadersConfig.cmake`, install `spirv-headers`. Rerun CMake after installing the missing package.
+
+Running with GPU acceleration also requires a working Vulkan driver for your GPU. For a CPU-only build, configure with `-DGGML_VULKAN=OFF`.
+
+### Embedded llama
+
+CMake downloads the pinned llama.cpp source on the first configure. The Flatpak manifest supplies the pinned llama.cpp and SPIR-V Headers archives before the sandboxed build.
+
+In **Settings → Models → Add provider**, choose **Embedded llama** and select a local GGUF model. The provider uses compatible Vulkan devices automatically and runs on CPU when none are available. It supports private chats without a server URL or API key and releases the model after each invocation.
+
+Set `-DGLORIOSUS_LOCAL_LLAMA=OFF` to omit the provider.
 
 ## Flatpak
 

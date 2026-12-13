@@ -6,6 +6,9 @@
 #include "accounting.h"
 #include "openai_compatible/openai_provider.h"
 #include "openai_compatible/model_discovery.h"
+#ifdef GLORIOSUS_LOCAL_LLAMA
+#include "embedded_llama_provider.h"
+#endif
 #include <QCoroTimer>
 #include "../models/catalog_values.h"
 #include "../models/model_service.h"
@@ -529,7 +532,7 @@ private:
         });
         if (request.stateless_helper && (!request.tools.empty() || tool_content))
             throw std::invalid_argument{"Assistant helpers cannot execute tools."};
-        if ((!request.tools.empty() || tool_content) && target.provider.deployment != ProviderConfig::Deployment::LocalServer)
+        if ((!request.tools.empty() || tool_content) && !private_inference_provider(target.provider.deployment))
             throw std::invalid_argument{"The execution does not authorize external transfer of tool declarations or exchanges."};
         const bool explicit_output = request.options.max_output_tokens ||
             (!request.stateless_helper && policy.conversation_defaults.max_output_tokens);
@@ -558,7 +561,9 @@ private:
             for (const auto &part : message.content)
                 if (const auto *result = std::get_if<ToolResultContent>(&part))
                     output_policy.restrictWith(result->policy);
-        const bool content_logging = !policy.context_maintenance && output_policy.retention == ContentRetention::PersistentAllowed;
+        const bool content_logging = !policy.context_maintenance &&
+            output_policy.retention == ContentRetention::PersistentAllowed &&
+            target.provider.deployment != ProviderConfig::Deployment::LocalLibrary;
         const bool log_request = content_logging && !media;
         const SessionLog no_content_log;
         Attempt attempt{id, policy.interaction.value_or(context.id), request.model,
@@ -579,15 +584,24 @@ private:
                     session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),
                                        QString::fromUtf8(body));
             }};
-        if (target.provider.type != QLatin1String(catalog::openai_compatible))
-            throw std::invalid_argument{"The selected inference protocol is unavailable."};
-        openai::Provider provider{std::move(target.provider), std::move(target.secret), std::move(dispatch)};
-        IModelProvider &adapter = provider;
         InferenceResult result;
         std::exception_ptr failure;
         try {
-            result = co_await adapter.infer(std::move(request), sink,
-                ExecutionContext{context.id, linked.get_token(), deadline});
+            const ExecutionContext invocation{context.id, linked.get_token(), deadline};
+#ifdef GLORIOSUS_LOCAL_LLAMA
+            if (target.provider.type == QLatin1String(embedded_llama_type)) {
+                if (!target.secret.isEmpty())
+                    throw std::invalid_argument{"Embedded llama does not accept API credentials."};
+                EmbeddedLlamaProvider provider{std::move(target.provider), &dispatch};
+                result = co_await provider.infer(std::move(request), sink, invocation);
+            } else
+#endif
+            {
+                if (target.provider.type != QLatin1String(catalog::openai_compatible))
+                    throw std::invalid_argument{"The selected inference protocol is unavailable."};
+                openai::Provider provider{std::move(target.provider), std::move(target.secret), std::move(dispatch)};
+                result = co_await provider.infer(std::move(request), sink, invocation);
+            }
             merge_statistics(attempt.statistics, result.statistics);
             if (stopped())
                 throw std::runtime_error{"Inference was interrupted."};

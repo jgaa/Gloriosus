@@ -2,6 +2,7 @@
 
 #include <gloriosus/logging.h>
 
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
@@ -396,8 +397,17 @@ void validate_descriptor(const ModelDescriptor &descriptor)
 
 void validate(const ProviderConfig &config)
 {
-    require(config.type == QLatin1String(openai_compatible), "Unsupported provider type.");
     require(valid_text(config.name, 256) && !config.name.trimmed().isEmpty(), "Enter a provider name.");
+    if (config.type == QLatin1String(embedded_llama_type)) {
+        require(config.deployment == ProviderConfig::Deployment::LocalLibrary && config.endpoint.isEmpty(),
+                "Embedded llama requires a local deployment without a server URL.");
+        const auto model = config.options.value("model_file").toString();
+        require(config.options.size() == 1 && valid_text(model, 4096) && QFileInfo(model).isAbsolute(),
+                "Select a local GGUF model file.");
+        validate_defaults(config.defaults);
+        return;
+    }
+    require(config.type == QLatin1String(openai_compatible), "Unsupported provider type.");
     const auto &url = config.endpoint;
     require(url.isValid() && !url.host().isEmpty() && valid_text(url.toString(), 2048) &&
             (url.scheme() == QStringLiteral("http") || url.scheme() == QStringLiteral("https")) &&

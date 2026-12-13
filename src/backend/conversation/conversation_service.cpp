@@ -1426,7 +1426,7 @@ private:
         const auto eligible = [&providers](const ModelDescriptor &model) {
             const auto provider = std::ranges::find(providers, model.id.provider, &ProviderConfig::id);
             if (provider == providers.end() || !provider->enabled ||
-                provider->deployment != ProviderConfig::Deployment::LocalServer)
+                !private_inference_provider(provider->deployment))
                 return false;
             if (model.operations.empty())
                 return true;

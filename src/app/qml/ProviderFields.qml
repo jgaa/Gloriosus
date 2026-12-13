@@ -3,18 +3,22 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 
 ColumnLayout {
     id: fields
 
     required property real uiScale
     required property bool existing
-    readonly property bool canDiscover: active.checked && discover.checked
+    required property bool embedded
+    property url modelFile: ""
+    readonly property bool canDiscover: embedded ? modelFile.toString().length > 0 : active.checked && discover.checked
 
     signal connectionEdited()
 
     function reset(values: var) {
         nameField.text = values.name ?? ""
+        modelFile = values.modelFile ?? ""
         endpoint.text = values.endpoint ?? ""
         chatPath.text = values.chat_path ?? ""
         modelPath.text = values.models_path ?? ""
@@ -37,6 +41,7 @@ ColumnLayout {
             type: type,
             name: nameField.text,
             endpoint: endpoint.text,
+            modelFile: fields.modelFile.toString(),
             enabled: active.checked,
             deployment: deployment.currentIndex,
             discovery: discover.checked,
@@ -62,11 +67,44 @@ ColumnLayout {
         id: nameField
         Layout.fillWidth: true
         Accessible.name: qsTr("Provider name")
-        placeholderText: qsTr("For example, llama.cpp on LAN")
+        placeholderText: fields.embedded ? qsTr("Embedded llama") : qsTr("For example, llama.cpp on LAN")
         selectByMouse: true
     }
 
     Label {
+        visible: fields.embedded
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Runs on this device and is available for private chats.")
+    }
+
+    Button {
+        visible: fields.embedded
+        objectName: "embeddedModelFilePicker"
+        text: qsTr("Choose GGUF model…")
+        onClicked: modelDialog.open()
+    }
+
+    Label {
+        visible: fields.embedded && fields.modelFile.toString().length > 0
+        Layout.fillWidth: true
+        text: fields.modelFile.toString().split("/").pop()
+        textFormat: Text.PlainText
+        wrapMode: Text.WrapAnywhere
+    }
+
+    FileDialog {
+        id: modelDialog
+        title: qsTr("Choose a GGUF model")
+        nameFilters: [qsTr("GGUF models (*.gguf)")]
+        onAccepted: {
+            fields.modelFile = selectedFile
+            fields.connectionEdited()
+        }
+    }
+
+    Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: qsTr("Server base URL")
@@ -74,6 +112,8 @@ ColumnLayout {
 
     TextField {
         id: endpoint
+        objectName: "modelProviderEndpoint"
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: qsTr("Server base URL")
         placeholderText: "http://llama-server:8080"
@@ -83,6 +123,7 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: qsTr("Model listing path")
@@ -90,6 +131,7 @@ ColumnLayout {
 
     TextField {
         id: modelPath
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: qsTr("Model listing path")
         placeholderText: "/v1/models"
@@ -98,6 +140,7 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: fields.existing ? qsTr("Replace API key") : qsTr("API key (optional)")
@@ -105,6 +148,8 @@ ColumnLayout {
 
     TextField {
         id: secret
+        objectName: "modelProviderSecret"
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: fields.existing ? qsTr("Replace API key") : qsTr("API key")
         echoMode: TextInput.Password
@@ -113,13 +158,14 @@ ColumnLayout {
 
     CheckBox {
         id: removeKey
-        visible: fields.existing
+        visible: fields.existing && !fields.embedded
         enabled: secret.text.length === 0
         text: qsTr("Clear saved API key")
         onToggled: fields.connectionEdited()
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: qsTr("Deployment")
@@ -127,6 +173,7 @@ ColumnLayout {
 
     ComboBox {
         id: deployment
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: qsTr("Deployment")
         model: [qsTr("Automatic (by address)"), qsTr("Private server (localhost or LAN)"),
@@ -135,6 +182,7 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         Layout.minimumWidth: 0
         wrapMode: Text.Wrap
@@ -145,7 +193,7 @@ ColumnLayout {
 
     CheckBox {
         id: advanced
-        text: qsTr("Provider options")
+        text: fields.embedded ? qsTr("Provider defaults") : qsTr("Provider options")
     }
 
     ColumnLayout {
@@ -155,11 +203,13 @@ ColumnLayout {
 
         CheckBox {
             id: active
+            visible: !fields.embedded
             text: qsTr("Provider enabled")
             onToggled: fields.connectionEdited()
         }
 
         Label {
+            visible: !fields.embedded
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             text: qsTr("Chat completions path")
@@ -167,6 +217,7 @@ ColumnLayout {
 
         TextField {
             id: chatPath
+            visible: !fields.embedded
             Layout.fillWidth: true
             Accessible.name: qsTr("Chat completions path")
             placeholderText: "/v1/chat/completions"
@@ -175,6 +226,7 @@ ColumnLayout {
 
         CheckBox {
             id: discover
+            visible: !fields.embedded
             text: qsTr("Enable model discovery")
             onToggled: fields.connectionEdited()
         }
@@ -182,6 +234,7 @@ ColumnLayout {
         Label {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
+            visible: !fields.embedded
             text: qsTr("Provider defaults")
             font.bold: true
         }

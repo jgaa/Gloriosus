@@ -260,6 +260,23 @@ constexpr std::array migrations{
         ALTER TABLE conversations ADD COLUMN workflow_instructions TEXT
             CHECK(workflow_instructions IS NULL OR length(workflow_instructions) <= 16384);
     )sql",
+    R"sql(
+        CREATE TABLE provider_config_new (
+            id TEXT PRIMARY KEY NOT NULL,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            deployment INTEGER NOT NULL CHECK(deployment IN (0, 1, 2, 3)),
+            endpoint TEXT NOT NULL,
+            discovery_enabled INTEGER NOT NULL CHECK(discovery_enabled IN (0, 1)),
+            options TEXT NOT NULL,
+            defaults TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO provider_config_new SELECT * FROM provider_config;
+        DROP TABLE provider_config;
+        ALTER TABLE provider_config_new RENAME TO provider_config;
+    )sql",
+
 };
 constexpr int current_version = migrations.size();
 
@@ -401,7 +418,9 @@ bool migrate(const QString &path)
     if (!check("set busy timeout", sqlite3_busy_timeout(raw, busy_timeout_ms)) ||
         !check("disable trusted schema", sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr)) ||
         !check("enable defensive mode", sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr)) ||
-        !execute(raw, "PRAGMA foreign_keys = ON", "enable foreign keys") ||
+        // The provider table rebuild must preserve dependent rows. Verify every
+        // foreign key before committing the schema transaction.
+        !execute(raw, "PRAGMA foreign_keys = OFF", "prepare table rebuild") ||
         !execute(raw, "BEGIN IMMEDIATE", "begin migration transaction"))
         return false;
 
@@ -422,7 +441,11 @@ bool migrate(const QString &path)
             return false;
         }
     }
-    if (!ensure_default_assistant(raw) || !execute(raw, "COMMIT", "commit migration transaction"))
+    if (!ensure_default_assistant(raw))
+        return false;
+    const auto foreign_keys = prepare(raw, "PRAGMA foreign_key_check", "verify migration foreign keys");
+    if (!foreign_keys || !check("verify migration foreign keys", sqlite3_step(foreign_keys.get()), SQLITE_DONE) ||
+        !execute(raw, "COMMIT", "commit migration transaction"))
         return false;
     LFLOG_DEBUG << "SQLite schema version " << current_version << " is ready";
     return true;

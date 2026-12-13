@@ -30,6 +30,7 @@ set_tests_properties(profile_startup PROPERTIES
 )
 
 qt_add_executable(model_catalog_test model_catalog_test.cpp)
+target_compile_definitions(model_catalog_test PRIVATE GLORIOSUS_TEST_EMBEDDED=$<BOOL:${GLORIOSUS_LOCAL_LLAMA}>)
 target_link_libraries(model_catalog_test PRIVATE gloriosus-backend gloriosus-ui-models Qt6::Network QCoro6::Core)
 add_test(NAME model_catalog COMMAND model_catalog_test)
 set_tests_properties(model_catalog PROPERTIES TIMEOUT 10)
@@ -109,3 +110,19 @@ qt_add_executable(context_lifecycle_test context_lifecycle_test.cpp)
 target_link_libraries(context_lifecycle_test PRIVATE gloriosus-backend QCoro6::Core)
 add_test(NAME context_lifecycle COMMAND context_lifecycle_test)
 set_tests_properties(context_lifecycle PROPERTIES TIMEOUT 20)
+
+if(TARGET gloriosus-llama-discovery)
+    add_executable(local_gguf_discovery_test local_gguf_discovery_test.cpp)
+    target_include_directories(local_gguf_discovery_test PRIVATE ../src/local-llama)
+    target_link_libraries(local_gguf_discovery_test PRIVATE gloriosus-llama-discovery QCoro6::Core)
+    add_test(NAME local_gguf_discovery COMMAND local_gguf_discovery_test)
+    set_tests_properties(local_gguf_discovery PROPERTIES TIMEOUT 10)
+endif()
+
+if(GLORIOSUS_LOCAL_LLAMA)
+    add_test(NAME embedded_private_inference COMMAND inference_test --embedded "${GLORIOSUS_LLAMA_TEST_GGUF}")
+    set_tests_properties(embedded_private_inference PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_test(NAME embedded_settings COMMAND conversation_test --embedded-settings "${GLORIOSUS_LLAMA_TEST_GGUF}")
+    set_tests_properties(embedded_settings PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+endif()

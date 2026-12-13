@@ -120,6 +120,8 @@ Pane {
 
                     readonly property var deployment: {
                         switch (modelData.deployment) {
+                        case 0:
+                            return {icon: "icons/server.svg", description: qsTr("Embedded llama. Runs on this device for private chats.")}
                         case 1:
                             return {
                                 icon: "icons/server.svg",
@@ -240,7 +242,7 @@ Pane {
 
                 Label {
                     Layout.fillWidth: true
-                    text: pane.provider.endpoint ?? ""
+                    text: pane.provider.type === "local-llama" ? qsTr("Local library") : (pane.provider.endpoint ?? "")
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                 }
@@ -298,6 +300,7 @@ Pane {
 
                 Button {
                     text: qsTr("+ Add model")
+                    visible: pane.provider.type !== "local-llama"
                     enabled: !pane.catalog.busy
                     onClicked: pane.editModel("")
                 }
@@ -306,7 +309,8 @@ Pane {
             Label {
                 visible: pane.providerId.length > 0 && pane.groups.length === 0
                 Layout.fillWidth: true
-                text: qsTr("No models yet. Refresh the catalog or add a model by ID.")
+                text: pane.provider.type === "local-llama" ? qsTr("Choose a GGUF file in the provider settings.")
+                    : qsTr("No models yet. Refresh the catalog or add a model by ID.")
                 wrapMode: Text.Wrap
             }
 
@@ -569,6 +573,7 @@ Pane {
 
     Dialog {
         id: providerDialog
+        objectName: "modelProviderDialog"
 
         property string currentId: ""
         property string type: ""
@@ -603,6 +608,7 @@ Pane {
 
                     ItemDelegate {
                         id: providerType
+                        objectName: "modelProviderType-" + modelData.key
                         required property var modelData
 
                         Layout.fillWidth: true
@@ -637,11 +643,13 @@ Pane {
 
                 ProviderFields {
                     id: providerFields
+                    objectName: "modelProviderFields"
                     Layout.fillWidth: true
                     visible: !providerDialog.choosing
                     enabled: !pane.catalog.busy
                     uiScale: pane.uiScale
                     existing: providerDialog.currentId.length > 0
+                    embedded: providerDialog.type === "local-llama"
                     onConnectionEdited: pane.catalog.discardPreview()
                 }
 
@@ -714,7 +722,9 @@ Pane {
 
             Button {
                 visible: !providerDialog.choosing
+                objectName: "saveModelProvider"
                 text: qsTr("Save provider")
+                enabled: !providerFields.embedded || providerFields.canDiscover
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                 onClicked: pane.catalog.saveProvider(providerFields.settings(providerDialog.currentId, providerDialog.type))
             }

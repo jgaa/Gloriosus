@@ -11,11 +11,21 @@ finish-args:
   - --socket=pulseaudio
   - --share=network
 modules:
+  - name: spirv-headers
+    buildsystem: cmake-ninja
+    cleanup:
+      - '*'
+    sources:
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/KhronosGroup/SPIRV-Headers/tar.gz/refs/tags/vulkan-sdk-1.4.341.0
+        sha256: cab0a654c4917e16367483296b44cdb1d614e3120c721beafcd37e3a8580486c
   - name: gloriosus
     buildsystem: cmake-ninja
     config-opts:
       - -DBUILD_TESTING=OFF
       - -DGLORIOSUS_KDE_COLOR_SCHEME=ON
+      - -DFETCHCONTENT_SOURCE_DIR_GLORIOSUS_LLAMA_UPSTREAM=/run/build/gloriosus/externals/llama.cpp
     sources:
       - type: dir
         path: .
@@ -25,3 +35,8 @@ modules:
           - externals/agents
           - externals/yahat-cpp
           - .agents
+      - type: archive
+        archive-type: tar-gzip
+        url: https://codeload.github.com/ggml-org/llama.cpp/tar.gz/5acd922cd4bfe0322bdfb310bdab9cb07e5db035
+        sha256: 06dba0bc92b246c0bd258170d86dc64a993f8f1970044620056005fa4196f65b
+        dest: externals/llama.cpp

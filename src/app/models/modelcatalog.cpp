@@ -117,6 +117,15 @@ QCoro::Task<void> apply_provider(ProviderConfig &config, const QVariantMap &sett
     std::stop_token cancellation = {})
 {
     config.name = string(settings, QStringLiteral("name")).trimmed();
+    if (config.type == QLatin1String(embedded_llama_type)) {
+        config.deployment = Deployment::LocalLibrary;
+        config.endpoint = QUrl{};
+        config.enabled = true;
+        config.discovery_enabled = true;
+        config.options = {{"model_file", QUrl(string(settings, QStringLiteral("modelFile"))).toLocalFile()}};
+        apply_defaults(config.defaults, settings);
+        co_return;
+    }
     config.endpoint = QUrl(string(settings, QStringLiteral("endpoint")).trimmed(), QUrl::StrictMode);
     config.enabled = settings.value(QStringLiteral("enabled")).toBool();
     const auto scope = settings.value(QStringLiteral("deployment")).toInt();
@@ -148,7 +157,7 @@ CredentialUpdate credential_update(const QVariantMap &settings)
 QVariantMap connection_settings(const QVariantMap &settings, Deployment deployment)
 {
     QVariantMap result;
-    for (const auto *key : {"type", "endpoint", "models_path", "secret", "clearSecret", "discovery", "enabled"})
+    for (const auto *key : {"type", "endpoint", "models_path", "modelFile", "secret", "clearSecret", "discovery", "enabled"})
         result.insert(QLatin1String(key), settings.value(QLatin1String(key)));
     result.insert(QStringLiteral("deployment"), static_cast<int>(deployment));
     return result;
@@ -437,6 +446,7 @@ QVariantMap ModelCatalog::providerSettings(const QString &id) const
         {QStringLiteral("endpoint"), provider->endpoint.toString(QUrl::FullyEncoded)},
         {QStringLiteral("chat_path"), provider->options.value(QStringLiteral("chat_path")).toString()},
         {QStringLiteral("models_path"), provider->options.value(QStringLiteral("models_path")).toString()},
+        {QStringLiteral("modelFile"), QUrl::fromLocalFile(provider->options.value("model_file").toString()).toString()},
         {QStringLiteral("enabled"), provider->enabled},
         {QStringLiteral("deployment"), static_cast<int>(provider->deployment)},
         {QStringLiteral("discovery"), provider->discovery_enabled},

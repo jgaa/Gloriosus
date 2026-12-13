@@ -47,3 +47,10 @@ target_link_libraries(gloriosus-backend
 qt_add_resources(gloriosus-backend assistant_personalities
     PREFIX "/assistants" BASE assistant FILES assistant/personalities.json
 )
+
+if(GLORIOSUS_LOCAL_LLAMA)
+    target_sources(gloriosus-backend PRIVATE inference/embedded_llama_provider.cpp)
+    target_compile_definitions(gloriosus-backend PRIVATE GLORIOSUS_LOCAL_LLAMA=1)
+    target_include_directories(gloriosus-backend PRIVATE ../local-llama)
+    target_link_libraries(gloriosus-backend PRIVATE gloriosus-llama-discovery gloriosus-llama-chat)
+endif()

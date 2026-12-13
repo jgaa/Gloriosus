@@ -379,7 +379,12 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
         });
 
         const auto types = co_await service->providerTypes();
-        expect(types.size() == 1 && types.front().supports_discovery, "Unexpected provider types.");
+        expect(types.size() == (GLORIOSUS_TEST_EMBEDDED ? 2 : 1) &&
+                   types.front().key == QStringLiteral("openai-compatible") && types.front().supports_discovery,
+               "Unexpected provider types.");
+        if (GLORIOSUS_TEST_EMBEDDED)
+            expect(types.back().key == QLatin1String(embedded_llama_type) && types.back().supports_discovery,
+                   "Embedded llama was not registered for this build.");
         expect((co_await service->models()).empty(), "An unconfigured provider populated the model picker.");
 
         ProviderConfig provider;

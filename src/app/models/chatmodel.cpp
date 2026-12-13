@@ -1132,8 +1132,8 @@ QCoro::Task<void> ChatModel::loadModels()
         const char *exclusion = nullptr;
         if (!provider || !provider->enabled) {
             exclusion = "provider is missing or disabled";
-        } else if (provider->deployment != ProviderConfig::Deployment::LocalServer) {
-            exclusion = "provider is not configured as a private server";
+        } else if (!private_inference_provider(provider->deployment)) {
+            exclusion = "provider is not configured for private inference";
         } else {
             ++private_models;
             exclusion = model_exclusion(model);
@@ -1148,15 +1148,15 @@ QCoro::Task<void> ChatModel::loadModels()
     }
 
     LFLOG_DEBUG << "Chat model catalog: " << providers.size() << " configured providers, " << catalog.size()
-                << " enabled models on enabled providers, " << private_models << " on private servers, "
+                << " enabled models on enabled providers, " << private_models << " on private providers, "
                 << choices.size() << " eligible for chat";
     QString availability;
     if (catalog.empty()) {
         availability = tr("Enable a model and its provider in Models.");
     } else if (private_models == 0) {
-        availability = tr("Chat and workflows use private servers. If your server is private infrastructure, edit its provider in Models and set Deployment to Private server (localhost or LAN).");
+        availability = tr("Add a local model in Settings → Models. If you trust your server as private infrastructure, edit its provider and set Deployment to Private server (localhost or LAN).");
     } else if (choices.isEmpty()) {
-        availability = tr("No enabled model on a private server supports streaming text chat. Check its capabilities in Models.");
+        availability = tr("No enabled private model supports streaming text chat. Check its capabilities in Models.");
     }
     if (availability != model_availability_) {
         if (!availability.isEmpty())
