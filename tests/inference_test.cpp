@@ -9,6 +9,7 @@
 #include "inference/inference_service.h"
 #include "models/model_service.h"
 #include "storage/database.h"
+#include "translation/service.h"
 
 #include <qcoro/core/qcorosignal.h>
 #include <QCoroTimer>
@@ -16,6 +17,7 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -139,6 +141,157 @@ QCoro::Task<bool> rejected(IInferenceService &service, ExecutionContext context,
         co_return true;
     }
     co_return false;
+}
+
+QCoro::Task<void> check_translation(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize translation fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ProviderConfig draft;
+    draft.type = QStringLiteral("openai-compatible");
+    draft.deployment = ProviderConfig::Deployment::LocalServer;
+    draft.name = QStringLiteral("Translation fixture");
+    draft.endpoint = server.endpoint();
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("translate-fixture");
+    config.id.provider = co_await models->addProviderWithModel(draft, {}, config);
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    std::ostringstream private_trace;
+    std::ostringstream in_app_trace;
+    logfault::StreamHandler file{private_trace, logfault::LogLevel::TRACE};
+    logfault::StreamHandler in_app{in_app_trace, logfault::LogLevel::TRACE};
+    bool trace_to_file = true;
+    const inference::SessionLog log{&in_app, [] { return false; }, &file, [&] { return trace_to_file; }};
+    std::vector<std::pair<logfault::LogLevel, std::string>> lifecycle;
+    auto &logger = logfault::LogManager::Instance();
+    logger.AddHandler(std::make_unique<logfault::ProxyHandler>("translation fixture",
+        [&](const logfault::Message &message) {
+            if (message.msg_.starts_with("Inference ") || message.msg_.starts_with("Dispatching inference ") ||
+                message.msg_.starts_with("Translation rejected inference "))
+                lifecycle.emplace_back(message.level_, message.msg_);
+        }, logfault::LogLevel::INFO));
+    const auto remove_handler = qScopeGuard([&] { logger.RemoveHandler("translation fixture"); });
+    const auto logged = [&](logfault::LogLevel level, std::string_view text) {
+        return std::ranges::any_of(lifecycle, [&](const auto &entry) {
+            return entry.first == level && entry.second.find(text) != std::string::npos;
+        });
+    };
+    auto inference = inference::make_service(path, registry, accounting, log);
+    auto translate = translation::make_service(*inference, *models, registry, [] { return InferenceTimeouts{}; });
+    const auto choices = co_await translate->models();
+    expect(choices.size() == 1 && choices.front().id == config.id && !choices.front().image && !choices.front().audio,
+        "Translation model eligibility or media gating was incorrect.");
+
+    const QByteArray first_chunk = R"(data: {"choices":[{"index":0,"delta":{"reasoning_content":"Identified English","content":"en\nDer kleine "}}]})"
+        "\n\n";
+    const QByteArray last_chunk = R"(data: {"choices":[{"index":0,"delta":{"content":"Fuchs"},"finish_reason":"stop"}]})"
+        "\n\ndata: [DONE]\n\n";
+    QTcpSocket *stream_socket = nullptr;
+    server.on_request = [&](QTcpSocket &socket) {
+        stream_socket = &socket;
+        socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+            QByteArray::number(first_chunk.size() + last_chunk.size()) + "\r\n\r\n" + first_chunk);
+    };
+    translation::Request request{config.id, {}, QStringLiteral("de"), QStringLiteral("The little fox")};
+    auto pending = translate->translate(request, {});
+    const auto early_output = [&] { return private_trace.str().find("Der kleine ") != std::string::npos; };
+    for (int i = 0; i < 100 && !early_output(); ++i)
+        co_await QCoro::sleepFor(5ms);
+    const auto traced_while_running = early_output();
+    if (stream_socket) {
+        stream_socket->write(last_chunk);
+        stream_socket->disconnectFromHost();
+    }
+    const auto detected = co_await pending;
+    expect(detected.detected_language == "en" && detected.text == "Der kleine Fuchs", "Auto translation did not separate the detected language.");
+    expect(traced_while_running && private_trace.str().find("Identified English") != std::string::npos &&
+        private_trace.str().find("[\"Fuchs\"]") != std::string::npos && in_app_trace.str().empty() &&
+        logged(logfault::LogLevel::INFO, "to model translate-fixture") &&
+        logged(logfault::LogLevel::INFO, "(completed)"), "Live translation output or the inference lifecycle was missing from its authorized log.");
+    auto wire_messages = server.request.value("messages").toArray();
+    expect(wire_messages.size() == 2 && wire_messages.first().toObject().value("role") == "system" &&
+        wire_messages.first().toObject().value("content").toString().contains("Identify the main source language") &&
+        wire_messages.last().toObject().value("content") == "The little fox" && !server.request.contains("tools") &&
+        server.request.value("stream").toBool(), "Auto translation did not send a single isolated, tool-free stream.");
+
+    using Feature = OperationDescriptor::Feature;
+    config.overrides.generation_features = {{Feature::StreamingOutput, Support::Unsupported}};
+    co_await models->configureModel(config);
+    auto response = QByteArray{R"({"choices":[{"index":0,"message":{"role":"assistant","content":"The big fox"},"finish_reason":"stop"}]})"};
+    server.on_request = [&](QTcpSocket &socket) { send(socket, response, false); };
+    request.from = QStringLiteral("de");
+    request.to = QStringLiteral("en");
+    request.text = QStringLiteral("Der große Fuchs");
+    const auto explicit_source = co_await translate->translate(request, {});
+    wire_messages = server.request.value("messages").toArray();
+    expect(server.requests == 2 && explicit_source.detected_language.isEmpty() && explicit_source.text == "The big fox" &&
+        wire_messages.size() == 2 && wire_messages.last().toObject().value("content") == request.text &&
+        wire_messages.first().toObject().value("content").toString().contains("source language is German") &&
+        !server.request.value("stream").toBool() && !QJsonDocument(server.request).toJson().contains("little fox") &&
+        private_trace.str().find("[\"The big fox\"]") != std::string::npos,
+        "A model without streaming support lost its response trace or received prior context.");
+
+    request.from.clear();
+    bool malformed = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+        malformed = true;
+    }
+    expect(malformed && server.requests == 3 && logged(logfault::LogLevel::WARN, "valid detected language"),
+        "Auto translation accepted or silently rejected an unrecognized detection response.");
+
+    config.overrides.generation_features.reset();
+    co_await models->configureModel(config);
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, QByteArray{R"(data: {"choices":[{"index":0,"delta":{"content":"PARTIAL_TRANSLATION"}}]})"}
+            + "\n\n" + R"(data: {"error":{"message":"RAW_PROVIDER_ERROR"}})" + "\n\n", true);
+    };
+    bool failed = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    const auto traced = private_trace.str();
+    expect(failed && server.requests == 4 && traced.find("PARTIAL_TRANSLATION") != std::string::npos &&
+        traced.find("RAW_PROVIDER_ERROR") == std::string::npos &&
+        logged(logfault::LogLevel::WARN, "The inference server reported an error."),
+        "An interrupted stream lost partial output or logged an unsafe provider error.");
+    trace_to_file = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+    }
+    expect(private_trace.str() == traced && in_app_trace.str().empty(), "Private response output bypassed Trace opt-in settings.");
+
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, QByteArray{R"(data: {"choices":[{"index":0,"delta":{"content":"en\nUnfinished"},"finish_reason":"length"}]})"}
+            + "\n\ndata: [DONE]\n\n", true);
+    };
+    bool hit_token_limit = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &error) {
+        hit_token_limit = std::string_view(error.what()).find("output token limit") != std::string_view::npos;
+    }
+    expect(hit_token_limit && logged(logfault::LogLevel::WARN, "output token limit reached"),
+        "A length-limited translation did not report and log its finish reason.");
+
+    std::stop_source stop;
+    stop.request_stop();
+    bool cancelled = false;
+    try {
+        co_await translate->translate(request, stop.get_token());
+    } catch (const std::runtime_error &) {
+        cancelled = true;
+    }
+    expect(cancelled && server.requests == 6 && logged(logfault::LogLevel::INFO, "cancelled"),
+        "Cancelled translation reached the provider or lacked a terminal log.");
 }
 
 QCoro::Task<void> check_inference(QString path)
@@ -649,7 +802,7 @@ QCoro::Task<void> check_composer(QString path)
 
 QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
                                    StoragePolicy chat_storage = StoragePolicy::Persistent, Outcome terminal = Outcome::Completed,
-                                   bool revoke_before_approval = false)
+                                   bool revoke_before_approval = false, bool workflow = false)
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize the agent fixture database.");
     Fixture server;
@@ -693,6 +846,8 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
     options.model = config.id;
     options.storage = chat_storage;
     options.context_tokens = 4096;
+    if (workflow)
+        options.workflow_instructions = QStringLiteral("Use the configured calculation tool. Keep {{literal}} intact.");
     const auto id = co_await chat->create(options);
     expect((co_await chat->get(id)).summary.options.enabled_tools == safe_chat_tools,
         "A new chat inherited unsafe tool permissions.");
@@ -707,22 +862,30 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
         "An opt-in leaked into another chat or a model selection widened its permissions.");
     co_await chat->remove(independent);
 
-    options.prompt_mode = PromptMode::Extend;
-    options.root_prompt = QStringLiteral("Use the configured calculation tool.");
+    if (!workflow) {
+        options.prompt_mode = PromptMode::Extend;
+        options.root_prompt = QStringLiteral("Use the configured calculation tool.");
+    }
     const auto preview = co_await chat->preview(id, options);
     expect(preview.text.contains(restricted ? "native_web__search" : "native_math__calculate") &&
-           preview.text.endsWith(options.root_prompt) && server.requests == 0,
+           (workflow || preview.text.endsWith(options.root_prompt)) && server.requests == 0,
            "Prompt preview omitted the authorized catalog or performed inference.");
     co_await chat->update(id, options);
 
     QString root;
     bool correct_followup = false;
     bool surviving_history = false;
+    bool exact_first_workflow_input = false;
+    bool isolated_workflow_input = false;
     server.on_request = [&](QTcpSocket &socket) {
         const auto messages = server.request.value("messages").toArray();
         const auto system = messages.first().toObject().value("content").toString();
         if (server.requests == 1) {
             root = system;
+            if (workflow)
+                exact_first_workflow_input = messages.size() == 2 &&
+                    messages.at(1).toObject().value("content").toString() ==
+                    "Workflow instructions:\nUse the configured calculation tool. Keep {{literal}} intact.\n\nInput data:\nWhat is 2 + 3?";
             const QJsonObject function{{"name", restricted ? "native_web__search" : "native_math__calculate"},
                 {"arguments", restricted ? R"({"query":"fixture"})" : R"({"expression":"2+3"})"}};
             const QJsonArray calls{QJsonObject{{"index", 0}, {"id", "calc"}, {"function", function}}};
@@ -739,7 +902,11 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
         if (server.requests == 2)
             correct_followup = root == system && messages.size() == 4 && content;
         if (server.requests == 3) {
-            if (restricted) {
+            if (workflow) {
+                isolated_workflow_input = messages.size() == 2 && !server.request.value("tools").toArray().isEmpty() &&
+                    messages.at(1).toObject().value("content").toString() ==
+                    "Workflow instructions:\nUse the configured calculation tool. Keep {{literal}} intact.\n\nInput data:\nRepeat the result.";
+            } else if (restricted) {
                 const auto reply = messages.size() == 4 ? messages.at(2).toObject() : QJsonObject{};
                 surviving_history = messages.size() == 4 && messages.at(1).toObject().value("role") == "user" &&
                     reply.value("role") == "assistant" && reply.value("content") == "RETAINED_FINAL_ANSWER" &&
@@ -800,6 +967,8 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
         co_return;
     }
     expect(correct_followup && server.requests == 2, "The agent did not complete the first tool round over Chat Completions.");
+    if (workflow)
+        expect(exact_first_workflow_input, "Workflow instructions did not reach the model literally with the current input.");
     if (restricted) {
         const auto check_result = [&] (const Conversation &snapshot) {
             const auto &execution = snapshot.executions.front();
@@ -840,6 +1009,23 @@ QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
     expect(rounds.size() == 1 && rounds.front().exchanges.front().result.tool == ToolId{"native.math", "calculate"} &&
            rounds.front().exchanges.front().call.callId == "calc", "Tool exchange lost canonical identity on reopen.");
     co_await run_turn(QStringLiteral("Repeat the result."));
+    if (workflow) {
+        const auto runs = co_await chat->get(id);
+        expect(isolated_workflow_input && runs.executions.size() == 2 &&
+            runs.summary.options.workflow_instructions == options.workflow_instructions,
+            "Workflow instructions were expanded, or earlier runs entered the next request.");
+        co_await chat->clearWorkflowHistory(id);
+        co_await chat->shutdown();
+        chat = make_chat();
+        co_await chat->restore();
+        const auto cleared = co_await chat->get(id);
+        expect(cleared.executions.empty() && cleared.messages.empty() &&
+            cleared.summary.options.workflow_instructions == options.workflow_instructions &&
+            cleared.summary.options.model == options.model && cleared.summary.options.enabled_tools == options.enabled_tools,
+            "Clearing saved workflow history deleted settings or failed to persist.");
+        co_await chat->shutdown();
+        co_return;
+    }
     co_await chat->shutdown();
     expect(surviving_history && server.requests == 3, "The complete tool exchange was not available after restart.");
 }
@@ -852,9 +1038,14 @@ int main(int argc, char **argv)
     const QTemporaryDir directory;
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
+        QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
         QCoro::waitFor(check_composer(directory.filePath(QStringLiteral("composer.sqlite3"))));
         QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));
+        QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("workflow.sqlite3")), false,
+            StoragePolicy::Persistent, Outcome::Completed, false, true));
+        QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("private-workflow.sqlite3")), true,
+            StoragePolicy::MemoryOnly, Outcome::Completed, false, true));
         check_retention_matrix();
         QCoro::waitFor(check_restricted_checkpoint(directory.filePath("checkpoint.sqlite3")));
         for (const auto storage : {StoragePolicy::Persistent, StoragePolicy::Temporary, StoragePolicy::MemoryOnly})

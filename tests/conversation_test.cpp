@@ -32,12 +32,15 @@
 #include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QSemaphore>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QCoroTimer>
 #include <QTimer>
 
 #include <chrono>
+#include <functional>
 #include <iostream>
 #include <source_location>
 #include <sstream>
@@ -59,6 +62,13 @@ void expect(bool success, const char *description)
 class Inference final : public IInferenceService {
 public:
     explicit Inference(execution::Registry &registry) : registry_{registry} {}
+
+    QCoro::Task<ContextUsage> previewContext(InferenceRequest, ExecutionContext) override
+    {
+        if (on_preview)
+            on_preview();
+        co_return ContextUsage{};
+    }
 
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &sink, ExecutionContext context) override
@@ -123,6 +133,7 @@ public:
     }
 
     StoragePolicy expected_storage = StoragePolicy::MemoryOnly;
+    std::function<void()> on_preview;
     bool paced = false;
     int next_stage = 0;
     execution::Registry &registry_;
@@ -643,6 +654,60 @@ QCoro::Task<void> check_history(QString path, IEventSource &events, execution::R
     co_await empty->restore();
     expect((co_await empty->list()).empty(), "A deleted conversation reappeared after restart.");
     inference.expected_storage = StoragePolicy::MemoryOnly;
+}
+
+QCoro::Task<void> check_workflow_history_overlap(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot create the workflow fixture database.");
+    IEventSource events;
+    execution::Registry registry;
+    Inference inference{registry};
+    inference.expected_storage = StoragePolicy::Persistent;
+    inference.paced = true;
+    inference.hold = false;
+    const auto service = chat::make_service(inference, registry, events, {}, {}, path);
+    const auto workflow = co_await service->create({.workflow_instructions = QStringLiteral("Summarize input")});
+    auto options = (co_await service->get(workflow)).summary.options;
+    options.defaults.temperature = 0.7;
+    co_await service->update(workflow, std::move(options));
+
+    auto &pool = *QThreadPool::globalInstance();
+    const auto previous_limit = pool.maxThreadCount();
+    pool.setMaxThreadCount(1);
+    const auto restore_limit = qScopeGuard([&] { pool.setMaxThreadCount(previous_limit); });
+    QSemaphore reads_queued;
+    QObject observer;
+    std::optional<Outcome> outcome;
+    QObject::connect(&events, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (const auto *finished = std::get_if<BackendEvent::ExecutionFinished>(&event.payload))
+            outcome = finished->outcome;
+    });
+    std::optional<QCoro::Task<Conversation>> read;
+    inference.on_preview = [&] {
+        // Suspend the prompt write, then queue a history read behind it before either can finish.
+        pool.start([&] { reads_queued.acquire(); });
+        QTimer::singleShot(0ms, &observer, [&] {
+            read.emplace(service->get(workflow));
+            reads_queued.release();
+        });
+    };
+    const ModelId model{{QUuid::createUuid()}, QStringLiteral("workflow:model")};
+    SubmitMessage message{{TextContent{QStringLiteral("Test input")}}, model};
+    const auto execution = co_await service->submit(workflow, std::move(message));
+    const auto overlap = co_await read.value();
+    const auto live = co_await service->get(workflow);
+    inference.next_stage = 2;
+    co_await until([&] { return outcome.has_value(); });
+    co_await service->shutdown();
+
+    expect(overlap.executions.size() == 1 && overlap.executions.front().id == execution &&
+        !overlap.executions.front().outcome && live.executions.size() == 1 &&
+        live.executions.front().id == execution && !live.executions.front().outcome && live.messages.size() == 2,
+        "A concurrent history read lost the active workflow run.");
+    const auto saved = co_await service->get(workflow);
+    expect(outcome == Outcome::Completed && saved.executions.size() == 1 &&
+        saved.executions.front().outcome == Outcome::Completed && inference.last_defaults.temperature == 0.7,
+        "The workflow did not complete and save its reply with the changed temperature.");
 }
 
 QCoro::Task<void> check_answer_actions(QString path, IEventSource &events, execution::Registry &registry,
@@ -1335,6 +1400,7 @@ int main(int argc, char **argv)
         const auto database_path = directory.filePath("test.sqlite");
         expect(QCoro::waitFor(storage::initialize_database(database_path)), "Cannot create the fixture database.");
         QCoro::waitFor(check_history(database_path, events, registry, inference));
+        QCoro::waitFor(check_workflow_history_overlap(directory.filePath("workflow.sqlite")));
         QCoro::waitFor(check_answer_actions(database_path, events, registry, inference));
         const auto models = make_model_service(database_path, events);
         const auto ui_service = chat::make_service(inference, registry, events,

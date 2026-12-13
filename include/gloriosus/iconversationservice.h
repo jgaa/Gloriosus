@@ -24,9 +24,30 @@ public:
      */
     virtual QCoro::Task<ExecutionId> submit(ConversationId id, SubmitMessage message) = 0;
 
-    virtual QCoro::Task<ComposerState> composer(ConversationId, QString, std::optional<ModelId>, std::vector<AttachmentContent> = {}, bool = false)
+    virtual QCoro::Task<ComposerState> composer(ConversationId, QString, std::optional<ModelId>, std::vector<AttachmentContent> = {},
+        bool = false, std::optional<QString> = {})
     {
         co_return ComposerState{};
+    }
+
+    /** @brief Remove a workflow's run history without deleting its settings. */
+    virtual QCoro::Task<void> clearWorkflowHistory(ConversationId)
+    {
+        throw std::invalid_argument{"Clearing workflow history is unavailable."};
+        co_return;
+    }
+    /** @brief Select an override or inherit the assistant default before the first turn. */
+    virtual QCoro::Task<void> setContextMode(ConversationId, std::optional<ContextMode>)
+    {
+        throw std::invalid_argument{"Changing the context policy is unavailable."};
+        co_return;
+    }
+
+    /** @brief Retry the active policy against completed history only. */
+    virtual QCoro::Task<void> requestContextMaintenance(ConversationId, std::optional<ModelId>)
+    {
+        throw std::invalid_argument{"Context maintenance is unavailable."};
+        co_return;
     }
     /** @brief Authorize one file explicitly selected through a trusted application control. */
     virtual QCoro::Task<AttachmentContent> authorizeAttachment(ConversationId, QUrl, Modality, std::optional<ModelId>)

@@ -7,6 +7,9 @@
 
 namespace gloriosus::tools {
 
+/** Remove recognized credentials from untrusted text, URLs and structured tool data. */
+QJsonValue redactSecrets(const QJsonValue &value);
+
 /** Sensitive, opt-in diagnostics to the configured viewer and file. */
 struct CallLog {
     logfault::Handler *viewer = nullptr;

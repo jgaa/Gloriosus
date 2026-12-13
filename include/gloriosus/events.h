@@ -15,6 +15,7 @@ struct BackendEvent {
     struct ModelsChanged {
         ProviderId provider;
         std::optional<ModelId> model; ///< Absent when the provider's catalog was invalidated.
+        bool configuration_changed = true; ///< Discovery observations do not change provider authority.
     };
     struct ModelAvailabilityChanged { ModelId model; bool enabled; };
     struct ExecutionStarted { ExecutionId id; std::optional<ConversationId> conversation; };

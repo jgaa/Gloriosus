@@ -1,6 +1,8 @@
 #include "proxymodel.h"
 #include "searchmodel.h"
 #include "voicemodel.h"
+#include "translatemodel.h"
+#include "translation/service.h"
 #include "tools/search_sources.h"
 #include "approvalmodel.h"
 #include "assistantmodel.h"
@@ -368,10 +370,13 @@ int main(int argc, char **argv)
         return fail("Cannot restore conversation history. See the log for details.");
     }
     gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get(), &settings};
+    gloriosus::ChatModel workflow_model{*conversations, *model_service, events, conversations.get(), &settings, true};
     gloriosus::AssistantModel assistant_model{*assistants, events, *model_service};
     gloriosus::ApprovalModel approval_model{approvals, events};
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
+    const auto translation = gloriosus::translation::make_service(*inference, *model_service, executions, profile_timeouts);
+    gloriosus::TranslateModel translate_model{*translation, events, settings};
 
     gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper")};
     QQmlApplicationEngine engine;
@@ -385,7 +390,9 @@ int main(int argc, char **argv)
         {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"searchModel", QVariant::fromValue(&search_model)},
         {"voiceModel", QVariant::fromValue(&voice_model)},
+        {"translateModel", QVariant::fromValue(&translate_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
+        {"workflowModel", QVariant::fromValue(&workflow_model)},
         {"assistantModel", QVariant::fromValue(&assistant_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
         {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
@@ -398,12 +405,14 @@ int main(int argc, char **argv)
     if (loaded)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(translate_model.shutdown());
     QCoro::waitFor(voice_model.shutdown());
     QCoro::waitFor(search_model.shutdown());
     QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());
     QCoro::waitFor(approval_model.shutdown());
     QCoro::waitFor(chat_model.shutdown());
+    QCoro::waitFor(workflow_model.shutdown());
     QCoro::waitFor(assistant_model.shutdown());
     QCoro::waitFor(conversations->shutdown());
     return exit_code;

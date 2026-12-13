@@ -18,6 +18,8 @@ public:
         : executions_{executions}, approvals_{approvals}, log_{std::move(log)} {}
 
     void addProvider(QString name_space, std::shared_ptr<IToolProvider> provider);
+    /** Bind read-only event tools exclusively to an authorized maintenance execution. */
+    void bindConversationEvents(ExecutionId execution, std::shared_ptr<IToolProvider> provider);
     void removeProvider(const QString &name_space);
     std::vector<ToolDescriptor> builtInTools() const;
     void forget(ExecutionId execution);
@@ -40,6 +42,7 @@ private:
         bool busy = false;
     };
 
+    std::shared_ptr<IToolProvider> providerFor(ExecutionId execution, const QString &name_space) const;
     QCoro::Task<std::vector<ToolDescriptor>> discover(
         const QString &name_space, const std::shared_ptr<IToolProvider> &provider, ExecutionContext context);
 
@@ -48,6 +51,7 @@ private:
     CallLog log_;
     QMap<QString, std::shared_ptr<IToolProvider>> providers_;
     std::map<QUuid, std::shared_ptr<Catalog>> catalogs_;
+    std::map<QUuid, std::shared_ptr<IToolProvider>> event_providers_;
 };
 
 } // namespace gloriosus::tools

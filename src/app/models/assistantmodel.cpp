@@ -131,6 +131,7 @@ QCoro::Task<void> AssistantModel::refresh()
                 {"label", is_default ? tr("%1 · Default").arg(value.name) : value.name},
                 {"description", value.description}, {"instructions", value.root.text},
                 {"mode", int(value.root.mode)}, {"personality", key(value.personality)}, {"default", is_default},
+                {"contextPolicy", int(value.default_context_mode)},
                 {"model", value.preferred_model ? model_key(*value.preferred_model) : QString{}},
                 {"temperature", number(value.defaults.temperature)}, {"topP", number(value.defaults.top_p)},
                 {"outputDefault", number(value.defaults.max_output_tokens)}, {"updatedAt", value.updated_at}});
@@ -164,6 +165,8 @@ assistant::Definition AssistantModel::definition(const QVariantMap &draft) const
     value.root = {static_cast<PromptMode>(draft.value("mode").toInt()), draft.value("instructions").toString()};
     value.personality = {QUuid{draft.value("personality").toString()}};
     value.preferred_model = model_id(draft.value("model").toString());
+    if (draft.contains("contextPolicy"))
+        value.default_context_mode = static_cast<ContextMode>(draft.value("contextPolicy").toInt());
     value.defaults.temperature = parse<double>(draft, "temperature");
     value.defaults.top_p = parse<double>(draft, "topP");
     value.defaults.max_output_tokens = parse<quint64>(draft, "outputDefault");

@@ -154,6 +154,22 @@ QCoro::Task<AttachmentContent> ExternalAttachments::authorize(QUrl file, Modalit
     co_return co_await future;
 }
 
+AttachmentContent ExternalAttachments::authorizeClipboardImage(QByteArray png, const ProviderConfig &provider)
+{
+    if (png.isEmpty() || png.size() > max_file_bytes || provider.deployment != ProviderConfig::Deployment::LocalServer ||
+        allowed_mime(Modality::Image, png) != QStringLiteral("image/png"))
+        throw std::invalid_argument{"The clipboard image must be a PNG no larger than 4 MiB."};
+    AttachmentContent attachment;
+    attachment.type_ = Modality::Image;
+    attachment.mime_ = QStringLiteral("image/png");
+    attachment.filename_ = QStringLiteral("clipboard.png");
+    attachment.size_ = png.size();
+    attachment.bytes_ = std::move(png);
+    attachment.provider_ = provider.id;
+    attachment.destination_ = destination(provider);
+    return attachment;
+}
+
 QCoro::Task<void> ExternalAttachments::validateFiles(const std::vector<Message> &messages, std::stop_token stop)
 {
     std::vector<AttachmentContent> attachments;
@@ -176,8 +192,7 @@ QCoro::Task<void> ExternalAttachments::validateFiles(const std::vector<Message> 
 
 void ExternalAttachments::validateDestination(const AttachmentContent &attachment, const ProviderConfig &provider)
 {
-    if (attachment.storage() != AttachmentStorage::ExternalFile ||
-        provider.deployment != ProviderConfig::Deployment::LocalServer ||
+    if (provider.deployment != ProviderConfig::Deployment::LocalServer ||
         attachment.provider_ != provider.id || attachment.destination_ != destination(provider))
         throw std::invalid_argument{"An attachment was selected for a different inference destination. Remove it or select it again for this destination."};
 }
@@ -186,6 +201,8 @@ QByteArray ExternalAttachments::read(const AttachmentContent &attachment, std::s
 {
     if (stop.stop_requested())
         throw std::runtime_error{"Attachment reading was cancelled."};
+    if (attachment.storage() == AttachmentStorage::Memory)
+        return attachment.bytes_;
     OpenFile open{attachment.path_};
     if (open.identity != attachment.identity_ || open.file.size() != attachment.size_)
         throw std::invalid_argument{"An original attachment was replaced or changed. Select it again to send the current file."};
@@ -198,6 +215,8 @@ QByteArray ExternalAttachments::read(const AttachmentContent &attachment, std::s
 
 QJsonObject ExternalAttachments::serialize(const AttachmentContent &attachment)
 {
+    if (attachment.storage() != AttachmentStorage::ExternalFile)
+        throw std::invalid_argument{"An in-memory attachment cannot be saved in conversation history."};
     return {{"storage", "external_file"}, {"type", int(attachment.type_)}, {"mime", attachment.mime_},
         {"filename", attachment.filename_}, {"path", attachment.path_}, {"size", attachment.size_},
         {"identity", QString::fromLatin1(attachment.identity_.toHex())},

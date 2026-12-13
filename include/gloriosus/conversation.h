@@ -33,6 +33,8 @@ struct ComposerState {
     bool managing_context = false;
     QString context_error;
     ContextUsage usage;
+    ContextMode context_mode = ContextMode::FullHistory;
+    ContextMode assistant_context_mode = ContextMode::FullHistory;
     quint32 available_tools = 0;
     std::vector<Modality> attachment_types;
     QString attachment_error;
@@ -56,8 +58,9 @@ struct ConversationOptions {
     quint32 web_subset = web_tools;
     assistant::AssistantId context_helper;
     assistant::AssistantId translation_helper;
-    bool automatic_context = false;
+    std::optional<ContextMode> context_mode; ///< An override selected before the first turn.
     assistant::AssistantId assistant; ///< Unset on creation selects the profile default.
+    std::optional<QString> workflow_instructions; ///< Present for a workflow, even when its instructions are empty.
 };
 
 struct ConversationSummary {
@@ -65,6 +68,7 @@ struct ConversationSummary {
     ConversationOptions options;
     qint64 updated_at = 0; ///< UTC Unix milliseconds.
     std::optional<ModelId> last_model; ///< Model resolved for the most recently accepted turn.
+    std::optional<ContextMode> locked_context_mode; ///< Snapshotted when the first prompt is accepted.
 
     /** @brief Explicit choice, or the remembered model for a saved chat. */
     [[nodiscard]] std::optional<ModelId> selectedModel() const
@@ -138,6 +142,7 @@ struct SubmitMessage {
     std::optional<ModelId> model;
     InferenceOptions options;
     std::optional<ModelId> fallback_model; ///< Last-used model, only when no explicit or preferred model exists.
+    std::optional<QString> workflow_instructions; ///< Save these instructions as part of accepting the run.
 };
 
 } // namespace gloriosus

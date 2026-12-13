@@ -6,6 +6,7 @@ add_library(gloriosus-backend STATIC
     conversation/conversation_service.cpp
     conversation/history.cpp
     context/manager.cpp
+    context/compactor.cpp
     execution/execution_registry.cpp
     inference/accounting.cpp
     inference/http/http_transport.cpp
@@ -21,6 +22,7 @@ add_library(gloriosus-backend STATIC
     models/model_service.cpp
     prompts/expansion.cpp
     storage/database.cpp
+    translation/service.cpp
     tools/approvals.cpp
     tools/call_log.cpp
     tools/controlled_http.cpp

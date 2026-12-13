@@ -36,6 +36,20 @@ bool expired(Deadline deadline)
     return deadline && Clock::now() >= *deadline;
 }
 
+const char *finish_description(InferenceResult::FinishReason reason)
+{
+    using Reason = InferenceResult::FinishReason;
+    switch (reason) {
+    case Reason::Completed: return "completed";
+    case Reason::ToolCalls: return "tool calls";
+    case Reason::OutputLimit: return "output token limit reached";
+    case Reason::ContentFiltered: return "content filtered";
+    case Reason::Other: return "unrecognized finish reason";
+    case Reason::Unknown: return "no finish reason";
+    }
+    return "no finish reason";
+}
+
 quint64 estimated_tokens(const QString &text)
 {
     return (text.toUtf8().size() + 2) / 3;
@@ -185,6 +199,8 @@ bool constrain_request(InferenceRequest &request, const InferenceTarget &target,
                 if (!attachment)
                     continue;
                 ExternalAttachments::validateDestination(*attachment, target.provider);
+                if (attachment->storage() == AttachmentStorage::Memory && policy.storage != StoragePolicy::MemoryOnly)
+                    throw std::invalid_argument{"Clipboard images require an in-memory execution."};
                 if (message.role != Message::Role::User || !ExternalAttachments::supported(effective, attachment->type()))
                     throw std::invalid_argument{"This model does not support one of the selected attachments. Select a compatible model or remove the attachment."};
                 remaining -= ((attachment->size() + 2) / 3) * 4 + 128;
@@ -319,18 +335,28 @@ public:
         }
         if (cancellation.stop_requested() || expired(deadline_))
             throw std::runtime_error{"Inference was interrupted."};
-        const auto *delta = std::get_if<InferenceEvent::ReasoningDelta>(&event.payload);
-        const auto *content = !streaming_ ? std::get_if<Content>(&event.payload) : nullptr;
-        const auto *final_reasoning = content ? std::get_if<ReasoningContent>(content) : nullptr;
-        if ((delta || final_reasoning) && session_log_.tracePrivateData()) {
-            const auto &text = delta ? delta->text : final_reasoning->text;
-            session_log_.trace(QStringLiteral("Inference %1 reasoning").arg(attempt_.id.value.toString(QUuid::WithoutBraces)),
-                QString::fromUtf8(QJsonDocument(QJsonArray{text}).toJson(QJsonDocument::Compact)));
+        if (session_log_.tracePrivateData()) {
+            if (const auto *delta = std::get_if<InferenceEvent::TextDelta>(&event.payload))
+                traceOutput(QStringLiteral("response"), delta->text);
+            else if (const auto *delta = std::get_if<InferenceEvent::ReasoningDelta>(&event.payload))
+                traceOutput(QStringLiteral("reasoning"), delta->text);
+            else if (const auto *content = !streaming_ ? std::get_if<Content>(&event.payload) : nullptr) {
+                if (const auto *text = std::get_if<TextContent>(content))
+                    traceOutput(QStringLiteral("response"), text->text);
+                else if (const auto *reasoning = std::get_if<ReasoningContent>(content))
+                    traceOutput(QStringLiteral("reasoning"), reasoning->text);
+            }
         }
         co_await sink_.publish(std::move(event), cancellation);
     }
 
 private:
+    void traceOutput(const QString &kind, const QString &text) const
+    {
+        session_log_.trace(QStringLiteral("Inference %1 %2").arg(attempt_.id.value.toString(QUuid::WithoutBraces), kind),
+            QString::fromUtf8(QJsonDocument(QJsonArray{text}).toJson(QJsonDocument::Compact)));
+    }
+
     Milliseconds elapsed() const { return std::chrono::duration_cast<Milliseconds>(Clock::now() - *start_); }
 
     IInferenceEventSink &sink_;
@@ -360,7 +386,8 @@ public:
     {
         auto lease = registry_.acquire(context.id, request.model);
         auto target = co_await load_inference_target(database_path_, request.model, false);
-        if (models_ && lease.policy().storage != StoragePolicy::Persistent && ExternalAttachments::present(request.messages)) {
+        if (!context.local_measurement && models_ && lease.policy().storage != StoragePolicy::Persistent &&
+            ExternalAttachments::present(request.messages)) {
             const auto observed = co_await models_->refreshCapabilities(request.model, lease.policy().storage,
                 false, context.cancellation);
             if (observed)
@@ -380,6 +407,36 @@ public:
 
     QCoro::Task<InferenceResult> infer(InferenceId id, InferenceRequest request,
         IInferenceEventSink &events, ExecutionContext context) override
+    {
+        const auto log_id = id.value.toString(QUuid::WithoutBraces).toStdString();
+        const auto start = Clock::now();
+        try {
+            auto result = co_await invoke(id, std::move(request), events, context, log_id);
+            const auto elapsed = std::chrono::duration_cast<Milliseconds>(Clock::now() - start).count();
+            using Reason = InferenceResult::FinishReason;
+            const auto reason = result.finish_reason;
+            if (reason == Reason::Completed || reason == Reason::ToolCalls) {
+                LFLOG_INFO << "Inference " << log_id << " finished after " << elapsed << " ms (" << finish_description(reason) << ')';
+            } else {
+                LFLOG_WARN << "Inference " << log_id << " finished after " << elapsed << " ms (" << finish_description(reason) << ')';
+            }
+            co_return result;
+        } catch (const std::exception &error) {
+            if (context.cancellation.stop_requested() || registry_.cancelled(context.id)) {
+                LFLOG_INFO << "Inference " << log_id << " cancelled";
+            } else {
+                LFLOG_WARN << "Inference " << log_id << " failed: " << error.what();
+            }
+            throw;
+        } catch (...) {
+            LFLOG_ERROR << "Inference " << log_id << " failed with an unexpected error";
+            throw;
+        }
+    }
+
+private:
+    QCoro::Task<InferenceResult> invoke(InferenceId id, InferenceRequest request,
+        IInferenceEventSink &events, ExecutionContext context, const std::string &log_id)
     {
         if (!id.isValid())
             throw std::invalid_argument{"Invalid inference invocation ID."};
@@ -490,8 +547,6 @@ public:
              (target.model.discovered && has_context_limit(*target.model.discovered))))
             apply_chat_context(request, target, policy.chat_context_tokens.value_or(1'000'000), explicit_output);
         const auto streaming = request.options.streaming.value_or(false);
-        const std::string log_id = policy.storage == StoragePolicy::Persistent
-            ? id.value.toString(QUuid::WithoutBraces).toStdString() : "[private]";
         LFLOG_TRACE << "Inference " << log_id
                     << " resolved provider type=" << target.provider.type.toStdString()
                     << ", private deployment=" << (target.provider.deployment == ProviderConfig::Deployment::LocalServer)
@@ -503,7 +558,7 @@ public:
             for (const auto &part : message.content)
                 if (const auto *result = std::get_if<ToolResultContent>(&part))
                     output_policy.restrictWith(result->policy);
-        const bool content_logging = output_policy.retention == ContentRetention::PersistentAllowed;
+        const bool content_logging = !policy.context_maintenance && output_policy.retention == ContentRetention::PersistentAllowed;
         const bool log_request = content_logging && !media;
         const SessionLog no_content_log;
         Attempt attempt{id, policy.interaction.value_or(context.id), request.model,
@@ -518,8 +573,8 @@ public:
                     throw std::runtime_error{"Inference was interrupted before dispatch."};
                 lease.charge(id, output_tokens);
                 sink.start();
-                LFLOG_DEBUG << "Dispatching inference " << log_id
-                            << " with " << output_tokens << " reserved output tokens";
+                LFLOG_INFO << "Dispatching inference " << log_id << " to model " << model.model.toStdString()
+                           << " with " << output_tokens << " reserved output tokens, streaming=" << streaming;
                 if (log_request && session_log_.tracePrivateData())
                     session_log_.trace(QStringLiteral("Inference %1 outbound JSON").arg(id.value.toString(QUuid::WithoutBraces)),
                                        QString::fromUtf8(body));
@@ -568,7 +623,6 @@ public:
         co_return result;
     }
 
-private:
     QString database_path_;
     execution::Registry &registry_;
     Accounting &accounting_;

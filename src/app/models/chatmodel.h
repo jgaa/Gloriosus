@@ -25,6 +25,8 @@ class ChatModel final : public QAbstractListModel {
     Q_PROPERTY(QString currentModel READ currentModel NOTIFY currentModelChanged FINAL)
     Q_PROPERTY(QVariantMap chatSettings READ chatSettings NOTIFY chatSettingsChanged FINAL)
     Q_PROPERTY(QString draft READ draft WRITE setDraft NOTIFY draftChanged FINAL)
+    Q_PROPERTY(bool workflow READ workflow CONSTANT FINAL)
+    Q_PROPERTY(QString workflowInstructions READ workflowInstructions WRITE setWorkflowInstructions NOTIFY workflowInstructionsChanged FINAL)
     Q_PROPERTY(QVariantList draftAttachments READ draftAttachments NOTIFY draftAttachmentsChanged FINAL)
     Q_PROPERTY(bool generating READ generating NOTIFY executionChanged FINAL)
     Q_PROPERTY(bool stopping READ stopping NOTIFY executionChanged FINAL)
@@ -40,7 +42,7 @@ class ChatModel final : public QAbstractListModel {
 
 public:
     ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
-              IPromptService *prompts = nullptr, QSettings *profile = nullptr);
+              IPromptService *prompts = nullptr, QSettings *profile = nullptr, bool workflow = false);
     QCoro::Task<void> shutdown();
 
     QVariantList chats() const { return chats_; }
@@ -51,6 +53,9 @@ public:
     QString draft() const;
     QVariantList draftAttachments() const;
     void setDraft(const QString &text);
+    bool workflow() const { return workflow_; }
+    QString workflowInstructions() const;
+    void setWorkflowInstructions(const QString &text);
     bool generating() const;
     bool stopping() const;
     bool commandPending() const { return command_pending_; }
@@ -76,6 +81,8 @@ public:
     Q_INVOKABLE void previewPrompt(int mode, const QString &text, const QString &assistantKey = {});
     Q_INVOKABLE void selectAssistant(const QString &key);
     Q_INVOKABLE void send();
+    Q_INVOKABLE void saveWorkflowInstructions();
+    Q_INVOKABLE void clearWorkflowHistory(const QString &id);
     Q_INVOKABLE void stop();
     Q_INVOKABLE void refreshComposer();
     Q_INVOKABLE void draftInsert(const QString &text);
@@ -84,7 +91,8 @@ public:
     Q_INVOKABLE void insertTextFile(const QString &chat, const QUrl &file);
     Q_INVOKABLE void setComposerTool(int mask, int subset = 0);
     Q_INVOKABLE void setComposerParameter(const QString &name, const QVariant &value = {});
-    Q_INVOKABLE void setAutomaticContext(bool enabled);
+    Q_INVOKABLE void setContextPolicy(int policy);
+    Q_INVOKABLE void retryContextMaintenance();
     Q_INVOKABLE void answerAction(const QString &chat, const QString &answer, const QString &action,
                                   const QVariant &argument = {});
     Q_INVOKABLE void exportAnswerFile(const QString &chat, const QString &answer, const QUrl &file, int format, bool thread);
@@ -113,6 +121,7 @@ signals:
     void chatSettingsSaved();
     void promptPreviewReady(int mode, const QString &text, const QVariantMap &preview);
     void draftChanged();
+    void workflowInstructionsChanged();
     void executionChanged();
     void commandPendingChanged();
     void loadingModelsChanged();
@@ -144,6 +153,7 @@ private:
     QCoro::Task<void> updateModel(ConversationId id, std::optional<ModelId> model);
     QCoro::Task<void> updateAssistant(ConversationId id, assistant::AssistantId assistant);
     QCoro::Task<void> submit(ConversationId id, QString text);
+    QCoro::Task<void> saveInstructions(ConversationId id, QString instructions);
     QCoro::Task<void> refresh();
     QCoro::Task<void> updateComposer(quint64 revision, ConversationId id, QString draft);
     QCoro::Task<void> actOnAnswer(ConversationId id, MessageId answer, QString action, QVariant argument);
@@ -154,7 +164,6 @@ private:
     QCoro::Task<void> removeNote(DocumentId id);
     QCoro::Task<void> readNotes();
     QCoro::Task<void> updateTools(ConversationId id, quint32 enabled, quint32 subset);
-    QCoro::Task<void> automaticContext(ConversationId id, bool enabled);
     std::optional<ModelId> fallbackModel() const;
     QString modelLabel(const ModelId &id) const;
     void changeComposer(QVariantMap state);
@@ -169,11 +178,13 @@ private:
     IModelService &model_service_;
     IPromptService *prompts_;
     QSettings *profile_;
+    const bool workflow_;
     QString last_used_model_;
     QVariantList chats_;
     QVariantList models_;
     QHash<QString, ModelId> model_ids_;
     QHash<QUuid, QString> drafts_;
+    QHash<QUuid, QString> instruction_drafts_;
     QHash<QUuid, std::vector<AttachmentContent>> draft_attachments_;
     ConversationId selected_;
     struct ExecutionState {

@@ -112,6 +112,15 @@ QCoro::Task<void> check_attachments(const QString &path, const QString &database
     provider.deployment = ProviderConfig::Deployment::LocalServer;
     provider.id = {QUuid::createUuid()};
 
+    const auto clipboard = ExternalAttachments::authorizeClipboardImage(png, provider);
+    expect(clipboard.storage() == AttachmentStorage::Memory && ExternalAttachments::read(clipboard, {}) == png,
+        "The clipboard image did not stay in memory with its original bytes.");
+    expect_invalid([&] { ExternalAttachments::serialize(clipboard); }, "An in-memory image was persisted as a file reference.");
+    auto other_destination = provider;
+    other_destination.endpoint = QUrl("http://127.0.0.1:8081");
+    expect_invalid([&] { ExternalAttachments::validateDestination(clipboard, other_destination); },
+        "The clipboard image was authorized for a different endpoint.");
+
     auto part = co_await ExternalAttachments::authorize(QUrl::fromLocalFile(path), Modality::Image, provider);
     expect(part.type() == Modality::Image && part.mimeType() == "image/png" &&
         part.filename() == "original.png" && part.storage() == AttachmentStorage::ExternalFile,
@@ -136,6 +145,11 @@ QCoro::Task<void> check_attachments(const QString &path, const QString &database
     expect(!wire.contains(path.toUtf8()) && !wire.contains("original.png") &&
         !wire.contains(metadata.value("digest").toString().toUtf8()),
         "Request leaked local attachment metadata.");
+    auto clipboard_request = request;
+    clipboard_request.messages.front().content.at(1) = clipboard;
+    const auto clipboard_wire = QJsonDocument(inference::openai::encode_chat(clipboard_request, 4096)).toJson();
+    expect(clipboard_wire.contains(png.toBase64()) && !clipboard_wire.contains("clipboard.png"),
+        "Clipboard media bytes or display metadata were serialized incorrectly.");
 
     co_await check_history(database, part, path, request.model);
 

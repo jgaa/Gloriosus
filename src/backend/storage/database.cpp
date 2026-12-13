@@ -248,6 +248,18 @@ constexpr std::array migrations{
     R"sql(
         ALTER TABLE conversation_turns ADD COLUMN prompt_parts TEXT;
     )sql",
+    R"sql(
+        ALTER TABLE assistants ADD COLUMN default_context_mode INTEGER NOT NULL DEFAULT 0 CHECK(default_context_mode BETWEEN 0 AND 4);
+        ALTER TABLE conversations ADD COLUMN context_mode INTEGER CHECK(context_mode BETWEEN 0 AND 4);
+        ALTER TABLE conversations ADD COLUMN locked_context_mode INTEGER CHECK(locked_context_mode BETWEEN 0 AND 4);
+        UPDATE conversations SET context_mode=4 WHERE automatic_context=1;
+        UPDATE conversations SET locked_context_mode=CASE automatic_context WHEN 1 THEN 4 ELSE 0 END
+        WHERE EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=conversations.id);
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN workflow_instructions TEXT
+            CHECK(workflow_instructions IS NULL OR length(workflow_instructions) <= 16384);
+    )sql",
 };
 constexpr int current_version = migrations.size();
 
@@ -335,7 +347,8 @@ bool ensure_default_assistant(sqlite3 *db)
 {
     const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
     const auto create = prepare(db, R"sql(
-        INSERT INTO assistants
+        INSERT INTO assistants(id, name, description, root_mode, root_template, personality_id,
+            provider_id, model_id, defaults, created_at, updated_at)
         SELECT ?1, 'Zen', '', 0, '', ?4,
                NULL, NULL, ?2,
                ?3, ?3

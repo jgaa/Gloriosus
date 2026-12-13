@@ -28,7 +28,7 @@ struct AssetRef {
     QJsonObject metadata; ///< Validated, format-specific media metadata.
 };
 
-enum class AttachmentStorage { ExternalFile, ManagedAsset };
+enum class AttachmentStorage { ExternalFile, ManagedAsset, Memory };
 
 /** @brief User-selected input. Only the backend can create the storage reference. */
 class AttachmentContent {
@@ -42,7 +42,7 @@ public:
     const QString &mimeType() const { return mime_; }
     const QString &filename() const { return filename_; }
     qsizetype size() const { return size_; }
-    AttachmentStorage storage() const { return AttachmentStorage::ExternalFile; }
+    AttachmentStorage storage() const { return bytes_.isEmpty() ? AttachmentStorage::ExternalFile : AttachmentStorage::Memory; }
 
 private:
     AttachmentContent() = default;
@@ -54,6 +54,7 @@ private:
     qsizetype size_ = 0;
     QByteArray identity_;
     QByteArray digest_;
+    QByteArray bytes_;
     ProviderId provider_;
     QByteArray destination_;
 };

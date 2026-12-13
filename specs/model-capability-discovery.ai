@@ -38,7 +38,8 @@ MUST define a C++ enum class AttachmentStorage with ExternalFile and ManagedAsse
 MUST initially implement ExternalFile only: reference the original user-selected local file, without copying it to application storage. Use a backend-authorized reference to that file; never accept arbitrary paths from models/tools.
 MUST retain reference metadata under conversation storage policy; private/temporary chat references stay in RAM. Never delete or modify the original file when deleting an attachment/chat.
 MUST verify file availability, readability, type, size and identity at use; detect replacement/change using recorded identity/metadata and require explicit reconfirmation before sending changed bytes. Bind validation and reading to the same opened file where possible. Explain that external files may disappear or change and history is not a self-contained snapshot.
-DEFER ManagedAsset implementation: reference a backend-managed asset ID rather than an external path; later support clipboard media, temporary files and explicit import/copy into the internal document/asset repository. Private assets must follow RAM-only policy. No implicit copy or persistence.
+MUST Translate clipboard images use bounded in-memory PNG attachments. Bind them to the selected provider and require a memory-only execution. Reject serialization of these references.
+DEFER ManagedAsset implementation: reference a backend-managed asset ID rather than an external path; later support temporary files and explicit import/copy into the internal document/asset repository. Private assets must follow RAM-only policy. No implicit copy or persistence.
 MUST keep file paths, storage references and asset IDs out of model-visible payloads unless explicitly needed and authorized.
 
 [transport]
@@ -46,7 +47,7 @@ MUST initially read authorized original bytes at request construction and encode
 MUST provider adapters own serialization, supported formats and limits; for llama.cpp use supported image data URLs and native audio/video representations only where supported by the deployed build.
 MUST bound file sizes, aggregate request size (including Base64 expansion), memory and media processing; perform blocking file IO/encoding off UI thread. Validate final payload and do not log encoded media.
 MUST not allow model-generated URLs or file references to trigger media fetch/read; treat media contents as untrusted.
-DEFER remote URL media, provider file uploads, automatic conversion, clipboard import and large-file streaming upload protocols.
+DEFER remote URL media, provider file uploads, automatic file conversion, clipboard imports into chat history and large-file streaming upload protocols.
 
 [tests]
 MUST test unloaded/loaded transitions, missing/malformed metadata, stale refreshes, identity isolation, override precedence, effort rejection, and no discovery-triggered model swap.

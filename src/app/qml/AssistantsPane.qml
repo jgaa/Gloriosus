@@ -56,7 +56,7 @@ Pane {
             key: record.key ?? "", updatedAt: record.updatedAt ?? 0,
             name: record.name ?? "", description: record.description ?? "", instructions: record.instructions ?? "",
             personality: record.personality ?? "", model: record.model ?? "", mode: record.mode ?? 0,
-            temperature: record.temperature ?? "", topP: record.topP ?? "", outputDefault: record.outputDefault ?? ""
+            contextPolicy: record.contextPolicy ?? 0, temperature: record.temperature ?? "", topP: record.topP ?? "", outputDefault: record.outputDefault ?? ""
         }
     }
 
@@ -68,6 +68,7 @@ Pane {
         if (!personalityTab) {
             values.personality = String(personalityPicker.currentValue ?? originalRecord.personality ?? "")
             values.model = String(modelPicker.currentValue ?? originalRecord.model ?? "")
+            values.contextPolicy = contextPolicyPicker.currentValue ?? 0
             values.mode = modePicker.currentIndex
             values.temperature = defaults.temperature
             values.topP = defaults.topP
@@ -84,6 +85,7 @@ Pane {
         descriptionField.text = values.description ?? ""
         instructionsField.text = values.instructions ?? ""
         modePicker.currentIndex = values.mode ?? 0
+        contextPolicyPicker.currentValue = values.contextPolicy ?? 0
         personalityPicker.currentValue = values.personality ?? catalog.neutralKey
         modelPicker.currentValue = values.model ?? ""
         defaults.reset(values)
@@ -413,6 +415,19 @@ Pane {
                                 text: qsTr("Open model settings")
                                 enabled: !pane.catalog.busy
                                 onClicked: pane.openModelsRequested()
+                            }
+
+                            FieldLabel { visible: !pane.personalityTab; text: qsTr("Default context policy") }
+                            ComboBox {
+                                id: contextPolicyPicker
+                                objectName: "assistantContextPolicy"
+                                visible: !pane.personalityTab
+                                enabled: !pane.catalog.busy
+                                Layout.fillWidth: true
+                                model: ContextPolicies.choices
+                                textRole: "label"
+                                valueRole: "value"
+                                Accessible.name: qsTr("Default context policy")
                             }
 
                             FieldLabel {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gloriosus/iconversationservice.h>
+#include <gloriosus/context.h>
 #include <gloriosus/ipromptservice.h>
 #include <gloriosus/imodelservice.h>
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gloriosus.h"
+#include "context.h"
 #include "inferenceoptions.h"
 #include "prompt.h"
 
@@ -36,6 +37,7 @@ struct Definition {
     InferenceOptions defaults;
     qint64 created_at = 0;
     qint64 updated_at = 0;
+    ContextMode default_context_mode = ContextMode::FullHistory;
 };
 
 /** @brief Definitions copied together before prompt expansion. */

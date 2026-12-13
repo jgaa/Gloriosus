@@ -19,7 +19,7 @@ Item {
     required property bool hasText
     required property real uiScale
     signal configureTranslation()
-    readonly property bool compact: width < 670 * uiScale
+    readonly property bool compact: width < 360 * uiScale
     readonly property bool canUseText: hasText && !restricted
     readonly property bool idle: !chat.commandPending && !chat.generating
     readonly property bool speaking: chat.speakingAnswer === answerId
@@ -44,7 +44,23 @@ Item {
 
 
     component FooterButton: ToolButton {
+        id: control
+
+        implicitWidth: 28 * footer.uiScale
+        implicitHeight: 28 * footer.uiScale
+        padding: 5 * footer.uiScale
+        display: AbstractButton.IconOnly
+        flat: true
+        icon.width: 16 * footer.uiScale
+        icon.height: 16 * footer.uiScale
+        icon.color: palette.buttonText
         Accessible.name: text
+
+        RoundedToolTip {
+            uiScale: footer.uiScale
+            visible: control.hovered || control.visualFocus
+            text: control.text
+        }
     }
 
     RowLayout {
@@ -56,6 +72,7 @@ Item {
             id: copyButton
             objectName: "copyAnswerButton"
             text: qsTr("Copy")
+            icon.source: "icons/copy.svg"
             enabled: footer.canUseText && !footer.chat.commandPending
             onClicked: copyMenu.popup(copyButton, 0, copyButton.height)
             Menu {
@@ -76,27 +93,30 @@ Item {
 
         FooterButton {
             visible: !footer.compact
-            text: footer.speaking ? qsTr("Stop") : qsTr("Read aloud")
+            text: footer.speaking ? qsTr("Stop reading") : qsTr("Read aloud")
+            icon.source: footer.speaking ? "icons/stop.svg" : "icons/speaker.svg"
             enabled: footer.speaking || (footer.canUseText && footer.chat.speechAvailable && !footer.chat.commandPending)
             onClicked: footer.action("speech")
         }
         FooterButton {
             visible: !footer.compact
             text: qsTr("Regenerate")
+            icon.source: "icons/refresh.svg"
             enabled: footer.idle && !footer.restricted && footer.canRegenerate
             onClicked: retry.open()
         }
         FooterButton {
             visible: !footer.compact
             text: qsTr("Save to note")
+            icon.source: "icons/notes.svg"
             enabled: footer.canUseText && footer.idle
             onClicked: footer.action("note")
         }
 
         FooterButton {
             visible: footer.alternatives.length > 0
-            text: "‹"
-            Accessible.name: qsTr("Previous answer")
+            text: qsTr("Previous answer")
+            icon.source: "icons/chevron-left.svg"
             Accessible.description: footer.alternativeAt(-1)?.label ?? ""
             enabled: footer.idle
             onClicked: footer.action("alternative", footer.alternativeAt(-1)?.id)
@@ -112,8 +132,8 @@ Item {
         }
         FooterButton {
             visible: footer.alternatives.length > 0
-            text: "›"
-            Accessible.name: qsTr("Next answer")
+            text: qsTr("Next answer")
+            icon.source: "icons/chevron-right.svg"
             Accessible.description: footer.alternativeAt(1)?.label ?? ""
             enabled: footer.idle
             onClicked: footer.action("alternative", footer.alternativeAt(1)?.id)
@@ -122,6 +142,7 @@ Item {
         FooterButton {
             id: moreButton
             text: qsTr("More")
+            icon.source: "icons/menu.svg"
             onClicked: moreMenu.popup(moreButton, 0, height)
 
             Menu {
@@ -195,6 +216,7 @@ Item {
             id: infoButton
             objectName: "chatAnswerInfo"
             text: qsTr("Info")
+            icon.source: "icons/info.svg"
             enabled: !footer.chat.commandPending
             onClicked: {
                 info.usageData = ({})

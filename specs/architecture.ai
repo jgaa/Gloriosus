@@ -122,6 +122,7 @@ MUST inference async, with typed streaming events as applicable: text/reasoning 
 MUST validate complete tool calls before execution; bounded buffering and cancellation.
 MUST keep inference layer independent of conversation, frontend and actual tool execution.
 MUST use one backend-local inference service for chat and non-chat model calls; resolve explicit model, defaults, policy, cancellation and accounting before dispatch.
+MUST log inference dispatch, completion and cancellation at Info and failures at Warning or Error. Log eligible text and reasoning as received at Trace only to sinks with the corresponding private-data opt-in.
 MUST distinguish invocation ID from execution ID; normalize finish reasons and preserve native reason; never execute partial tool calls.
 MUST scope opaque provider state to originating provider instance/model/session, enforce privacy and preserve required active continuation; never replay to another model automatically.
 MUST use backpressured event sink; no events after invocation completion. Statistics snapshots merge, not sum.
@@ -147,6 +148,16 @@ MUST surface lossy modality substitutions; do not silently pretend extracted fra
 MUST apply original privacy policy to derived data and subprocess outputs.
 DEFER general native plugin infrastructure.
 
+[translation]
+MUST Translate use a single NoHistory generation on the configured private model, with source content as user data and no chat, tools, continuation, or assistant settings.
+MUST keep translation text, results and clipboard images in session memory. Persist only translation preferences and explicitly opted-in diagnostic logs. Use the existing dictation, inference and attachment validation boundaries.
+MUST bind selected files and clipboard images to the intended destination. Clipboard images are bounded PNG data held in RAM and cannot be serialized as conversation attachments.
+
+[workflows]
+MUST list saved and private workflows separately from chats. Reuse the chat composer, assistant selection, tool gateway, approvals, and run transcript.
+MUST use only the expanded assistant prompt, literal reusable instructions, and the current input when starting a run. Keep tool exchanges and compatible provider continuation within that run. Never include earlier runs or compact or recall their content.
+MUST store saved workflow settings and run history under the ordinary conversation storage and retention rules. Keep private workflows in RAM. Clearing run history preserves the workflow, its settings, and reusable instructions.
+
 [session_chat]
 MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
 MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Use the authorized tool gateway for models with supported tool calling on configured private inference servers.
@@ -158,10 +169,11 @@ MUST checkpoint the user prompt before persistent inference and save terminal ou
 MUST deletion remove a chat and its transcript, resolve active work first and leave historical accounting independent.
 MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
 MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
-MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. The chat composer estimates the full next request locally and reports overflow instead of silently removing history. Use backend-local IContextManager per context-management.ai for explicit history selection, compaction and scoped recall. Preserve the transcript. Notify only the selected context manager after a final answer. It decides whether to retain, omit or reduce history per context-management.ai. Only Smart needs new desktop integration in this milestone. See chat-input.ai for the brain toggle.
+MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. The chat composer estimates the full next request locally and reports overflow instead of silently removing history. Use backend-local IContextManager per context-management.ai for explicit history selection, compaction and scoped recall. Preserve the transcript. Notify only the selected context manager after a final answer. It decides whether to retain, omit or reduce history per context-management.ai. Resolve the assistant context default or chat override at the first accepted prompt and persist the effective policy with that prompt. See chat-input.ai for the brain menu.
 MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
 MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
+MUST run bounded context maintenance as separate owned execution work. Scope Smart event tools to that execution, suppress raw maintenance diagnostics, and cancel and join pending maintenance on chat removal and shutdown.
 MUST build subsequent history from completed turns with complete correlated tool exchanges. Retain compatible provider continuation only within the active execution as required by tools.ai. Never replay readable reasoning across turns, partial replies or incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
 MUST follow chat-input.ai for per-chat controls, answer alternatives, branching, deletion, usage and Notes. Associate auxiliary model calls with their interaction and keep accounting independent of answer edits. A branch copies history without charging copied invocations to its conversation totals.
@@ -215,7 +227,7 @@ MUST embed ordered forward migrations in the binary; keep released migrations an
 MUST serialize migration with a write transaction and commit schema and version changes together; reject unsupported or malformed versions without reset.
 MUST asset IDs not backend-local file paths at service boundary; use bounded access/streaming.
 MUST support persistent, temporary and memory-only policies as implemented.
-MUST memory-only data stay out of persistent databases, caches, logs and temp files. The explicit private file logging opt-in is the sole exception for chat diagnostics.
+MUST memory-only data stay out of persistent databases, caches, logs and temp files. The explicit private file logging opt-in is the sole exception for eligible inference diagnostics.
 MUST account for subprocesses, swap, crash dumps; document actual guarantees.
 DEFER distributed filesystem, event store, vector DB, deduplication subsystem.
 MUST follow database.ai for provider/model configuration and inference statistics.

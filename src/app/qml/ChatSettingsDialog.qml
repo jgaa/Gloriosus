@@ -12,7 +12,7 @@ Dialog {
     signal manageAssistants
     required property real uiScale
 
-    title: qsTr("Chat settings")
+    title: chat.workflow ? qsTr("Workflow settings") : qsTr("Chat settings")
     modal: true
 
     onAboutToShow: {
@@ -71,12 +71,12 @@ Dialog {
             width: scroll.availableWidth
             spacing: 6 * dialog.uiScale
 
-            Label { text: qsTr("Chat name") }
+            Label { text: dialog.chat.workflow ? qsTr("Workflow name") : qsTr("Chat name") }
             TextField {
                 id: nameField
                 objectName: "chatName"
                 Layout.fillWidth: true
-                Accessible.name: qsTr("Chat name")
+                Accessible.name: dialog.chat.workflow ? qsTr("Workflow name") : qsTr("Chat name")
                 selectByMouse: true
             }
 
@@ -117,12 +117,12 @@ Dialog {
             }
 
             Label {
-                visible: !!dialog.assistants
+                visible: !!dialog.assistants && !dialog.chat.workflow
                 text: qsTr("Context management assistant")
             }
             ComboBox {
                 id: contextPicker
-                visible: !!dialog.assistants
+                visible: !!dialog.assistants && !dialog.chat.workflow
                 Layout.fillWidth: true
                 model: [{key: "", label: qsTr("None")}].concat(dialog.assistants?.assistants ?? [])
                 textRole: "label"
@@ -149,10 +149,14 @@ Dialog {
                 text: qsTr("Helpers need a preferred model on the same provider as the conversation.")
             }
 
-            Label { text: qsTr("Root prompt") }
+            Label {
+                visible: !dialog.chat.workflow
+                text: qsTr("Root prompt")
+            }
             ComboBox {
                 id: promptMode
                 objectName: "chatPromptMode"
+                visible: !dialog.chat.workflow
                 Layout.fillWidth: true
                 Accessible.name: qsTr("Root prompt mode")
                 model: [qsTr("Inherit"), qsTr("Extend"), qsTr("Replace")]
@@ -160,6 +164,7 @@ Dialog {
 
             Label {
                 Layout.fillWidth: true
+                visible: !dialog.chat.workflow
                 text: qsTr("Replace discards the inherited assistant and personality instructions.")
                 wrapMode: Text.Wrap
             }
@@ -167,7 +172,7 @@ Dialog {
             TextArea {
                 id: rootPrompt
                 objectName: "chatRootPrompt"
-                visible: promptMode.currentIndex !== 0
+                visible: !dialog.chat.workflow && promptMode.currentIndex !== 0
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.max(72 * dialog.uiScale, implicitHeight)
                 Accessible.name: qsTr("Root prompt")

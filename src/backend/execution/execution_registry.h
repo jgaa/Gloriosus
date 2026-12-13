@@ -52,6 +52,7 @@ struct Policy {
     std::optional<ConversationId> conversation;
     std::vector<ToolPermission> tools;
     QTimeZone tool_clock; ///< Invalid unless exact clock/time-zone information is allowed.
+    bool context_maintenance = false; ///< Scoped event tools and private diagnostics.
     std::optional<ExecutionId> interaction; ///< Account an auxiliary execution under its originating interaction.
 };
 
@@ -92,6 +93,7 @@ public:
         QTimeZone clock;
         StoragePolicy storage;
         std::optional<ConversationId> conversation;
+        bool context_maintenance;
     };
 
     ExecutionId registerExecution(Policy policy);

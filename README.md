@@ -23,6 +23,9 @@ cmake --build build
 ```
 
 Use `cmake --build build --target gloriosus_qmllint` to lint the QML module.
+Run `bash tests/run-all-tests.sh` to build and run the complete CTest catalog.
+The context tests use deterministic providers to exercise all five policies,
+including Smart's scoped event tools and batched JSON path.
 
 For Native Light and Dark on KDE, install the KF6 ColorScheme development package and the Breeze color schemes. CMake enables the KDE integration when KF6 ColorScheme is available. The Flatpak enables it through the KDE SDK.
 

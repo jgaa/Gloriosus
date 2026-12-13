@@ -2,10 +2,13 @@
 
 #include "assistant.h"
 #include "context.h"
+#include "conversation.h"
 #include "executioncontext.h"
 #include "inference.h"
 
 #include <QCoroTask>
+
+#include <functional>
 
 namespace gloriosus {
 
@@ -30,6 +33,7 @@ struct ContextInput {
     assistant::AssistantId helper; ///< Smart only. Resolve under parent authority.
     InferenceRequest active;
     std::vector<ContextTurn> history;
+    bool verify_files = false; ///< Validate only attachments selected for this request.
 };
 
 struct ContextPreview {
@@ -43,6 +47,23 @@ struct ContextPreview {
 struct PreparedContext {
     InferenceRequest request; ///< Complete, measured, preserve_context=true.
     ContextUsage usage;
+    std::size_t covered_turns = 0;
+};
+
+struct AnswerContext {
+    ContextInput next; ///< Root, schema and settings snapshot, with no draft or history.
+    ExecutionId interaction;
+    ContextTurn latest;
+    ContextUsage submitted; ///< Measurement of the dispatched initial request, including the latest prompt.
+    std::function<QCoro::Task<Conversation>()> history;
+    std::function<void()> reducing;
+    bool retry = false; ///< Explicit maintenance; submitted already includes all completed turns.
+    std::size_t covered_turns = 0; ///< Coverage represented in the submitted measurement.
+};
+
+struct ContextMaintenance {
+    bool changed = false;
+    QString detail;
 };
 
 /** @brief Backend-local context assembly. See specs/context-management.ai.
@@ -60,10 +81,13 @@ public:
      */
     virtual QCoro::Task<PreparedContext> prepare(ContextInput input, ExecutionContext execution) = 0;
 
+    /** @brief Check the selected policy after publishing a final answer. */
+    virtual QCoro::Task<ContextMaintenance> afterAnswer(AnswerContext input, ExecutionContext execution) = 0;
+
     /** @brief Invalidate derived state and pending work after source changes.
-     *  Await completion before reusing or deleting the conversation.
+     *  The conversation owner cancels and joins its pending work.
      */
-    virtual QCoro::Task<void> invalidate(ConversationId conversation) = 0;
+    virtual void invalidate(ConversationId conversation) = 0;
 };
 
 } // namespace gloriosus

@@ -86,6 +86,7 @@ MUST commit the prompt and pending turn before dispatch, and commit terminal out
 MUST treat an unfinished turn from an earlier session as interrupted; never replay it automatically.
 MUST cascade transcript deletion when deleting a conversation. Do not cascade conversation deletion to inference accounting.
 MUST exclude Temporary and MemoryOnly contents, settings and identifiers from these tables. Never store provider continuation state, request payloads, or credentials in transcript storage.
+MUST use a nullable workflow instructions column in conversations. NULL marks a chat. A saved workflow stores its reusable instructions there and snapshots the literal instructions in its accepted run prompt. Clear history transactionally without removing the workflow row or its settings.
 
 MUST schema v13 store chat tool and helper preferences, the selected answer's model/settings/template snapshot, and alternative answers keyed to the originating turn. Change selected answers and remove their tool exchanges transactionally. Keep the originating prompt and preserve independent accounting records.
 MUST store persistent notes in the current profile independently of chats. Keep notes copied from private conversations in RAM under their source session. Never add notes to prompt context automatically.
@@ -106,3 +107,9 @@ MUST schema v10 add bounded operational web search accounting with source instan
 
 [assistants_and_personalities]
 MUST follow assistants.ai. Append next forward migration; do not rewrite released migrations. Store assistant ID, name, description, root mode/template, personality ID, nullable provider/native model preference, typed inference defaults and timestamps; custom personality ID, name, description, instructions and timestamps. Store default_assistant_id in profile config. Backfill persistent chats to valid default and require assistant_id; preserve root mode/template and model choices. Validate packaged resource references without dangling SQL foreign keys. Bootstrap/migrate atomically, maintain reference integrity including live RAM chats via backend service. No private chat metadata written to disk. Test upgrade, rollback and restart.
+
+[context_policies]
+MUST schema v15 store assistant context defaults, optional chat overrides and the
+resolved policy locked with the first accepted prompt. Map the old automatic
+context flag to Smart and lock chats with existing turns to their prior policy.
+Unsent chats without a legacy Smart override inherit their assistant default.

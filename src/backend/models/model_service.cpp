@@ -594,7 +594,7 @@ private:
                 throw std::runtime_error{"Provider settings changed during model refresh."};
             if (persist) {
                 LFLOG_DEBUG << "Saved refreshed model catalog for provider " << uuid(id).toStdString();
-                model_changed(id);
+                model_changed(id, {}, false);
             } else {
                 const auto old = private_observations_.value(id.value);
                 const auto old_row = [&](const ModelDescriptor &row) {
@@ -603,7 +603,7 @@ private:
                 };
                 private_observations_.insert(id.value, snapshot);
                 if (old.size() != snapshot.size() || !std::ranges::all_of(snapshot, old_row))
-                    model_changed(id);
+                    model_changed(id, {}, false);
             }
             promise.addResult(snapshot);
             co_return snapshot;
@@ -654,9 +654,9 @@ private:
         emit events_.eventReceived(BackendEvent{BackendEvent::ProvidersChanged{id}});
     }
 
-    void model_changed(ProviderId id, std::optional<ModelId> model = std::nullopt)
+    void model_changed(ProviderId id, std::optional<ModelId> model = std::nullopt, bool configuration_changed = true)
     {
-        emit events_.eventReceived(BackendEvent{BackendEvent::ModelsChanged{id, std::move(model)}});
+        emit events_.eventReceived(BackendEvent{BackendEvent::ModelsChanged{id, std::move(model), configuration_changed}});
     }
 
     QString database_path_;

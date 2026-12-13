@@ -117,6 +117,8 @@ void validate(const Definition &definition)
 {
     validate_name(definition.name, definition.description);
     validate_root(definition.root);
+    if (!validContextMode(definition.default_context_mode))
+        reject(tr("Invalid default context policy."));
     if (definition.preferred_model)
         gloriosus::catalog::validate(*definition.preferred_model);
     if (!definition.defaults.extensions.isEmpty())
@@ -130,13 +132,13 @@ void validate(const Personality &value)
     validate_text(value.instructions, max_instructions);
 }
 
-constexpr auto assistant_columns = "id,name,description,root_mode,root_template,personality_id,provider_id,model_id,defaults,created_at,updated_at";
+constexpr auto assistant_columns = "id,name,description,root_mode,root_template,personality_id,provider_id,model_id,defaults,created_at,updated_at,default_context_mode";
 
 Definition read_definition(const Statement &row)
 {
     Definition value{read_id<AssistantId>(row.text(0)), row.text(1), row.text(2),
         {static_cast<PromptMode>(row.integer(3)), row.text(4)}, read_id<PersonalityId>(row.text(5)),
-        {}, gloriosus::catalog::decode_defaults(row.text(8)), row.integer64(9), row.integer64(10)};
+        {}, gloriosus::catalog::decode_defaults(row.text(8)), row.integer64(9), row.integer64(10), static_cast<ContextMode>(row.integer(11))};
     if (!row.isNull(6))
         value.preferred_model = ModelId{read_id<ProviderId>(row.text(6)), row.text(7)};
     validate(value);
@@ -188,19 +190,19 @@ void write(Database &db, const Definition &value, bool create)
 {
     lookup(db, value.personality);
     constexpr auto insert = R"sql(
-        INSERT INTO assistants(id,name,description,root_mode,root_template,personality_id,provider_id,model_id,defaults,created_at,updated_at)
-        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10 WHERE ?11=0
+        INSERT INTO assistants(id,name,description,root_mode,root_template,personality_id,provider_id,model_id,defaults,created_at,updated_at,default_context_mode)
+        SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?12 WHERE ?11=0
     )sql";
     constexpr auto update = R"sql(
         UPDATE assistants SET name=?2,description=?3,root_mode=?4,root_template=?5,personality_id=?6,
-          provider_id=?7,model_id=?8,defaults=?9,updated_at=?10 WHERE id=?1 AND (?11=0 OR updated_at=?11)
+          provider_id=?7,model_id=?8,defaults=?9,updated_at=?10,default_context_mode=?12 WHERE id=?1 AND (?11=0 OR updated_at=?11)
     )sql";
     const auto &model = value.preferred_model;
     db.write(create ? insert : update, key(value.id), value.name.trimmed(), value.description,
         int(value.root.mode), value.root.text, key(value.personality),
         model ? std::optional{key(model->provider)} : std::nullopt,
         model ? std::optional{model->model} : std::nullopt, gloriosus::catalog::encode(value.defaults),
-        std::max(QDateTime::currentMSecsSinceEpoch(), value.updated_at + 1), create ? qint64{0} : value.updated_at);
+        std::max(QDateTime::currentMSecsSinceEpoch(), value.updated_at + 1), create ? qint64{0} : value.updated_at, int(value.default_context_mode));
     if (db.changes() != 1)
         reject(tr("The assistant changed or was deleted. Revert to load the latest version."));
 }
@@ -234,7 +236,7 @@ QJsonObject portable(const Resolved &value)
         {"name", definition.name}, {"description", definition.description},
         {"root_mode", int(definition.root.mode)}, {"root_template", definition.root.text},
         {"personality_id", key(definition.personality)}, {"personality", portable(value.personality)},
-        {"model", model}, {"defaults", QJsonDocument::fromJson(gloriosus::catalog::encode(definition.defaults).toUtf8()).object()}};
+        {"model", model}, {"default_context_mode", int(definition.default_context_mode)}, {"defaults", QJsonDocument::fromJson(gloriosus::catalog::encode(definition.defaults).toUtf8()).object()}};
 }
 
 void require_fields(const QJsonObject &object, std::initializer_list<const char *> fields)
@@ -272,11 +274,14 @@ PortableDefinition read_file(const QString &path, bool assistant)
     if (error.error != QJsonParseError::NoError || object.value("version").toInt(-1) != 1 ||
             object.value("kind").toString() != kind)
         reject(tr("Select a valid version 1 definition of the current type."));
-    if (assistant)
-        require_fields(object, {"version", "kind", "id", "name", "description", "root_mode", "root_template",
+    if (assistant) {
+        auto fields = object;
+        fields.remove("default_context_mode");
+        require_fields(fields, {"version", "kind", "id", "name", "description", "root_mode", "root_template",
             "personality_id", "personality", "model", "defaults"});
-    else
+    } else {
         require_fields(object, {"version", "kind", "personality"});
+    }
     const auto person = object.value("personality").toObject();
     require_fields(person, {"id", "name", "description", "instructions"});
     Personality personality{read_id<PersonalityId>(required_text(person, "id")), required_text(person, "name"),
@@ -288,6 +293,8 @@ PortableDefinition read_file(const QString &path, bool assistant)
         definition.id = read_id<AssistantId>(required_text(object, "id"));
         definition.name = required_text(object, "name");
         definition.description = required_text(object, "description");
+        if (object.contains("default_context_mode"))
+            definition.default_context_mode = static_cast<ContextMode>(object.value("default_context_mode").toInt(-1));
         definition.root = {static_cast<PromptMode>(object.value("root_mode").toInt(-1)),
             required_text(object, "root_template")};
         definition.personality = read_id<PersonalityId>(required_text(object, "personality_id"));

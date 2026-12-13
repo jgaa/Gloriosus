@@ -13,6 +13,7 @@ ApplicationWindow {
     required property url preferencesUrl
     required property string qtVersion
     required property ChatModel chatModel
+    required property ChatModel workflowModel
     required property AssistantModel assistantModel
     required property ApprovalModel approvalModel
     required property LogModel logModel
@@ -20,6 +21,7 @@ ApplicationWindow {
     required property McpModel mcpModel
     required property ProxyModel proxyModel
     required property SearchModel searchModel
+    required property TranslateModel translateModel
     property VoiceModel voiceModel
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
@@ -55,11 +57,14 @@ ApplicationWindow {
         }
     }
     readonly property var featureDestinations: [
-        { route: "translate", label: qsTr("Translate"), description: qsTr("Translate text between languages. This feature is being developed.") },
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
         { route: "dictation", icon: "voice", label: qsTr("Dictation"), description: qsTr("Turn speech into text. This feature is being developed.") }
     ]
-    readonly property var destinations: [{ route: "chat", label: qsTr("Chat") }].concat(featureDestinations, [
+    readonly property var destinations: [
+        { route: "chat", label: qsTr("Chat") },
+        { route: "workflows", icon: "skills", label: qsTr("Workflows") },
+        { route: "translate", label: qsTr("Translate") }
+    ].concat(featureDestinations, [
         { route: "notes", label: qsTr("Notes") },
         { route: "settings", label: qsTr("Settings") }
     ])
@@ -100,6 +105,14 @@ ApplicationWindow {
         category: "chat"
         property real sidebarWidth: 250
         property alias composerHeight: chatPane.composerHeight
+    }
+
+    Settings {
+        id: workflowLayout
+        location: window.preferencesUrl
+        category: "workflows"
+        property real sidebarWidth: 250
+        property alias composerHeight: workflowPane.composerHeight
     }
 
     Settings {
@@ -206,11 +219,13 @@ ApplicationWindow {
                 visible: window.approvalModel.requests.length > 0
                 uiScale: window.uiScale
                 Layout.fillHeight: true
-                description: qsTr("%n pending tool approval(s). Go to the next chat.", "", window.approvalModel.requests.length)
+                description: qsTr("%n pending tool approval(s). Review the next request.", "", window.approvalModel.requests.length)
                 onClicked: {
                     const next = window.approvalModel.nextChat()
                     if (next.length > 0) {
-                        window.navigate("chat", () => window.chatModel.selectChat(next))
+                        const workflow = window.workflowModel.chats.some(row => row.key === next)
+                        const session = workflow ? window.workflowModel : window.chatModel
+                        window.navigate(workflow ? "workflows" : "chat", () => session.selectChat(next))
                     }
                 }
             }
@@ -381,6 +396,33 @@ ApplicationWindow {
                     window.navigate("notes", () => notesPane.fromAnswer(chatId, answerId, title, markdown, privateNote))
             }
 
+            ChatPane {
+                id: workflowPane
+                objectName: "pane-workflows"
+                composerHeight: 255
+                enterToSend: general.enterToSend
+                onVisibleChanged: if (visible) window.workflowModel.refreshComposer()
+                chat: window.workflowModel
+                assistants: window.assistantModel
+                voice: window.voiceModel
+                approvals: window.approvalModel
+                sidebarWidth: workflowLayout.sidebarWidth
+                onSidebarWidthAdjusted: width => workflowLayout.sidebarWidth = width
+                uiScale: window.uiScale
+                onOpenModelsRequested: window.navigate("settings", () => settingsPane.openSection("models"))
+                onOpenAssistantsRequested: window.navigate("settings", () => settingsPane.openSection("assistants"))
+                onOpenNoteRequested: (workflowId, answerId, title, markdown, privateNote) =>
+                    window.navigate("notes", () => notesPane.fromAnswer(workflowId, answerId, title, markdown, privateNote))
+            }
+
+            TranslatePane {
+                objectName: "pane-translate"
+                translator: window.translateModel
+                voice: window.voiceModel
+                uiScale: window.uiScale
+                onOpenSettingsRequested: window.navigate("settings", () => settingsPane.openSection("translate"))
+            }
+
             Repeater {
                 model: window.featureDestinations
 
@@ -404,6 +446,7 @@ ApplicationWindow {
                 id: settingsPane
                 proxyModel: window.proxyModel
                 searchModel: window.searchModel
+                translator: window.translateModel
                 voice: window.voiceModel
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt

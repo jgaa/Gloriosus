@@ -98,10 +98,12 @@ ConversationSummary read_summary(const Statement &row)
         options.context_helper = {read_id(row, 16)};
     if (!row.isNull(17))
         options.translation_helper = {read_id(row, 17)};
-    options.automatic_context = row.integer(18) != 0;
+    options.context_mode = read_number<ContextMode>(row, 21);
     if (!row.isNull(19))
         options.effort_model = ModelId{{read_id(row, 19)}, row.text(20)};
-    return {{read_id(row, 0)}, std::move(options), row.integer64(2), std::move(last_model)};
+    if (!row.isNull(23))
+        options.workflow_instructions = row.text(23);
+    return {{read_id(row, 0)}, std::move(options), row.integer64(2), std::move(last_model), read_number<ContextMode>(row, 22)};
 }
 
 std::optional<qint64> seconds(std::optional<std::chrono::seconds> value)
@@ -126,9 +128,12 @@ void write_summary(Database &db, const ConversationSummary &summary, const char 
         int(options.enabled_tools), int(options.web_subset),
         options.context_helper.isValid() ? std::optional{key(options.context_helper)} : std::nullopt,
         options.translation_helper.isValid() ? std::optional{key(options.translation_helper)} : std::nullopt,
-        int(options.automatic_context),
+        0,
         options.effort_model ? std::optional{key(options.effort_model->provider)} : std::nullopt,
-        options.effort_model ? std::optional{options.effort_model->model} : std::nullopt);
+        options.effort_model ? std::optional{options.effort_model->model} : std::nullopt,
+        options.context_mode ? std::optional{int(*options.context_mode)} : std::nullopt,
+        summary.locked_context_mode ? std::optional{int(*summary.locked_context_mode)} : std::nullopt,
+        options.workflow_instructions);
     if (db.changes() != 1)
         throw std::runtime_error{"This conversation no longer exists in the database."};
 }
@@ -136,15 +141,17 @@ void write_summary(Database &db, const ConversationSummary &summary, const char 
 constexpr auto insert_sql = R"sql(
     INSERT INTO conversations (id, title, updated_at, defaults, root_prompt, context_tokens,
         http_seconds, answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
-        enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model,
+        context_mode, locked_context_mode, workflow_instructions)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 )sql";
 
 constexpr auto update_sql = R"sql(
     UPDATE conversations SET title=?2, updated_at=?3, defaults=?4, root_prompt=?5, context_tokens=?6,
         http_seconds=?7, answer_seconds=?8, provider_id=?9, model_id=?10, prompt_mode=?11, assistant_id=?12,
         last_provider_id=?13, last_model_id=?14, enabled_tools=?15, web_subset=?16,
-        context_helper=?17, translation_helper=?18, automatic_context=?19, effort_provider=?20, effort_model=?21 WHERE id=?1
+        context_helper=?17, translation_helper=?18, automatic_context=?19, effort_provider=?20, effort_model=?21,
+        context_mode=?22, locked_context_mode=?23, workflow_instructions=?24 WHERE id=?1
 )sql";
 
 int encode_outcome(Outcome outcome)
@@ -392,7 +399,8 @@ QCoro::Task<std::vector<ConversationSummary>> History::list() const
         auto rows = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
                 answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
-                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model
+                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model,
+                context_mode, locked_context_mode, workflow_instructions
             FROM conversations ORDER BY updated_at DESC
         )sql");
         std::vector<ConversationSummary> result;
@@ -410,7 +418,8 @@ QCoro::Task<Conversation> History::load(ConversationId id) const
         auto header = db.prepare(R"sql(
             SELECT id, title, updated_at, defaults, root_prompt, context_tokens, http_seconds,
                 answer_seconds, provider_id, model_id, prompt_mode, assistant_id, last_provider_id, last_model_id,
-                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model
+                enabled_tools, web_subset, context_helper, translation_helper, automatic_context, effort_provider, effort_model,
+                context_mode, locked_context_mode, workflow_instructions
             FROM conversations WHERE id=?
         )sql", key(id));
         if (!header.next())

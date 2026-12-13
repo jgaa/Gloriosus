@@ -29,6 +29,7 @@ namespace {
 enum Role { User = Qt::UserRole + 1, Answer, Reasoning, Status, Restricted, AnswerKey, AnswerComplete, AnswerAlternatives, AnswerModel,
     AnswerModelKey, RegenerationAvailable };
 constexpr auto last_model_setting = "chat/lastUsedModel";
+constexpr auto workflow_model_setting = "workflows/lastUsedModel";
 
 template<class Tag>
 QString key(Id<Tag> id)
@@ -152,9 +153,11 @@ QString formatted_answer(const AnswerExport &result, int format, bool thread)
         : QJsonDocument(rows.first().toObject()).toJson());
 }
 
-QVariantMap usage_row(const UsageTotal &usage)
+QVariantMap usage_row(const UsageTotal &usage, bool empty_is_zero = false)
 {
     const auto number = [&](quint64 value, quint64 reported) {
+        if (empty_is_zero && !usage.invocations)
+            return QLocale().toString(value);
         return !reported ? ChatModel::tr("Unknown") : reported < usage.invocations
             ? ChatModel::tr("%1 (partial)").arg(QLocale().toString(value)) : QLocale().toString(value);
     };
@@ -170,9 +173,9 @@ QVariantMap usage_row(const UsageTotal &usage)
 } // namespace
 
 ChatModel::ChatModel(IConversationService &conversations, IModelService &models, IEventSource &events,
-                     IPromptService *prompts, QSettings *profile)
-    : conversations_{conversations}, model_service_{models}, prompts_{prompts}, profile_{profile},
-      last_used_model_{profile ? profile->value(last_model_setting).toString() : QString{}}
+                     IPromptService *prompts, QSettings *profile, bool workflow)
+    : conversations_{conversations}, model_service_{models}, prompts_{prompts}, profile_{profile}, workflow_{workflow},
+      last_used_model_{profile ? profile->value(workflow ? workflow_model_setting : last_model_setting).toString() : QString{}}
 {
     using namespace std::chrono_literals;
     speech_program_ = QStandardPaths::findExecutable(QStringLiteral("espeak-ng"));
@@ -208,6 +211,7 @@ ChatModel::ChatModel(IConversationService &conversations, IModelService &models,
         composer_task_ = updateComposer(composer_revision_, selected_, draft());
     });
     connect(this, &ChatModel::draftChanged, this, &ChatModel::refreshComposer);
+    connect(this, &ChatModel::workflowInstructionsChanged, this, &ChatModel::refreshComposer);
     connect(this, &ChatModel::currentModelChanged, this, &ChatModel::refreshComposer);
     connect(this, &ChatModel::chatSettingsChanged, this, &ChatModel::refreshComposer);
     update_.setSingleShot(true);
@@ -299,6 +303,19 @@ QString ChatModel::currentModel() const
 }
 
 QString ChatModel::draft() const { return drafts_.value(selected_.value); }
+
+QString ChatModel::workflowInstructions() const
+{
+    return instruction_drafts_.value(selected_.value, chat_settings_.value("workflowInstructions").toString());
+}
+
+void ChatModel::setWorkflowInstructions(const QString &text)
+{
+    if (!workflow_ || !selected_.isValid() || workflowInstructions() == text)
+        return;
+    instruction_drafts_.insert(selected_.value, text);
+    emit workflowInstructionsChanged();
+}
 
 QVariantList ChatModel::draftAttachments() const
 {
@@ -442,8 +459,32 @@ QCoro::Task<void> ChatModel::preview(ConversationId id, PromptMode mode, QString
 void ChatModel::send()
 {
     if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid() &&
+        (!workflow_ || !workflowInstructions().trimmed().isEmpty()) &&
         (!draft().trimmed().isEmpty() || draft_attachments_.contains(selected_.value)))
         command_task_ = run(submit(selected_, draft()));
+}
+
+void ChatModel::saveWorkflowInstructions()
+{
+    if (workflow_ && !shutting_down_ && !command_pending_ && !generating() && selected_.isValid())
+        command_task_ = run(saveInstructions(selected_, workflowInstructions()));
+}
+
+QCoro::Task<void> ChatModel::saveInstructions(ConversationId id, QString instructions)
+{
+    auto snapshot = co_await conversations_.get(id);
+    snapshot.summary.options.workflow_instructions = instructions;
+    co_await conversations_.update(id, std::move(snapshot.summary.options));
+    if (instruction_drafts_.value(id.value) == instructions)
+        instruction_drafts_.remove(id.value);
+    if (id == selected_)
+        show(co_await conversations_.get(id));
+}
+
+void ChatModel::clearWorkflowHistory(const QString &id)
+{
+    if (workflow_ && !shutting_down_ && !command_pending_ && !generating() && id == currentChat() && selected_.isValid())
+        command_task_ = run(conversations_.clearWorkflowHistory(selected_));
 }
 
 void ChatModel::stop()
@@ -489,7 +530,9 @@ QCoro::Task<void> ChatModel::updateComposer(quint64 revision, ConversationId id,
         co_return;
     QVariantMap result;
     try {
-        const auto state = co_await conversations_.composer(id, std::move(draft), fallbackModel(), draft_attachments_.value(id.value));
+        const auto instructions = workflow_ ? std::optional{workflowInstructions()} : std::nullopt;
+        const auto state = co_await conversations_.composer(id, std::move(draft), fallbackModel(),
+            draft_attachments_.value(id.value), false, instructions);
         QVariantList attachment_types;
         for (const auto type : state.attachment_types)
             attachment_types.append(int(type));
@@ -521,7 +564,7 @@ QCoro::Task<void> ChatModel::updateComposer(quint64 revision, ConversationId id,
             {"parameters", parameters}, {"effort", effort}, {"enabledTools", state.enabled_tools},
             {"attachmentTypes", attachment_types}, {"attachmentError", state.attachment_error},
             {"availableTools", state.available_tools}, {"webSubset", state.web_subset},
-            {"managingContext", state.managing_context}, {"contextError", state.context_error},
+            {"assistantContextPolicy", int(state.assistant_context_mode)}, {"managingContext", state.managing_context}, {"contextError", state.context_error},
             {"occupied", format(usage.occupied)}, {"capacity", format(usage.capacity)}, {"free", format(usage.free())},
             {"usable", format(usage.usable())}, {"reserved", format(usage.reserved)}, {"estimated", usage.estimated},
             {"known", usage.capacity.has_value() && usage.occupied.has_value()},
@@ -655,17 +698,18 @@ void ChatModel::setComposerParameter(const QString &name, const QVariant &value)
         command_task_ = run(conversations_.setParameter(selected_, name, QJsonValue::fromVariant(value), fallbackModel()));
 }
 
-void ChatModel::setAutomaticContext(bool enabled)
+void ChatModel::setContextPolicy(int policy)
 {
-    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid())
-        command_task_ = run(automaticContext(selected_, enabled));
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid()) {
+        const auto mode = policy == -1 ? std::nullopt : std::optional{static_cast<ContextMode>(policy)};
+        command_task_ = run(conversations_.setContextMode(selected_, mode));
+    }
 }
 
-QCoro::Task<void> ChatModel::automaticContext(ConversationId id, bool enabled)
+void ChatModel::retryContextMaintenance()
 {
-    auto snapshot = co_await conversations_.get(id);
-    snapshot.summary.options.automatic_context = enabled;
-    co_await conversations_.update(id, std::move(snapshot.summary.options));
+    if (!shutting_down_ && !command_pending_ && !generating() && selected_.isValid())
+        command_task_ = run(conversations_.requestContextMaintenance(selected_, fallbackModel()));
 }
 
 void ChatModel::answerAction(const QString &chat, const QString &answer, const QString &action, const QVariant &argument)
@@ -694,7 +738,7 @@ QCoro::Task<void> ChatModel::actOnAnswer(ConversationId id, MessageId answer, QS
         const auto info = co_await conversations_.answerInfo(id, answer);
         if (id == selected_)
             emit answerInfoReady(key(id), key(answer), {{"model", info.model ? modelLabel(*info.model) : tr("Unknown model")},
-                {"interaction", usage_row(info.interaction)}, {"conversation", usage_row(info.conversation)}});
+                {"interaction", usage_row(info.interaction)}, {"conversation", usage_row(info.conversation, true)}});
     } else if (action == "translation") {
         translation_stop_ = std::stop_source{};
         const auto token = translation_stop_.get_token();
@@ -840,6 +884,8 @@ QCoro::Task<void> ChatModel::create(StoragePolicy storage)
 {
     ConversationOptions options;
     options.storage = storage;
+    if (workflow_)
+        options.workflow_instructions.emplace();
     const auto id = co_await conversations_.create(std::move(options));
     setChat(id);
 }
@@ -892,6 +938,7 @@ QCoro::Task<void> ChatModel::remove(ConversationId id)
 {
     co_await conversations_.remove(id);
     drafts_.remove(id.value);
+    instruction_drafts_.remove(id.value);
     draft_attachments_.remove(id.value);
     if (selected_ == id)
         setChat({});
@@ -913,8 +960,6 @@ QCoro::Task<void> ChatModel::update(ConversationId id, QVariantMap values)
     }
     if (values.contains("contextHelper")) {
         options.context_helper = {QUuid(values.value("contextHelper").toString())};
-        if (!options.context_helper.isValid())
-            options.automatic_context = false;
     }
     if (values.contains("translationHelper"))
         options.translation_helper = {QUuid(values.value("translationHelper").toString())};
@@ -969,6 +1014,8 @@ QCoro::Task<void> ChatModel::updateModel(ConversationId id, std::optional<ModelI
 QCoro::Task<void> ChatModel::submit(ConversationId id, QString text)
 {
     SubmitMessage message{{}, {}, {}, {}};
+    const auto instructions = workflow_ ? std::optional{workflowInstructions()} : std::nullopt;
+    message.workflow_instructions = instructions;
     if (!text.isEmpty())
         message.content.emplace_back(TextContent{text});
     for (const auto &attachment : draft_attachments_.value(id.value))
@@ -976,6 +1023,8 @@ QCoro::Task<void> ChatModel::submit(ConversationId id, QString text)
     if (const auto fallback = model_ids_.constFind(last_used_model_); fallback != model_ids_.cend())
         message.fallback_model = *fallback;
     co_await conversations_.submit(id, std::move(message));
+    if (instructions && instruction_drafts_.value(id.value) == *instructions)
+        instruction_drafts_.remove(id.value);
     if (draft_attachments_.remove(id.value) && id == selected_) {
         emit draftAttachmentsChanged();
         refreshComposer();
@@ -987,7 +1036,7 @@ QCoro::Task<void> ChatModel::submit(ConversationId id, QString text)
     }
     // Private and temporary model use can seed new chats in this session only.
     if (profile_ && snapshot.summary.options.storage == StoragePolicy::Persistent)
-        profile_->setValue(last_model_setting, last_used_model_);
+        profile_->setValue(workflow_ ? workflow_model_setting : last_model_setting, last_used_model_);
     if (id == selected_)
         show(std::move(snapshot));
     if (drafts_.value(id.value) == text) {
@@ -1015,16 +1064,24 @@ QCoro::Task<void> ChatModel::refresh()
                 return chat.options.storage != StoragePolicy::Persistent;
             });
             for (const auto &chat : grouped) {
+                if (bool(chat.options.workflow_instructions) != workflow_)
+                    continue;
                 chats.append(QVariantMap{{"key", key(chat.id)}, {"label", chat.options.title},
-                    {"section", chat.options.storage == StoragePolicy::Persistent ? tr("Saved chats") : tr("Private chats")}});
+                    {"section", workflow_
+                        ? (chat.options.storage == StoragePolicy::Persistent ? tr("Saved workflows") : tr("Private workflows"))
+                        : (chat.options.storage == StoragePolicy::Persistent ? tr("Saved chats") : tr("Private chats"))}});
                 selected_exists |= chat.id == selected_;
             }
             if (chats_ != chats) {
                 chats_ = std::move(chats);
                 emit chatsChanged();
             }
-            if (!selected_exists)
-                setChat(summaries.empty() ? ConversationId{} : summaries.front().id);
+            if (!selected_exists) {
+                const auto first = std::ranges::find_if(summaries, [this](const auto &summary) {
+                    return bool(summary.options.workflow_instructions) == workflow_;
+                });
+                setChat(first == summaries.end() ? ConversationId{} : first->id);
+            }
         }
         if (selected_.isValid()) {
             const auto id = selected_;
@@ -1135,6 +1192,7 @@ void ChatModel::setChat(ConversationId id)
     emit draftAttachmentsChanged();
     emit currentModelChanged();
     emit draftChanged();
+    emit workflowInstructionsChanged();
     emit executionChanged();
     refreshSoon();
 }
@@ -1143,8 +1201,10 @@ void ChatModel::show(Conversation snapshot)
 {
     const auto &options = snapshot.summary.options;
     const auto selected = snapshot.summary.selectedModel();
+    const auto old_instructions = chat_settings_.value("workflowInstructions").toString();
     setChatSettings({
         {"name", options.title}, {"assistant", key(options.assistant)},
+        {"workflowInstructions", options.workflow_instructions.value_or(QString{})},
         {"explicitModel", options.model ? key(*options.model) : QString{}},
         {"selectedModel", selected ? key(*selected) : QString{}}, {"rootPrompt", options.root_prompt}, {"promptMode", static_cast<int>(options.prompt_mode)},
         {"httpTimeout", seconds_text(options.timeouts.http)}, {"answerTimeout", seconds_text(options.timeouts.answer)},
@@ -1153,13 +1213,18 @@ void ChatModel::show(Conversation snapshot)
         {"temperature", number_text(options.defaults.temperature)}, {"topP", number_text(options.defaults.top_p)},
         {"topK", number_text(options.defaults.top_k)},
         {"contextHelper", key(options.context_helper)}, {"translationHelper", key(options.translation_helper)},
-        {"automaticContext", options.automatic_context}, {"private", options.storage != StoragePolicy::Persistent}
+        {"contextPolicyOverride", options.context_mode ? int(*options.context_mode) : -1},
+        {"lockedContextPolicy", snapshot.summary.locked_context_mode ? int(*snapshot.summary.locked_context_mode) : -1}, {"private", options.storage != StoragePolicy::Persistent}
     });
+    if (options.workflow_instructions && *options.workflow_instructions != old_instructions)
+        emit workflowInstructionsChanged();
     reasoning_dirty_ = false;
     int row_index = 0;
     for (const auto &message : snapshot.messages) {
         Row row{message.id, message.role == Message::Role::User, {}, {}, {}};
-        for (const auto &part : message.content) {
+        const auto omit_instructions = options.workflow_instructions && row.user && !message.content.empty();
+        for (auto part_it = message.content.begin() + int(omit_instructions); part_it != message.content.end(); ++part_it) {
+            const auto &part = *part_it;
             if (const auto *answer = std::get_if<TextContent>(&part))
                 row.answer += answer->text;
             else if (const auto *attachment = std::get_if<AttachmentContent>(&part))

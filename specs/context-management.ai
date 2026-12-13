@@ -1,9 +1,11 @@
 # Context management
 
-Status — shared lifecycle for all five modes. Smart is the current feature
-milestone. Preserve all existing strategies and tests. Keep the brain toggle
-(FullHistory / Smart) and helper selection. No new picker, workflows or tiered
-memory in this milestone. Adapt the initial selector and manager as needed.
+Status — shared lifecycle for all five modes. Assistants default to FullHistory
+and may choose any policy as their default. The chat brain menu allows an
+override or live inheritance until the first accepted prompt. Snapshot the
+resolved policy with that prompt and keep it fixed across assistant changes,
+branches, regeneration and restart. Keep the helper selector for Smart.
+Tiered memory is out of scope.
 
 [ownership]
 - Session owns the transcript, revision, accepted turn, execution and active
@@ -34,7 +36,9 @@ memory in this milestone. Adapt the initial selector and manager as needed.
   recall or memory writes. Clear the catalog BEFORE root expansion. Translation
   and static workflow steps use this mode. A second step sees the first result
   only if explicitly passed. Data is never expanded as a template. Storage policy
-  is independent. A workflow may opt out of creating any visible transcript.
+  is independent. The interactive Workflows workspace uses the ordinary agent
+  loop with an empty prior-history set, so tools can continue the active run.
+  Its visible run history is never read for model context or maintenance.
 - Fifo retains the first eligible user message exactly once, even when removing
   its answer. Evict oldest completed turns until the newest suffix fits with
   40 percent of the effective input allowance free, where possible.
@@ -172,4 +176,4 @@ memory in this milestone. Adapt the initial selector and manager as needed.
 - Exercise tool and JSON paths with fake providers, including pagination,
   prior compacted events, denied IDs, oversized logs, injection, malformed
   output, cancellation, rapid sends, stale revisions, edits, branch isolation,
-  privacy, accounting, toggle off and shutdown. Assert actual next request.
+  privacy, accounting, policy locking and shutdown. Assert actual next request.

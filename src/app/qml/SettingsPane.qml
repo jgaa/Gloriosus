@@ -20,6 +20,7 @@ Pane {
     property ApprovalModel approvals
     property ProxyModel proxyModel
     property SearchModel searchModel
+    property TranslateModel translator
     property VoiceModel voice
     property string proxySearchInstance: ""
     property bool permissionsReset: false
@@ -75,12 +76,13 @@ Pane {
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
             { id: "voice", icon: "voice", name: qsTr("Voice") },
+            { id: "translate", icon: "translate", name: qsTr("Translate") },
             { id: "logging", icon: "log", name: qsTr("Logging") },
             { id: "log-viewer", icon: "terminal", name: qsTr("Log viewer") },
             { id: "events", icon: "events", name: qsTr("Events") },
             { id: "hub", icon: "hub", name: qsTr("Hub") },
             { id: "data", icon: "data", name: qsTr("Data") }
-        ] },
+        ].filter(page => page.id !== "translate" || !!pane.translator) },
         { heading: qsTr("Tools"), pages: [
             { id: "mcp", icon: "mcp", name: qsTr("MCP") },
             { id: "search", icon: "network", name: qsTr("Web search") },
@@ -403,6 +405,7 @@ Pane {
                                     : pane.section === "inference" ? inferencePage
                                     : pane.section === "notifications" ? notificationsPage
                                     : pane.section === "voice" && pane.voice ? voicePage
+                                    : pane.section === "translate" && pane.translator ? translatePage
                                     : pane.section === "appearance" ? appearancePage
                                     : pane.section === "general" ? generalPage : emptyPage
                             }
@@ -418,6 +421,15 @@ Pane {
 
         VoicePane {
             voice: pane.voice
+            uiScale: pane.uiScale
+        }
+    }
+
+    Component {
+        id: translatePage
+
+        TranslateSettings {
+            translator: pane.translator
             uiScale: pane.uiScale
         }
     }
@@ -672,7 +684,7 @@ Pane {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Set the in-app log level to Trace to see outbound inference data and incoming reasoning in the Log viewer.")
+                text: qsTr("Set the in-app log level to Trace to see outbound inference data, model responses and reasoning in the Log viewer.")
                 wrapMode: Text.Wrap
             }
 
@@ -688,7 +700,7 @@ Pane {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("For development and testing. Enable a log file in Logging or with --log-file. Trace can record prompts, chat history, model reasoning and tool arguments, including denied calls. Debug includes chat names, usage and reported costs. Anyone with access to the file can read it. Turning this off stops new entries. Existing entries stay on disk.")
+                text: qsTr("For development and testing. Enable a log file in Logging or with --log-file. Trace can record prompts, chat history, model responses, reasoning and tool arguments, including denied calls. Debug includes chat names, usage and reported costs. Anyone with access to the file can read it. Turning this off stops new entries. Existing entries stay on disk.")
                 wrapMode: Text.Wrap
             }
         }

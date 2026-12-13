@@ -17,6 +17,7 @@ struct ExternalAttachments {
     static bool present(const Message &message);
     static bool present(const std::vector<Message> &messages);
     static QCoro::Task<AttachmentContent> authorize(QUrl file, Modality type, ProviderConfig provider);
+    static AttachmentContent authorizeClipboardImage(QByteArray png, const ProviderConfig &provider);
     static QCoro::Task<void> validateFiles(const std::vector<Message> &messages, std::stop_token stop = {});
     static void validateDestination(const AttachmentContent &attachment, const ProviderConfig &provider);
     static QByteArray read(const AttachmentContent &attachment, std::stop_token stop);

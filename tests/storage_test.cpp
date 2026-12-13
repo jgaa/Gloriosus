@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 14;
+    constexpr int latest_version = 16;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -114,6 +114,7 @@ int main(int argc, char **argv)
         return 1;
     }
     const auto remove_chat_input_schema = R"sql(
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
         DROP INDEX idx_inference_stats_conversation;
         DROP TABLE conversation_alternatives;
         DROP TABLE notes;
@@ -122,6 +123,9 @@ int main(int argc, char **argv)
         ALTER TABLE conversations DROP COLUMN effort_model;
         ALTER TABLE conversations DROP COLUMN effort_provider;
         ALTER TABLE conversations DROP COLUMN automatic_context;
+        ALTER TABLE conversations DROP COLUMN context_mode;
+        ALTER TABLE conversations DROP COLUMN locked_context_mode;
+        ALTER TABLE assistants DROP COLUMN default_context_mode;
         ALTER TABLE conversations DROP COLUMN translation_helper;
         ALTER TABLE conversations DROP COLUMN context_helper;
         ALTER TABLE conversations DROP COLUMN web_subset;
@@ -203,6 +207,34 @@ int main(int argc, char **argv)
                   AND context_helper IS NULL AND effort_model IS NULL;
         )sql")) {
         std::cerr << "Version 11 did not restore the actual model separately from the explicit choice\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN context_mode;
+        ALTER TABLE conversations DROP COLUMN locked_context_mode;
+        ALTER TABLE assistants DROP COLUMN default_context_mode;
+        UPDATE conversations SET automatic_context=1 WHERE id='custom';
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
+        UPDATE config SET value=14 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_policy (count INTEGER CHECK(count = 2));
+            INSERT INTO check_policy SELECT count(*) FROM conversations
+            WHERE (id='custom' AND context_mode=4 AND locked_context_mode=4)
+               OR (id='empty' AND context_mode IS NULL AND locked_context_mode IS NULL);
+        )sql")) {
+        std::cerr << "Version 14 did not migrate the Smart preference and freeze the existing chat\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
+        UPDATE config SET value=15 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_workflows (count INTEGER CHECK(count = 2));
+            INSERT INTO check_workflows SELECT count(*) FROM conversations WHERE workflow_instructions IS NULL;
+        )sql")) {
+        std::cerr << "Version 15 did not preserve existing sessions as ordinary chats\n";
         return 1;
     }
     return 0;

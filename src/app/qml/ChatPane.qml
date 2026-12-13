@@ -142,14 +142,14 @@ Pane {
                 NewChatButton {
                     objectName: "newChatButton"
                     icon.source: "icons/new-chat.svg"
-                    description: qsTr("New chat (saved to this profile)")
+                    description: pane.chat.workflow ? qsTr("New saved workflow") : qsTr("New chat (saved to this profile)")
                     onClicked: pane.chat.newChat(false)
                 }
 
                 NewChatButton {
                     objectName: "newPrivateChatButton"
                     icon.source: "icons/private-chat.svg"
-                    description: qsTr("New private chat (history kept in memory)")
+                    description: pane.chat.workflow ? qsTr("New private workflow") : qsTr("New private chat (history kept in memory)")
                     onClicked: pane.chat.newChat(true)
                 }
             }
@@ -162,7 +162,7 @@ Pane {
                 uiScale: pane.uiScale
                 model: pane.chat.chats
                 selectedKey: pane.chat.currentChat
-                settingsLabel: qsTr("Chat settings")
+                settingsLabel: pane.chat.workflow ? qsTr("Workflow settings") : qsTr("Chat settings")
                 settingsEnabled: !pane.chat.commandPending
                 approvalChatKeys: pane.approvalChatKeys
                 onApprovalRequested: key => pane.openApprovals(key)
@@ -207,6 +207,17 @@ Pane {
                         uiScale: pane.uiScale
                         description: qsTr("Review pending tool approvals")
                         onClicked: pane.openApprovals(pane.chat.currentChat)
+                    }
+
+                    Button {
+                        objectName: "clearWorkflowHistory"
+                        visible: pane.chat.workflow && pane.chat.currentChat.length > 0
+                        enabled: transcript.count > 0 && !pane.chat.generating && !pane.chat.commandPending
+                        text: qsTr("Clear history…")
+                        onClicked: {
+                            clearHistoryDialog.workflowId = pane.chat.currentChat
+                            clearHistoryDialog.open()
+                        }
                     }
 
                     RowLayout {
@@ -523,7 +534,9 @@ Pane {
                         visible: transcript.count === 0 && (models.count > 0 || pane.chat.currentChat.length === 0)
                         horizontalAlignment: Text.AlignHCenter
                         wrapMode: Text.Wrap
-                        text: pane.chat.currentChat.length > 0 ? qsTr("Send a message to start the chat.") : qsTr("Create a chat to start.")
+                        text: pane.chat.workflow
+                            ? (pane.chat.currentChat.length > 0 ? qsTr("Workflow responses will appear here.") : qsTr("Create a workflow to start."))
+                            : (pane.chat.currentChat.length > 0 ? qsTr("Send a message to start the chat.") : qsTr("Create a chat to start."))
                     }
                 }
 
@@ -580,14 +593,15 @@ Pane {
                     Layout.minimumHeight: topPadding + bottomPadding + toolbar.implicitHeight
                         + Math.ceil(promptMetrics.lineSpacing) + composerContents.spacing
                         + (attachmentStrip.visible ? attachmentStrip.Layout.preferredHeight + composerContents.spacing : 0)
+                        + (instructionsFields.visible ? instructionsFields.implicitHeight + composerContents.spacing : 0)
                     Layout.preferredHeight: Math.max(Layout.minimumHeight,
                         Math.min(conversationArea.maximumComposerHeight, pane.composerHeight * pane.uiScale))
-                    padding: 5 * pane.uiScale
+                    padding: 8 * pane.uiScale
 
                     background: Rectangle {
-                        radius: Themes.cornerRadius * pane.uiScale
+                        radius: Themes.cornerRadius > 0 ? (Themes.cornerRadius + 12) * pane.uiScale : 0
                         color: composer.palette.base
-                        border.color: prompt.activeFocus ? composer.palette.highlight : composer.palette.mid
+                        border.color: prompt.activeFocus || instructionsEditor.activeFocus ? composer.palette.highlight : composer.palette.mid
                     }
 
                     ColumnLayout {
@@ -598,6 +612,63 @@ Pane {
                         FontMetrics {
                             id: promptMetrics
                             font: prompt.font
+                        }
+
+                        ColumnLayout {
+                            id: instructionsFields
+                            visible: pane.chat.workflow
+                            Layout.fillWidth: true
+                            spacing: 2 * pane.uiScale
+
+                            RowLayout {
+                                Layout.fillWidth: true
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: qsTr("Instructions")
+                                }
+                                Button {
+                                    objectName: "saveWorkflowInstructions"
+                                    text: qsTr("Save instructions")
+                                    enabled: !pane.chat.commandPending && !pane.chat.generating &&
+                                        instructionsEditor.length <= 16384 &&
+                                        pane.chat.workflowInstructions !== (pane.chat.chatSettings.workflowInstructions ?? "")
+                                    onClicked: pane.chat.saveWorkflowInstructions()
+                                }
+                            }
+
+                            ScrollView {
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 58 * pane.uiScale
+                                contentWidth: availableWidth
+                                clip: true
+
+                                TextArea {
+                                    id: instructionsEditor
+                                    objectName: "workflowInstructions"
+                                    Accessible.name: qsTr("Workflow instructions")
+                                    placeholderText: qsTr("What should the assistant do with each input?")
+                                    readOnly: pane.chat.commandPending
+                                    text: pane.chat.workflowInstructions
+                                    textFormat: TextEdit.PlainText
+                                    wrapMode: TextEdit.Wrap
+                                    selectByMouse: true
+                                    onTextChanged: {
+                                        if (activeFocus && text !== pane.chat.workflowInstructions)
+                                            pane.chat.workflowInstructions = text
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: instructionsEditor.length > 16384
+                                Layout.fillWidth: true
+                                wrapMode: Text.Wrap
+                                text: qsTr("Instructions can contain up to 16,384 characters.")
+                            }
+
+                            Label {
+                                text: qsTr("Input")
+                            }
                         }
 
                         ScrollView {
@@ -611,8 +682,8 @@ Pane {
                                 id: prompt
                                 objectName: "chatPrompt"
                                 enabled: pane.chat.currentChat.length > 0
-                                placeholderText: qsTr("Message")
-                                Accessible.name: qsTr("Message")
+                                placeholderText: pane.chat.workflow ? qsTr("Enter input data") : qsTr("Message")
+                                Accessible.name: pane.chat.workflow ? qsTr("Workflow input") : qsTr("Message")
                                 textFormat: TextEdit.PlainText
                                 wrapMode: TextEdit.Wrap
                                 text: pane.chat.draft
@@ -730,15 +801,23 @@ Pane {
                             }
                             ToolButton {
                                 id: overBudget
-                                visible: toolbar.usage.overflow ?? false
+                                readonly property int policy: pane.chat.chatSettings.lockedContextPolicy ?? -1
+                                readonly property bool canRetry: policy >= 2
+                                visible: (toolbar.usage.overflow ?? false) || (canRetry && !!toolbar.usage.contextError)
+                                enabled: !pane.chat.commandPending && !pane.chat.generating && !toolbar.usage.managingContext
                                 text: "!"
-                                Accessible.name: qsTr("The reply reservation may not fit. Shorten the draft, select another model, or manage context.")
+                                Accessible.name: canRetry ? qsTr("Retry context maintenance") : qsTr("Open chat settings")
                                 RoundedToolTip {
                                     uiScale: pane.uiScale
                                     visible: overBudget.hovered || overBudget.visualFocus
-                                    text: overBudget.Accessible.name
+                                    text: toolbar.usage.contextError || qsTr("The draft and reserved reply exceed the model’s context window.")
                                 }
-                                onClicked: settingsDialog.open()
+                                onClicked: {
+                                    if (overBudget.canRetry)
+                                        pane.chat.retryContextMaintenance()
+                                    else
+                                        settingsDialog.open()
+                                }
                             }
                             ProgressBar {
                                 id: meter
@@ -800,10 +879,12 @@ Pane {
                                 Accessible.name: text
                                 text: pane.chat.generating
                                       ? (pane.chat.stopping ? qsTr("Stopping…") : qsTr("Stop"))
-                                      : qsTr("Send")
+                                      : pane.chat.workflow ? qsTr("Run workflow") : qsTr("Send")
                                 enabled: !pane.chat.commandPending && (pane.chat.generating
                                     ? !pane.chat.stopping
                                     : pane.effectiveModelAvailable && pane.chat.currentChat.length > 0
+                                      && (!pane.chat.workflow || (pane.chat.workflowInstructions.trim().length > 0
+                                           && instructionsEditor.length <= 16384))
                                       && (pane.chat.draft.trim().length > 0 || pane.chat.draftAttachments.length > 0))
                                 RoundedToolTip {
                                     uiScale: pane.uiScale
@@ -906,15 +987,34 @@ Pane {
         property string chatName
         anchors.centerIn: parent
         width: Math.min(pane.width, 360 * pane.uiScale)
-        title: qsTr("Delete chat?")
+        title: pane.chat.workflow ? qsTr("Delete workflow?") : qsTr("Delete chat?")
         modal: true
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.chat.deleteChat(chatKey)
 
         Label {
             width: parent.width
-            text: qsTr("Delete “%1” and its messages?").arg(deleteDialog.chatName)
+            text: pane.chat.workflow ? qsTr("Delete “%1” and its run history?").arg(deleteDialog.chatName)
+                : qsTr("Delete “%1” and its messages?").arg(deleteDialog.chatName)
             textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+        }
+    }
+
+    Dialog {
+        id: clearHistoryDialog
+        objectName: "clearWorkflowHistoryDialog"
+        property string workflowId
+        anchors.centerIn: parent
+        width: Math.min(pane.width, 420 * pane.uiScale)
+        title: qsTr("Clear workflow history?")
+        modal: true
+        standardButtons: Dialog.Yes | Dialog.Cancel
+        onAccepted: pane.chat.clearWorkflowHistory(workflowId)
+
+        Label {
+            width: parent.width
+            text: qsTr("Clear previous inputs and responses for this workflow?")
             wrapMode: Text.Wrap
         }
     }

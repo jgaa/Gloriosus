@@ -6,6 +6,8 @@ if(qt_quick_type STREQUAL "SHARED_LIBRARY")
     set(qml_import_scan NO_IMPORT_SCAN)
 endif()
 
+set_source_files_properties(qml/ContextPolicies.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+
 qt_add_qml_module(gloriosus-ui
     STATIC
     ${qml_import_scan}
@@ -13,12 +15,14 @@ qt_add_qml_module(gloriosus-ui
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
     SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp voicemodel.h voicemodel.cpp
+        translatemodel.h translatemodel.cpp
     QML_FILES
         qml/Main.qml
         qml/ChatPane.qml
         qml/AnswerFooter.qml
         qml/NotesPane.qml
         qml/ComposerTools.qml
+        qml/ContextPolicies.qml
         qml/ComposerParameters.qml
         qml/AssistantsPane.qml
         qml/ApprovalAlarm.qml
@@ -36,6 +40,8 @@ qt_add_qml_module(gloriosus-ui
         qml/ProxyPane.qml
         qml/SearchPane.qml
         qml/VoicePane.qml
+        qml/TranslatePane.qml
+        qml/TranslateSettings.qml
         qml/WhisperDownload.qml
         qml/MicrophoneDialog.qml
         qml/LogPane.qml
@@ -45,6 +51,14 @@ qt_add_qml_module(gloriosus-ui
         qml/ModelFields.qml
         qml/ModelDefaultsFields.qml
     RESOURCES
+        qml/icons/chevron-left.svg
+        qml/icons/chevron-right.svg
+        qml/icons/copy.svg
+        qml/icons/info.svg
+        qml/icons/refresh.svg
+        qml/icons/speaker.svg
+        qml/icons/paste.svg
+        qml/icons/swap.svg
         qml/icons/chat.svg
         qml/icons/context.svg
         qml/icons/assistants.svg
@@ -78,7 +92,7 @@ qt_add_qml_module(gloriosus-ui
 )
 target_link_libraries(gloriosus-ui
     PUBLIC gloriosus-ui-models gloriosus-audio
-    PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network QCoro6::Core gloriosus-backend
+    PRIVATE Qt6::Quick Qt6::QuickControls2 Qt6::Network Qt6::Concurrent QCoro6::Core gloriosus-backend
 )
 add_custom_target(gloriosus_qmllint DEPENDS gloriosus-ui_qmllint)
 

@@ -16,10 +16,14 @@ RowLayout {
     readonly property var state: chat.composer
     readonly property int availableTools: state.availableTools ?? 0
     readonly property int enabledTools: state.enabledTools ?? 0
-    readonly property bool compact: parent && parent.width < (offersEffort ? 330 : 250) * uiScale
+    readonly property bool compact: parent && parent.width < (offersEffort ? 345 : 265) * uiScale
     readonly property bool webOn: (enabledTools & availableTools & 3) !== 0
     readonly property int subset: webOn ? enabledTools & availableTools & 3 : (state.webSubset ?? 3) & availableTools
-    readonly property bool autoContext: chat.chatSettings.automaticContext ?? false
+    readonly property int assistantPolicy: state.assistantContextPolicy ?? 0
+    readonly property int policyOverride: chat.chatSettings.contextPolicyOverride ?? -1
+    readonly property int lockedPolicy: chat.chatSettings.lockedContextPolicy ?? -1
+    readonly property int activePolicy: lockedPolicy >= 0 ? lockedPolicy : policyOverride >= 0 ? policyOverride : assistantPolicy
+    readonly property string activePolicyLabel: ContextPolicies.label(activePolicy)
     readonly property bool idle: !chat.commandPending && !chat.generating
     readonly property var groups: [
         { mask: 4 | 8, name: qsTr("Safe tools"), icon: "icons/tools.svg" },
@@ -157,19 +161,49 @@ RowLayout {
     ComposerButton {
         id: brain
         objectName: "chatContextManagement"
-        visible: !tools.compact
-        text: tools.state.managingContext ? "…" : tools.state.contextError ? "!" : tools.autoContext ? "✓" : "○"
+        visible: !tools.chat.workflow
         icon.source: "icons/context.svg"
         icon.width: 17 * tools.uiScale
         icon.height: 17 * tools.uiScale
-        checkable: true
-        checked: tools.autoContext
-        enabled: tools.idle && tools.helperName.length > 0
-        Accessible.name: qsTr("Automatic context management")
-        help: tools.state.contextError || (tools.state.managingContext
-            ? qsTr("%1 is summarizing earlier turns.").arg(tools.helperName)
-            : qsTr("%1 summarizes older turns for context and keeps the original history.").arg(tools.helperName))
-        onClicked: tools.chat.setAutomaticContext(!tools.autoContext)
+        Accessible.name: qsTr("Context policy")
+        Accessible.description: help
+        help: (tools.lockedPolicy >= 0 ? qsTr("%1 · Locked").arg(tools.activePolicyLabel) : tools.activePolicyLabel)
+            + (tools.state.contextError ? "\n" + tools.state.contextError : tools.state.managingContext
+                ? "\n" + qsTr("Managing context…") : "")
+        onClicked: contextMenu.popup(brain, 0, -contextMenu.implicitHeight)
+    }
+
+    Menu {
+        id: contextMenu
+        objectName: "chatContextPolicyMenu"
+        MenuItem {
+            visible: tools.lockedPolicy >= 0
+            height: visible ? implicitHeight : 0
+            text: qsTr("%1 · Locked").arg(tools.activePolicyLabel)
+            enabled: false
+        }
+        Repeater {
+            model: tools.lockedPolicy < 0
+                ? [{value: -1, label: qsTr("Assistant default (%1)").arg(ContextPolicies.label(tools.assistantPolicy))}]
+                    .concat(ContextPolicies.choices)
+                : []
+            MenuItem {
+                required property var modelData
+                objectName: "chatContextPolicyChoice" + modelData.value
+                text: modelData.label
+                checkable: true
+                checked: tools.policyOverride === modelData.value
+                enabled: tools.idle && tools.chat.currentChat.length > 0
+                onTriggered: tools.chat.setContextPolicy(modelData.value)
+            }
+        }
+        MenuItem {
+            visible: tools.activePolicy === 4 && tools.helperName.length === 0
+            height: visible ? implicitHeight : 0
+            text: qsTr("Configure Smart helper…")
+            enabled: tools.idle
+            onTriggered: tools.configureHelpers()
+        }
     }
 
     Repeater {
@@ -232,16 +266,6 @@ RowLayout {
                 onTriggered: webMenu.popup(overflow, 0, -webMenu.implicitHeight)
             }
             MenuItem {
-                text: tools.state.managingContext ? qsTr("Automatic context management (working)")
-                    : tools.state.contextError ? qsTr("Automatic context management (failed)")
-                    : qsTr("Automatic context management")
-                Accessible.description: tools.state.contextError || tools.helperName
-                checkable: true
-                checked: tools.autoContext
-                enabled: tools.idle && tools.helperName.length > 0
-                onTriggered: tools.chat.setAutomaticContext(!tools.autoContext)
-            }
-            MenuItem {
                 text: qsTr("Configure helpers…")
                 enabled: tools.idle
                 onTriggered: tools.configureHelpers()
@@ -272,10 +296,43 @@ RowLayout {
         id: effortButton
         objectName: "chatEffort"
         Layout.maximumWidth: 145 * tools.uiScale
-        display: AbstractButton.TextOnly
         visible: !tools.compact && tools.offersEffort
-        text: qsTr("Effort: %1 ▾").arg(tools.effort.value ? tools.effortLabel(tools.effort.value)
-            : tools.effort.inherited ? qsTr("%1 (default)").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Default"))
+        text: tools.effort.value ? tools.effortLabel(tools.effort.value) : qsTr("Default")
+        Accessible.name: qsTr("Reasoning effort")
+        Accessible.description: text
+        contentItem: RowLayout {
+            spacing: 4 * tools.uiScale
+            Canvas {
+                id: effortGauge
+                readonly property color ink: effortButton.palette.buttonText
+                Layout.preferredWidth: 15 * tools.uiScale
+                Layout.preferredHeight: 15 * tools.uiScale
+                onInkChanged: requestPaint()
+                onWidthChanged: requestPaint()
+                onHeightChanged: requestPaint()
+                onPaint: {
+                    const ctx = getContext("2d")
+                    ctx.reset()
+                    ctx.scale(width / 15, height / 15)
+                    ctx.strokeStyle = ink
+                    ctx.lineWidth = 1.15
+                    ctx.lineCap = "round"
+                    ctx.beginPath()
+                    ctx.arc(7.5, 8.5, 5.4, Math.PI * 0.82, Math.PI * 2.18)
+                    ctx.stroke()
+                    ctx.beginPath()
+                    ctx.moveTo(7.5, 8.5)
+                    ctx.lineTo(10.3, 5.7)
+                    ctx.stroke()
+                }
+            }
+            Label {
+                text: effortButton.text
+                elide: Text.ElideRight
+                Layout.fillWidth: true
+            }
+            Label { text: "⌄" }
+        }
         help: tools.effort.value ? qsTr("Chat override") : tools.effort.inherited
             ? qsTr("Inherited effort: %1").arg(tools.effortLabel(tools.effort.inherited)) : qsTr("Model default")
         enabled: tools.idle
@@ -349,6 +406,7 @@ RowLayout {
             insertMenu.close()
             more.close()
             webMenu.close()
+            contextMenu.close()
             parameters.close()
             effortMenu.close()
         }

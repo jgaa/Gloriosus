@@ -70,25 +70,6 @@ QString safeText(const QString &text)
     return result;
 }
 
-QJsonValue safeArguments(const QJsonValue &value)
-{
-    if (value.isObject()) {
-        auto object = value.toObject();
-        for (auto item = object.begin(); item != object.end(); ++item)
-            item.value() = secretKey(item.key()) ? QJsonValue(QString::fromLatin1(redacted)) : safeArguments(item.value());
-        return object;
-    }
-    if (value.isArray()) {
-        auto array = value.toArray();
-        for (auto item = array.begin(); item != array.end(); ++item)
-            *item = safeArguments(*item);
-        return array;
-    }
-    if (value.isString())
-        return safeText(value.toString());
-    return value;
-}
-
 QString statusName(ToolResult::Status status)
 {
     using Status = ToolResult::Status;
@@ -134,6 +115,26 @@ QJsonArray effectNames(quint32 effects)
 }
 
 } // namespace
+
+QJsonValue redactSecrets(const QJsonValue &value)
+{
+    if (value.isObject()) {
+        auto object = value.toObject();
+        for (auto item = object.begin(); item != object.end(); ++item)
+            item.value() = secretKey(item.key()) ? QJsonValue(QString::fromLatin1(redacted)) : redactSecrets(item.value());
+        return object;
+    }
+    if (value.isArray()) {
+        auto array = value.toArray();
+        for (auto item = array.begin(); item != array.end(); ++item)
+            *item = redactSecrets(*item);
+        return array;
+    }
+    if (value.isString())
+        return safeText(value.toString());
+    return value;
+}
+
 
 bool CallLog::toViewer() const
 {
@@ -183,7 +184,7 @@ void CallLog::call(ExecutionId execution, const ToolInvocation &invocation, cons
         entry.insert("alias", safeText(invocation.call.name.left(256)));
         // Invalid calls can reach the logging boundary before structural validation.
         if (boundedJson(invocation.call.arguments, 18 * 1024 * 1024, 34))
-            entry.insert("arguments", safeArguments(invocation.call.arguments));
+            entry.insert("arguments", redactSecrets(invocation.call.arguments));
         else
             entry.insert("arguments_omitted", QStringLiteral("structural limit"));
     }
@@ -195,7 +196,7 @@ void CallLog::call(ExecutionId execution, const ToolInvocation &invocation, cons
             if (const auto *text = std::get_if<TextContent>(&part))
                 output.append(QJsonObject{{"text", safeText(text->text)}});
             else if (const auto *data = std::get_if<StructuredContent>(&part))
-                output.append(QJsonObject{{"structured", safeArguments(data->value)}});
+                output.append(QJsonObject{{"structured", redactSecrets(data->value)}});
         }
         entry.insert("output", output);
     }

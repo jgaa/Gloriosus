@@ -17,6 +17,7 @@ namespace gloriosus::tools {
 namespace {
 
 using Clock = std::chrono::steady_clock;
+const auto event_namespace = QStringLiteral("native.conversation_events");
 constexpr qsizetype max_arguments = 3 * 1024 * 1024;
 constexpr qsizetype max_result = 64 * 1024;
 
@@ -28,6 +29,8 @@ bool portable(const QString &token)
 
 QString alias(const ToolId &id)
 {
+    if (id.name_space == event_namespace)
+        return id.name;
     auto prefix = id.name_space;
     prefix.replace(u'.', u'_');
     const auto full = prefix + QStringLiteral("__") + id.name;
@@ -88,6 +91,22 @@ void Gateway::addProvider(QString name_space, std::shared_ptr<IToolProvider> pro
     providers_.insert(std::move(name_space), std::move(provider));
 }
 
+void Gateway::bindConversationEvents(ExecutionId execution, std::shared_ptr<IToolProvider> provider)
+{
+    const auto access = executions_.toolAccess(execution);
+    if (!access || !access->context_maintenance || !provider ||
+        !event_providers_.try_emplace(execution.value, std::move(provider)).second)
+        throw std::invalid_argument{"Conversation events require a scoped maintenance execution."};
+}
+
+std::shared_ptr<IToolProvider> Gateway::providerFor(ExecutionId execution, const QString &name_space) const
+{
+    if (name_space != event_namespace)
+        return providers_.value(name_space);
+    const auto found = event_providers_.find(execution.value);
+    return found == event_providers_.end() ? nullptr : found->second;
+}
+
 void Gateway::removeProvider(const QString &name_space)
 {
     providers_.remove(name_space);
@@ -109,6 +128,7 @@ std::vector<ToolDescriptor> Gateway::builtInTools() const
 void Gateway::forget(ExecutionId execution)
 {
     catalogs_.erase(execution.value);
+    event_providers_.erase(execution.value);
 }
 
 bool Gateway::matches(ExecutionId execution, InferenceId inference, const std::vector<ToolDefinition> &definitions) const
@@ -116,10 +136,10 @@ bool Gateway::matches(ExecutionId execution, InferenceId inference, const std::v
     const auto it = catalogs_.find(execution.value);
     return it != catalogs_.end() && !it->second->busy && it->second->inference == inference &&
         executions_.toolAccess(execution) &&
-        std::ranges::equal(it->second->tools, definitions, [this, &it](const AdvertisedTool &entry, const ToolDefinition &definition) {
+        std::ranges::equal(it->second->tools, definitions, [this, &it, execution](const AdvertisedTool &entry, const ToolDefinition &definition) {
             const auto &expected = entry.definition;
             const auto &name_space = entry.descriptor.id.name_space;
-            const auto provider = providers_.value(name_space);
+            const auto provider = providerFor(execution, name_space);
             return provider && provider == it->second->origins.value(name_space) && expected.name == definition.name &&
                 expected.description == definition.description && expected.inputSchema == definition.inputSchema;
         });
@@ -129,7 +149,7 @@ QCoro::Task<std::vector<ToolDescriptor>> Gateway::discover(
     const QString &name_space, const std::shared_ptr<IToolProvider> &provider, ExecutionContext context)
 {
     auto descriptors = co_await provider->discover(context);
-    if (providers_.value(name_space) != provider || descriptors.size() > 32 ||
+    if (providerFor(context.id, name_space) != provider || descriptors.size() > 32 ||
         context.cancellation.stop_requested() || (context.deadline && Clock::now() >= *context.deadline))
         co_return std::vector<ToolDescriptor>{};
 
@@ -179,7 +199,9 @@ QCoro::Task<std::vector<AdvertisedTool>> Gateway::advertise(InferenceId invocati
     const ExecutionContext scoped{context.id, linked.get_token(), deadline};
     QSet<QString> aliases;
     qsizetype total_schema_bytes = 0;
-    const auto providers = providers_;
+    auto providers = providers_;
+    if (const auto events = providerFor(context.id, event_namespace))
+        providers.insert(event_namespace, events);
     for (auto item = providers.begin(); item != providers.end(); ++item) {
         const auto name_space = item.key();
         if (std::ranges::none_of(access->permissions, [&name_space](const auto &p) { return p.id.name_space == name_space; }))
@@ -203,7 +225,7 @@ QCoro::Task<std::vector<AdvertisedTool>> Gateway::advertise(InferenceId invocati
         current->second != catalog)
         throw std::runtime_error{"Tool catalog discovery ended before completion."};
     for (auto item = catalog->origins.begin(); item != catalog->origins.end(); ++item)
-        if (providers_.value(item.key()) != item.value())
+        if (providerFor(context.id, item.key()) != item.value())
             throw std::runtime_error{"A tool provider changed during catalog discovery."};
     catalog->inference = invocation;
     LFLOG_TRACE << "Tool catalog advertised " << catalog->tools.size() << " tool(s)";
@@ -217,7 +239,8 @@ QCoro::Task<ToolResult> Gateway::invoke(ToolInvocation invocation, ExecutionCont
     const bool persistent = access && access->storage == StoragePolicy::Persistent;
     auto result = co_await dispatch(invocation, context);
     result.result.policy.restrictWith(context.input_policy);
-    log_.call(context.id, invocation, result, context.input_policy.retention, persistent);
+    if (!access || !access->context_maintenance)
+        log_.call(context.id, invocation, result, context.input_policy.retention, persistent);
     co_return result;
 }
 
@@ -225,6 +248,8 @@ void Gateway::logRejected(const ToolInvocation &invocation, ToolResult::Status s
                           const ExecutionContext &context) const
 {
     const auto access = executions_.toolAccess(context.id);
+    if (access && access->context_maintenance)
+        return;
     log_.call(context.id, invocation, {{invocation.call.callId, {}, true, context.input_policy}, status, detail},
         context.input_policy.retention, access && access->storage == StoragePolicy::Persistent);
 }
@@ -284,7 +309,7 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
         const auto limit = Clock::now() + duration;
         return ExecutionContext{context.id, linked.get_token(), std::min(overall.value_or(limit), limit), context.input_policy};
     };
-    const auto provider = providers_.value(tool.id.name_space);
+    const auto provider = providerFor(context.id, tool.id.name_space);
     if (!provider || provider != catalog->origins.value(tool.id.name_space))
         co_return fail(Status::Unavailable, "Tool provider changed or is unavailable.");
     const auto unchanged = [&]() -> QCoro::Task<bool> {
@@ -318,7 +343,8 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
         if (target.route && !(allowed->network_routes & static_cast<quint32>(*target.route)))
             co_return fail(Status::Denied, "The network route was not authorized.");
         const bool external = !target.destination.isEmpty() || tool.id.name_space.startsWith(QStringLiteral("mcp."));
-        constexpr auto unprivileged = static_cast<quint32>(ToolEffect::RestrictedComputation);
+        const auto unprivileged = static_cast<quint32>(ToolEffect::RestrictedComputation) |
+            (tool.id.name_space == event_namespace && access->context_maintenance ? quint32(ToolEffect::ReadMemory) : 0);
         if (external && target.destination.isEmpty())
             co_return fail(Status::Denied, "Tool has no validated destination.");
         const bool approval_required = allowed->approval_required || external || (tool.effects & ~unprivileged);
@@ -358,10 +384,11 @@ QCoro::Task<ToolResult> Gateway::dispatch(const ToolInvocation &invocation, Exec
             co_return fail(Status::Cancelled, "Tool execution ended.");
         stage = "provider dispatch";
         LFLOG_TRACE << "Tool gateway dispatching authorized call";
-        log_.dispatch(context.id, invocation, tool.id, tool.effects, approval_required
-            ? QStringLiteral("Approval granted and target revalidated")
-            : QStringLiteral("Execution policy allows this tool without prompting"),
-            context.input_policy.retention, access->storage == StoragePolicy::Persistent);
+        if (!access->context_maintenance)
+            log_.dispatch(context.id, invocation, tool.id, tool.effects, approval_required
+                ? QStringLiteral("Approval granted and target revalidated")
+                : QStringLiteral("Execution policy allows this tool without prompting"),
+                context.input_policy.retention, access->storage == StoragePolicy::Persistent);
         // Web I/O has its own stage limit. Fallback and inbound reviews wait under the execution deadline.
         const auto dispatch = tool.id.name_space == "native.web"
             ? ExecutionContext{context.id, linked.get_token(), overall, context.input_policy} : scope();

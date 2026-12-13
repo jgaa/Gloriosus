@@ -245,6 +245,12 @@ Whisper runs as a library through a dedicated wrapper, on a worker rather than t
 
 Chat dictation uses a reusable Qt Multimedia microphone recorder and bounded in-memory PCM. Settings → Voice controls whether dictation is available, the input device, Whisper model, enabled languages, default language and recognition hints. The recording dialog shows elapsed recording time and input level, supports pause and cancel, and inserts completed text into the editable draft. The local transcription interface returns the detected language and timestamped segments for future reuse in the Transcript screen and file ingestion.
 
+The Translate workspace reuses the recording dialog and submits one generation to the private model selected in Settings → Translate. Each request contains the translation instruction and the current source text or media. It has no chat history, assistant settings, tools or provider continuation. The profile stores the model and language preferences. Source text, translations and clipboard images remain in memory. Dropped files and clipboard images both use the existing attachment authorization and transport checks. Clipboard images use a bounded in-memory PNG reference.
+
+The Workflows workspace shares the chat composer and agent loop. It lists saved and private workflows separately. Each run starts with the expanded assistant prompt, literal reusable instructions and the current input. Tool calls use the chat permission and approval path. Tool exchanges and provider continuation belong to the active run. Earlier inputs, outputs and tool exchanges stay out of subsequent requests.
+
+Saved workflows retain their settings and run history in the profile database. Private workflows keep both in memory. Clearing run history preserves the reusable instructions, assistant, model and tool settings. The chat transcript bounds also apply to workflow history. A workflow can continue after clearing its history.
+
 Model weights live under the active profile’s data directory. Explicit downloads from the Whisper.cpp model repository expose progress, keep partial files for retry, and check the pinned size and SHA-256 before installation. The local worker verifies the model before loading. Recordings and recognition hints stay on the device. A dictated draft follows the chat’s existing storage and inference behavior when the user sends it.
 
 Media adaptation is separate from model orchestration and transport. Adapters describe accepted formats, sizes, resolution, duration and other constraints. Use FFmpeg as needed for audio extraction/resampling, video transcoding, reduced resolution or frame rate, timestamped frame extraction and segmentation.
@@ -269,7 +275,7 @@ The conversation service owns transcripts and registers one execution for the se
 
 Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens, including the expanded root and tool schemas, and reserves space for the reply. It estimates the full next request locally and surfaces overflow before sending it to the provider. A configured context assistant can summarize an older group of text-only turns while preserving the original turns and complete tool exchanges. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
 
-The in-app log shows completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records authorized outbound JSON and readable reasoning as the adapter receives it. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private chat data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
+The common inference gateway logs model dispatch and completion at Info, and failures at Warning or Error. The in-app log shows chat completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records eligible outbound JSON and model text and reasoning as the adapter receives them. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private inference data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
 
 Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. Later turns include completed prompts, replies, and complete correlated tool exchanges. Readable reasoning and compatible opaque provider state can support the active turn. Interrupted and failed turns are excluded from later inference. Closing the application cancels and joins chat executions before tearing down inference dependencies.
 
@@ -346,37 +352,45 @@ Macros supply only authorized runtime information and describe tools actually av
 ### Context management
 
 The backend-local [IContextManager](../include/gloriosus/icontextmanager.h)
-separates the conversation we store from the request we send. The selection
-planner and manager are available for integration. The desktop still uses the
-original session summarizer. See the [integration contract](../specs/context-management.ai).
+separates the conversation we store from the request we send. Preview and
+dispatch share the same selection, including the expanded root and any active
+tool exchanges. The session publishes each successful final answer before
+notifying the selected policy through `afterAnswer()`.
+See [Context management](../specs/context-management.ai).
 
-| Planned mode | Behaviour |
+| Mode | Behaviour |
 |---|---|
-| Full history | Keep eligible history. Stop when full. |
-| No history | Use the root and explicit input alone, including for translation and workflow steps. |
-| FIFO | Pin the first user message and discard older complete turns from the request as needed. |
-| Compact | Ask the current model to summarize older turns under pressure. |
-| Smart | After a completed answer, check locally whether the next turn needs a smaller context. |
+| Full history | Keep eligible history and report overflow before dispatch. |
+| No history | Use the optional root and explicit input alone. |
+| FIFO | Evict older completed turns locally and retain the first user message once. |
+| Compact | Merge newly displaced turns into a summary using the selected main model. |
+| Smart | Use the configured helper assistant to propose a replacement for the older prefix. |
 
-The session publishes a completed answer and calls the selected manager’s
-`afterAnswer()` once. Full history retains the turn and No history carries
-nothing forward. FIFO, Compact and Smart normally append just the latest turn.
-When free input falls to 20% or less they aim to restore 40% free. FIFO
-evicts locally and Compact uses the main model. Preview and send only read
-the committed selection and any uncovered turns.
+FIFO, Compact and Smart check the working context after each completed answer.
+They start reduction at 80% of the effective input allowance and aim for 60%.
+A failed or partial reduction above the threshold waits for 5% growth, a
+settings change or a new crossing from below. At hard overflow a new completed
+revision can trigger another attempt.
 
-Smart uses the existing brain toggle in this milestone.
-At 80% of the input budget, a background helper aims to reduce occupancy to
-60%. Below the threshold the backend reuses the current history and appends
-new turns. The helper can inspect the authorized conversation log through
-read-only list, search and read tools. A model without tools receives the
-full authorized log as JSON, in bounded batches if necessary.
+The assistant editor sets a default context policy. The brain menu lets a new
+chat inherit that default or choose an override. The first accepted prompt
+locks the effective policy for the chat, and hovering over the brain shows
+which policy is active. The existing helper selector chooses the model for
+Smart. The composer offers a retry against completed history when a reducing
+policy fails or the draft exceeds the allowance.
 
-The helper returns a proposed working context for the next main-model call.
-The backend validates it and preserves the root and four latest completed
-turns. The original conversation remains available. The helper never triggers
-a second main-model answer. Tiered memory and the other strategy controls
-are deferred.
+Smart rebuilds a read-only event view from the selected branch, including
+earlier turns already replaced in working context. A tool-capable helper can
+list, read and search that view through its own authorized gateway scope.
+Other helpers receive the permitted events as JSON. Oversized snapshots are
+batched at event boundaries while each tool call stays with its result.
+Both paths return replacement text and supporting event IDs. The backend
+checks coverage, provenance and the size of the assembled request before it
+commits the replacement in memory.
+
+The next normal answer and the meter use the cached prefix with the original
+latest four turns. The source transcript stays intact. The helper is
+attributed to the original interaction and sends no extra main-model request.
 
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
 
@@ -419,7 +433,7 @@ The database is `gloriosus.sqlite3` in the selected profile's data directory. Na
 
 Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Version 4 adds the independent inference statistics table.
 
-Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits chat diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
+Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits eligible inference diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
 ### Inference accounting
 
