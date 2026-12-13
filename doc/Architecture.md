@@ -48,7 +48,8 @@ graph TD
     MEDIA --> EVT
     INF --> OA[OpenAI]
     INF --> AN[Anthropic]
-    INF --> LL[OpenAI-compatible llama-server]
+    INF --> LL[External llama-server]
+    INF --> LOCAL[Embedded llama.cpp]
     INF --> WH[Local whisper.cpp]
 ```
 
@@ -134,7 +135,7 @@ Most orchestration can run on the main Qt event loop. Coroutines do not move com
 | SQLite | Storage worker |
 | Whisper inference | Dedicated worker |
 | Heavy media processing and parsing | Worker or subprocess |
-| Local LLM inference | llama-server process |
+| Local LLM inference | Embedded llama.cpp library or external llama-server |
 
 Propagate cancellation and deadlines to child operations and underlying I/O. Own tasks explicitly; join or cancel children before their dependencies disappear. Do not hold conventional mutexes across suspension points. Streaming queues must be bounded and support backpressure. Use existing Qt/QCoro mechanisms before adding reusable primitives. Persist logical checkpoints, not coroutine frames, for future durable workflows.
 
@@ -158,7 +159,27 @@ Keep provider-specific options and metadata available through validated extensio
 
 The Models page lists saved provider instances. **+ Add provider** offers **General OpenAI** for OpenAI-compatible servers such as llama.cpp. Users can save an instance with an empty catalog or preview its catalog first, then save both together. The selected provider shows grouped models, per-model settings and enable switches. Groups use the provider’s advertised family when available. Otherwise the catalog extracts a base family and major generation from the model name or native ID. A saved group override takes priority. **+ Add model** accepts a manual native ID for that provider. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
 
-A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
+### Embedded llama.cpp
+
+Add **Local llama.cpp** as a configurable local library provider. External llama-server instances continue to use General OpenAI. For the embedded provider, call the upstream Chat Completions handler in memory so upstream handles templates, sampling, reasoning and tool formatting. Reuse our JSON and streaming response handling without opening a listening socket. Prove this against a pinned revision before committing to its internal APIs. Keep llama.cpp and GGML behind a private module boundary.
+
+```mermaid
+graph TD
+    P[Local provider] -->|Discover| I[GGUF inspector]
+    P -->|Acquire lease| M[Residency manager]
+    M --> R[Reasoning group]
+    M --> C[Context group]
+    M --> S[Security group]
+    R --> A[Loaded reasoning model]
+    C --> B[Loaded context model]
+    S --> D[Loaded security model]
+```
+
+A task assignment selects a model. A residency group determines which loaded models can displace one another. The family groups on the Models page remain presentation settings. Each local provider starts with one default residency group, with capacity one. Users can add groups and increase capacity. For example, switching reasoning models waits for any active reasoning lease, then replaces the idle model while the context and security models stay loaded. Groups share physical hardware and do not reserve VRAM.
+
+Each invocation holds a lease until generation and pending callbacks finish. Release it before calling tools or helpers. Keep idle models warm and evict the least recently used idle member when space is needed. The upstream context schedules inference slots within each model. QCoro bridges blocking work to the backend without blocking Qt's event loop.
+
+Inspect GGUF metadata and templates before loading weights. Record evidence and uncertainty in model profiles, then refine capabilities on load. See [local-llama.ai](../specs/local-llama.ai) for implementation order, isolation limits and acceptance tests.
 
 The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`. Each interface has its own header. Shared values are separate from implementation-local execution controls. The event source is a Qt signal emitter; its implementation target must arrange MOC processing when it is first used.
 
@@ -241,7 +262,7 @@ graph LR
     TR --> ASSET[Transcript asset]
 ```
 
-Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Local LLM inference uses an external llama-server, avoiding the need to link incompatible llama.cpp and Whisper GGML versions into the same process. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
+Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Verify that embedded llama.cpp and Whisper coexist without GGML symbol collisions. A module boundary alone provides no crash or security isolation. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
 
 Chat dictation uses a reusable Qt Multimedia microphone recorder and bounded in-memory PCM. Settings → Voice controls whether dictation is available, the input device, Whisper model, enabled languages, default language and recognition hints. The recording dialog shows elapsed recording time and input level, supports pause and cancel, and inserts completed text into the editable draft. The local transcription interface returns the detected language and timestamped segments for future reuse in the Transcript screen and file ingestion.
 
@@ -491,7 +512,7 @@ Respect current source/build conventions during migration. The existing `agents.
 | 8 | Local Whisper dictation and timestamped transcription |
 | 9 | Anthropic Messages and OpenAI Responses adapters |
 | 10 | Image, audio and attachment inputs; media adaptation where needed |
-| 11 | Managed llama-server lifecycle |
+| 11 | Embedded llama.cpp and model residency groups |
 
 Security, privacy, validation and tests are part of every milestone, not a final phase. The order is a working plan, not a requirement to build unused infrastructure first.
 

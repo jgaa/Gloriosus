@@ -86,7 +86,7 @@ MUST protect model identity, messages, tools, credentials, destination and strea
 SHOULD reuse shared native protocol/HTTP/SSE code; specialize in C++ only for real behavioral differences.
 DEFER scripting, transformation DSL, external provider profiles, generic REST protocol engine and plugin ABI.
 MUST credentials write-only through configuration API; no plaintext in queries/events.
-FUTURE embedded llama.cpp is another provider adapter, potentially implemented in a dedicated library; no stable plugin ABI or general plugin framework required now.
+MUST implement embedded llama.cpp as a LocalLibrary IModelProvider per local-llama.ai. Keep upstream types private. No general plugin ABI.
 MUST separate modality, operation, feature, protocol and deployment.
 MUST describe supported operations with input/output modalities, combinations, features, constraints and typed parameters.
 MUST capabilities reflect actual deployment; unknown != supported.
@@ -97,9 +97,8 @@ PHASE1 adapters: Generic OpenAI Chat Completions including llama.cpp; Anthropic 
 MUST generic adapter support configurable single-model and multi-model endpoints, discovery and explicit model selection per request.
 MUST support llama-server router mode; distinguish available/loaded models when exposed.
 MUST isolate llama-specific extensions from generic protocol handling.
-SHOULD initially use external user-configured llama-server; managed local server later in phase 1.
-MUST leave GPU resource scheduling to llama-server; no independent scheduler.
-MAY add model leases when managed lifecycle requires them.
+MUST leave external server scheduling to llama-server. Embedded providers manage provider-local residency groups and delegate per-model slot scheduling to upstream.
+MUST pin embedded models per inference invocation. Release before tools or helpers. Discover GGUF metadata without inference.
 DEFER other providers, automatic node scheduling, model repository browsing/downloads.
 
 [execution_registry]
@@ -251,6 +250,9 @@ v 5. SQLite conversation history, temporary/private conversations.
 v 6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
 7. Assistants and personalities; mandatory chat association and bounded helper invocation (assistants.ai).
 8. Local Whisper dictation and timestamped transcription.
+9. Anthropic Messages and OpenAI Responses adapters.
+10. Image, audio and attachment inputs and media adaptation.
+11. Embedded llama.cpp provider, offline inspection and concurrent residency groups. Follow local-llama.ai.
 
 Further: To be decided
 

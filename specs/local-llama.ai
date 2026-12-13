@@ -1,0 +1,106 @@
+# Local llama.cpp provider — implementation contract
+Read agents.md, architecture.ai, model-profiles.ai and model-capability-discovery.ai.
+Follow sse.ai when reusing the streaming decoder. Implement in the order below.
+Contracts in include/gloriosus: IModelProvider, localmodel.h, ILocalModelManager,
+ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
+
+1. Prove the upstream boundary before building settings or UI
+- Pin and record a tested llama.cpp commit. Add a module-local CMake target under
+  src/ with upstream headers private. Check actual target names and signatures.
+  Keep builds without the optional module functional. No general plugin system.
+- Build a small executable test around server-context and server_routes. Initialize
+  common_params, load one local fixture, initialize route metadata and run the
+  context loop on a dedicated thread. Invoke the Chat Completions handler using
+  in-memory request/response objects. Never bind a socket or start the router.
+- Verify ordinary JSON, streamed deltas, cancellation, error propagation, termination
+  and reload. Keep request buffers, callbacks, params and context alive until the
+  response is destroyed. Process a nonempty last chunk even when next returns false.
+- Repeat with two independent contexts alive and generating simultaneously. Verify
+  no cross-talk or process-global teardown when one unloads. Initialize shared
+  backends once and release after all workers join. Test with Whisper active,
+  including both initialization orders. Verify symbol isolation on each platform.
+- Record build flags, revision, fixture and results. If routes require a listener,
+  investigate a narrow in-memory adapter to the same upstream parsing functions.
+  If safe multi-context operation, Whisper coexistence or upstream normalization
+  cannot be preserved, report the specific blocker before changing architecture.
+  Never silently switch to TCP, a remote provider or a handwritten token parser.
+
+2. Configuration and discovery
+- Register local-llama as ProviderConfig::Deployment::LocalLibrary. No endpoint or
+  credentials required. Support multiple instances with independent configuration.
+  Persist trusted profile settings with existing storage and migration conventions.
+- Create one default residency group per instance. Assign every model exactly one
+  group in its own provider. Stable ModelId survives renames and regrouping.
+  Never reuse ModelDescriptor::group or ModelOverrides::group for residency.
+  Task assignment chooses a model independently. Multiple roles may share it.
+- Validate positive capacity and optional positive idle timeout. Reject foreign
+  IDs, deletion of populated groups and preload counts above capacity. Apply edits
+  atomically. Drain affected leases before moving or reloading models or shrinking
+  capacity. Prevent duplicate live copies during transitions. Preload is optional
+  per model, off by default, after discovery and subordinate to explicit requests.
+- Load options resolve upstream < provider < group < model. Validate known typed
+  options including context, threads, GPU offload, flash attention and slots.
+  Keep sampling and reasoning in existing per-request precedence. Never expose
+  arbitrary argv, downloads, file access, server tools or network flags to models.
+- Register existing files/directories by reference. Removal never deletes files.
+  Inspect bounded GGUF metadata and tensor descriptors off the event thread without
+  loading weights, initializing GPU inference, acquiring leases or running probes.
+  Combine ordered shards, detect missing parts and distinguish projectors. Reject
+  malformed lengths and unsupported files safely. Avoid unbounded traversal.
+- Return ModelDescriptor records through discover(). Preserve overrides and stable
+  identities across refreshes. Record architecture, quantization, training context,
+  template and modality evidence when available. Keep paths and raw templates
+  backend-local. Distinguish inferred, unknown and verified features. Refine on
+  load for future snapshots. Never silently change an authorized invocation.
+  Keep failed/cancelled refreshes transactional. No inference during discovery.
+
+3. Residency manager
+- Share one manager per configured provider across transient adapter objects.
+  Serialize state changes, never hold a lock across awaits or blocking work.
+  Track unloaded, queued, loading, ready, unloading and failed plus pin count.
+  Reserve capacity before loading. Count unloading models until resources are
+  released. Slots within one context are independent of group capacity.
+- Acquire a unique RAII pin per authorized invocation. Share a ready context or
+  join an in-flight load. Bound admission and queue fairly. Once a conflicting
+  request waits at capacity, prevent fresh hits from indefinitely extending pins.
+  With capacity one, A running, B waiting, then A requested again must allow B first.
+- At capacity evict only an unpinned least-recently-used member of that group.
+  If all are busy, suspend. Update recency at final release. Retain idle instances
+  until displacement, explicit unload, configured idle timeout or shutdown.
+  Recheck pins and generation on timer expiry. Independent groups can progress
+  concurrently. No implicit eviction across groups even on GPU allocation failure.
+- Cancel or expire each waiter independently. Abort unused work where safe, otherwise
+  drain it and account for its reservation until completion. Fan out load failures,
+  free capacity and permit retry. Revalidate execution before granting and dispatch.
+- Hold the lease through generation, cancellation cleanup and sink completion.
+  Release before executing tools, waiting for user input or invoking helpers.
+  Never retain a lease for an entire conversation. Shutdown closes admission,
+  wakes waiters, cancels generation, drains pins, terminates loops and joins workers.
+
+4. Inference and privacy
+- Factor reusable OpenAI encoding and JSON/SSE decoding from the existing adapter.
+  Preserve external General OpenAI and llama-server router behavior. Upstream owns
+  templates, sampling, reasoning and tool formatting. Never execute tools here.
+- Use bounded background work for blocking route calls, response reads and loading.
+  Bridge to QCoro with bounded buffering and awaited sink delivery. Propagate
+  cancellation and deadlines even during backpressure. No callbacks after return.
+- Apply registry, data policy and final encoded input checks before local dispatch.
+  No HTTP middleware dependency for authorization. Preserve normal usage reporting
+  and storage policy. Do not log prompts, outputs, credentials or sensitive paths.
+  Warm weights confer no permission to reuse prior session data. Isolate slots and
+  clear restricted KV/prompt state at policy boundaries. Disable disk prompt caches.
+  An in-process module provides no sandbox or crash isolation.
+
+5. Acceptance
+- Deterministic fake loader and clock tests: simultaneous reasoning, context and
+  security groups at capacity one. Swap reasoning A to B while both helpers stay
+  resident. Verify exact load/unload counts, busy waits, fairness, same-model
+  coalescing, independent cancellation, failed load/retry, capacity two LRU,
+  idle expiry, invalid configuration, shutdown and concurrent provider instances.
+- Test same-group helper after tool handoff, slow sinks, private execution cleanup,
+  malformed GGUF, split files, unavailable projector, unchanged catalog overrides
+  and zero loads during discovery. Compare normalized local and external fixture
+  responses including reasoning and partial tool arguments. Run existing regressions.
+- Wire tests into tests/run-all-tests.sh per agents.md. Keep ordinary tests offline.
+  Document opt-in real GGUF tests and explicitly report skipped platforms or fixtures.
+  Defer model downloads, automatic VRAM scheduling and execution-wide leases.
