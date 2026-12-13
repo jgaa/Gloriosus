@@ -1,0 +1,93 @@
+name: Flatpak
+
+on:
+  push:
+    branches: [main]
+    paths: &bundle_paths
+      - CMakeLists.txt
+      - .gitmodules
+      - eu.lastviking.Gloriosus.desktop
+      - eu.lastviking.Gloriosus.yml
+      - include/**
+      - src/**
+      - externals/ggml
+      - externals/logfault
+      - externals/luau
+      - externals/qcoro
+      - externals/whisper.cpp
+      - .github/workflows/flatpak.yml
+      - '!**/*.md'
+      - '!**/*.rst'
+  pull_request:
+    branches: [main]
+    paths: *bundle_paths
+
+permissions:
+  contents: read
+
+jobs:
+  flatpak:
+    name: Build Flatpak bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Read version from CMake
+        id: version
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^project\(Gloriosus VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)$/\1/p' CMakeLists.txt)"
+          if [[ -z "$version" ]]; then
+            echo 'Failed to read the Gloriosus version from CMakeLists.txt' >&2
+            exit 1
+          fi
+          printf 'version=%s\nbundle=gloriosus-%s.flatpak\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install Flatpak tooling and configure Flathub
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          manifest="$(flatpak-builder --show-manifest eu.lastviking.Gloriosus.yml)"
+          runtime="$(jq -er '.runtime + "//" + .["runtime-version"]' <<< "$manifest")"
+          sdk="$(jq -er '.sdk + "//" + .["runtime-version"]' <<< "$manifest")"
+          flatpak install --user --noninteractive -y flathub "$runtime" "$sdk"
+          # Bubblewrap needs unprivileged user namespaces on the hosted Ubuntu runner.
+          if ! unshare --user --map-root-user true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Build and verify the bundle
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          BUNDLE: ${{ steps.version.outputs.bundle }}
+        run: |
+          app_id=eu.lastviking.Gloriosus
+          build_dir=build/flatpak/app
+          repo=build/flatpak/repo
+          mkdir -p build/flatpak
+          flatpak-builder --user \
+            --disable-rofiles-fuse --force-clean --default-branch=main \
+            --state-dir=build/flatpak/state --repo="$repo" \
+            "$build_dir" "$app_id.yml"
+          test -f "$build_dir/export/share/applications/$app_id.desktop"
+          test -f "$build_dir/export/share/icons/hicolor/256x256/apps/$app_id.png"
+          test "$(flatpak build --runtime "$build_dir" /app/bin/gloriosus --version)" = "Gloriosus $APP_VERSION"
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            "$repo" "$BUNDLE" "$app_id" main
+
+      - name: Upload the Flatpak bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gloriosus-flatpak-${{ steps.version.outputs.version }}
+          path: ${{ steps.version.outputs.bundle }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true

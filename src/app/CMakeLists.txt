@@ -97,6 +97,10 @@ target_link_libraries(gloriosus-ui
 add_custom_target(gloriosus_qmllint DEPENDS gloriosus-ui_qmllint)
 
 qt_add_executable(gloriosus main.cpp)
+qt_add_resources(gloriosus "app_icon"
+    PREFIX "/"
+    FILES icons/eu.lastviking.Gloriosus.png
+)
 if(qml_import_scan)
     set_target_properties(gloriosus PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 endif()
@@ -113,6 +117,8 @@ target_link_libraries(gloriosus PRIVATE
 set_target_properties(gloriosus PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 install(TARGETS gloriosus RUNTIME DESTINATION bin)
 install(FILES "${PROJECT_SOURCE_DIR}/eu.lastviking.Gloriosus.desktop" DESTINATION share/applications)
+install(FILES icons/eu.lastviking.Gloriosus.png DESTINATION share/icons/hicolor/256x256/apps)
+install(FILES icons/eu.lastviking.Gloriosus.svg DESTINATION share/icons/hicolor/scalable/apps)
 
 if(TARGET gloriosus-luau-worker)
     add_dependencies(gloriosus gloriosus-luau-worker)

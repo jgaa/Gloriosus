@@ -38,6 +38,10 @@ flatpak-builder --user --install /tmp/gloriosus-flatpak-build eu.lastviking.Glor
 flatpak run eu.lastviking.Gloriosus
 ```
 
+The **Flatpak** GitHub Actions workflow builds `gloriosus-<version>.flatpak` for relevant changes to `main` and pull requests targeting it. Install a downloaded bundle with `flatpak install --user ./gloriosus-<version>.flatpak`.
+
+To publish a release, select **Actions → Release GA → Run workflow** on `main`. The workflow reads the current version from `CMakeLists.txt`, attaches the latest successful matching build from `main`, and tags the commit that produced the bundle.
+
 ## Voice dictation
 
 In Settings → Voice, choose your microphone, Whisper model, and languages. Download the model there or from the microphone dialog on first use. A cancelled or interrupted model download can resume when the server supports HTTP ranges. The microphone button in a chat records up to five minutes at a time and inserts the transcription into your editable draft. Whisper runs locally.

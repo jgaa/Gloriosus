@@ -28,6 +28,7 @@
 #include <QFile>
 #include <QFontInfo>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
@@ -215,6 +216,7 @@ int main(int argc, char **argv)
     QGuiApplication app(qt_argc, qt_argv);
     app.setApplicationDisplayName("Gloriosus");
     app.setDesktopFileName("eu.lastviking.Gloriosus");
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/eu.lastviking.Gloriosus.png")));
     QQuickStyle::setStyle("Fusion");
 
     const QString config = isolated ? root.filePath("config")
