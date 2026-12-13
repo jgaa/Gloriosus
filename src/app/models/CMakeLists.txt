@@ -21,7 +21,7 @@ qt_extract_metatypes(gloriosus-ui-models)
 target_include_directories(gloriosus-ui-models PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-ui-models
     PUBLIC gloriosus-api Qt6::Core
-    PRIVATE Qt6::Gui Qt6::Concurrent QCoro6::Core logfault::logfault
+    PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network QCoro6::Core logfault::logfault
 )
 if(TARGET gloriosus_kde_colors)
     target_link_libraries(gloriosus-ui-models PRIVATE gloriosus_kde_colors)

@@ -75,6 +75,8 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/models.svg
         qml/icons/menu.svg
         qml/icons/settings.svg
+        qml/icons/gear.svg
+        qml/icons/github.svg
         qml/icons/log.svg
         qml/icons/appearance.svg
         qml/icons/notifications.svg
@@ -88,6 +90,8 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/mcp.svg
         qml/icons/terminal.svg
         qml/icons/network.svg
+        qml/icons/server.svg
+        qml/icons/cloud.svg
         qml/icons/skills.svg
 )
 target_link_libraries(gloriosus-ui

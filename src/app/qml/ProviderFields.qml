@@ -19,7 +19,7 @@ ColumnLayout {
         chatPath.text = values.chat_path ?? ""
         modelPath.text = values.models_path ?? ""
         active.checked = values.enabled ?? true
-        deployment.currentIndex = (values.deployment ?? 2) - 1
+        deployment.currentIndex = values.deployment ?? 0
         discover.checked = values.discovery ?? true
         clearSecret()
         advanced.checked = false
@@ -38,7 +38,7 @@ ColumnLayout {
             name: nameField.text,
             endpoint: endpoint.text,
             enabled: active.checked,
-            deployment: deployment.currentIndex + 1,
+            deployment: deployment.currentIndex,
             discovery: discover.checked,
             chat_path: chatPath.text,
             models_path: modelPath.text,
@@ -119,6 +119,30 @@ ColumnLayout {
         onToggled: fields.connectionEdited()
     }
 
+    Label {
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Deployment")
+    }
+
+    ComboBox {
+        id: deployment
+        Layout.fillWidth: true
+        Accessible.name: qsTr("Deployment")
+        model: [qsTr("Automatic (by address)"), qsTr("Private server (localhost or LAN)"),
+            qsTr("External server"), qsTr("Cloud server")]
+        onActivated: fields.connectionEdited()
+    }
+
+    Label {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        wrapMode: Text.Wrap
+        text: deployment.currentIndex === 0
+            ? qsTr("Automatic uses Private server for local addresses and Cloud server for public Internet addresses.")
+            : qsTr("Chat and workflows use private servers. Choose Private server for infrastructure you trust with your data.")
+    }
+
     CheckBox {
         id: advanced
         text: qsTr("Provider options")
@@ -128,26 +152,6 @@ ColumnLayout {
         visible: advanced.checked
         Layout.fillWidth: true
         spacing: 6 * fields.uiScale
-
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: qsTr("Deployment")
-        }
-
-        ComboBox {
-            id: deployment
-            Layout.fillWidth: true
-            Accessible.name: qsTr("Deployment")
-            model: [qsTr("Private server (localhost or LAN)"), qsTr("External server"), qsTr("Cloud server")]
-        }
-
-        Label {
-            visible: deployment.currentIndex > 0
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: qsTr("Chat lists models on private servers. Choose Private server only for infrastructure you trust with your chat data.")
-        }
 
         CheckBox {
             id: active

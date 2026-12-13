@@ -57,8 +57,8 @@ std::optional<T> parse(const QVariantMap &draft, const char *field)
 
 } // namespace
 
-AssistantModel::AssistantModel(assistant::IAssistantService &service, IEventSource &events, IModelService &models)
-    : service_{service}, model_service_{models}
+AssistantModel::AssistantModel(assistant::IAssistantService &service, IEventSource &events)
+    : service_{service}
 {
     refresh_timer_.setSingleShot(true);
     refresh_timer_.setInterval(25);
@@ -72,10 +72,7 @@ AssistantModel::AssistantModel(assistant::IAssistantService &service, IEventSour
     connect(&events, &IEventSource::eventReceived, this, [this](const BackendEvent &event) {
         if (!stopping_ && (std::holds_alternative<BackendEvent::AssistantChanged>(event.payload) ||
             std::holds_alternative<BackendEvent::PersonalityChanged>(event.payload) ||
-            std::holds_alternative<BackendEvent::DefaultAssistantChanged>(event.payload) ||
-            std::holds_alternative<BackendEvent::ProvidersChanged>(event.payload) ||
-            std::holds_alternative<BackendEvent::ModelsChanged>(event.payload) ||
-            std::holds_alternative<BackendEvent::ModelAvailabilityChanged>(event.payload)))
+            std::holds_alternative<BackendEvent::DefaultAssistantChanged>(event.payload)))
             refresh_timer_.start();
     });
     refresh_timer_.start();
@@ -114,15 +111,6 @@ QCoro::Task<void> AssistantModel::refresh()
     try {
         const auto previous_profile = catalog_.profile_template;
         catalog_ = co_await service_.catalog();
-        QVariantList models;
-        const auto providers = co_await model_service_.providers();
-        const auto available = co_await model_service_.models();
-        for (const auto &model : available) {
-            const auto provider = std::ranges::find(providers, model.id.provider, &ProviderConfig::id);
-            if (provider != providers.end())
-                models.append(QVariantMap{{"key", model_key(model.id)},
-                    {"label", tr("%1 · %2").arg(model.name, provider->name)}});
-        }
         QVariantList assistants;
         QVariantList personalities;
         for (const auto &value : catalog_.assistants) {
@@ -142,10 +130,9 @@ QCoro::Task<void> AssistantModel::refresh()
                 {"description", value.description}, {"instructions", value.instructions},
                 {"packaged", value.packaged}, {"updatedAt", value.updated_at}});
         }
-        if (assistants_ != assistants || personalities_ != personalities || models_ != models || previous_profile != catalog_.profile_template) {
+        if (assistants_ != assistants || personalities_ != personalities || previous_profile != catalog_.profile_template) {
             assistants_ = std::move(assistants);
             personalities_ = std::move(personalities);
-            models_ = std::move(models);
             emit catalogChanged();
         }
     } catch (const std::exception &error) {

@@ -1154,7 +1154,7 @@ QCoro::Task<void> ChatModel::loadModels()
     if (catalog.empty()) {
         availability = tr("Enable a model and its provider in Models.");
     } else if (private_models == 0) {
-        availability = tr("Chat uses private servers. If your server is private infrastructure, edit its provider in Models and set Deployment to Private server (localhost or LAN).");
+        availability = tr("Chat and workflows use private servers. If your server is private infrastructure, edit its provider in Models and set Deployment to Private server (localhost or LAN).");
     } else if (choices.isEmpty()) {
         availability = tr("No enabled model on a private server supports streaming text chat. Check its capabilities in Models.");
     }

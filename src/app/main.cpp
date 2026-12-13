@@ -373,7 +373,7 @@ int main(int argc, char **argv)
     }
     gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get(), &settings};
     gloriosus::ChatModel workflow_model{*conversations, *model_service, events, conversations.get(), &settings, true};
-    gloriosus::AssistantModel assistant_model{*assistants, events, *model_service};
+    gloriosus::AssistantModel assistant_model{*assistants, events};
     gloriosus::ApprovalModel approval_model{approvals, events};
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};

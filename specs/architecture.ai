@@ -203,6 +203,7 @@ MUST enforce deterministic authorization at actual inference, tool, storage and 
 MUST validate external data structurally, even for models configured as trusted; trust flags do not grant authority.
 MUST execution context identify the registry execution and optionally narrow cancellation and deadline; policy and budgets live in the registry.
 MUST child execution authority <= parent authority.
+MUST provider setup default an unset deployment from the entered endpoint. Classify literal IP addresses directly and resolve hostnames asynchronously with a bounded wait. Use Private server for loopback or private-use addresses, Cloud server for public Internet addresses, and External server for other, unresolved or mixed-scope results. Preserve manually selected and saved settings. Persist the concrete deployment when the user saves the provider.
 MUST authorize ordinary inference to enabled providers explicitly configured as private server infrastructure, including localhost and LAN. This requires neither provider credentials nor an extra execution endpoint grant.
 MUST deny external inference without an exact HTTPS inference URL authorized by trusted backend execution policy. The destination grant is independent of the execution's storage policy.
 MUST reload and revalidate the selected model and provider deployment, endpoint and path for every dispatch. An external destination grant is scoped to the authorized URL and does not transfer to a changed URL.

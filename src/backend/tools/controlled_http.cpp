@@ -1,5 +1,6 @@
 #include "controlled_http.h"
 
+#include <gloriosus/ip_address.h>
 #include <gloriosus/logging.h>
 
 #include <QHostInfo>
@@ -23,11 +24,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr qsizetype max_body = 32 * 1024;
-
-bool in_subnets(const QHostAddress &host, const QList<QPair<QHostAddress, int>> &subnets)
-{
-    return std::ranges::any_of(subnets, [&](const auto &subnet) { return host.isInSubnet(subnet); });
-}
 
 QCoro::Task<QHostAddress> resolve(const QUrl &url, ExecutionContext context)
 {
@@ -71,28 +67,7 @@ QCoro::Task<QHostAddress> resolve(const QUrl &url, ExecutionContext context)
 
 bool publicAddress(const QHostAddress &address)
 {
-    if (!address.scopeId().isEmpty())
-        return false;
-    if (address.protocol() == QAbstractSocket::IPv4Protocol) {
-        static const auto excluded = [] {
-            QList<QPair<QHostAddress, int>> subnets;
-            for (const auto block : {"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-                    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
-                    "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
-                    "203.0.113.0/24", "224.0.0.0/3"})
-                subnets.push_back(QHostAddress::parseSubnet(QLatin1String(block)));
-            return subnets;
-        }();
-        return !in_subnets(address, excluded);
-    }
-    if (address.protocol() == QAbstractSocket::IPv6Protocol) {
-        static const QList<QPair<QHostAddress, int>> excluded{
-            QHostAddress::parseSubnet("2001::/23"), QHostAddress::parseSubnet("2001:db8::/32"),
-            QHostAddress::parseSubnet("2002::/16"), QHostAddress::parseSubnet("3fff::/20")
-        };
-        return address.isInSubnet(QHostAddress("2000::"), 3) && !in_subnets(address, excluded);
-    }
-    return false;
+    return is_public_internet_address(address);
 }
 
 QUrl publicUrl(const QString &input, bool plain_http)

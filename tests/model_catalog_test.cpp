@@ -434,6 +434,8 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
             snapshot.exec();
         expect(view.rowCount() == 2 && view.error().isEmpty(),
                "The Models page did not load the configured models.");
+        expect(view.providers().size() == 1 && !view.providers().front().toMap().value("enabled").toBool(),
+               "The provider row did not report that the provider was disabled.");
 
         QObject toggle_observer;
         int resets = 0;
@@ -461,6 +463,49 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
                !view.modelEnabled(provider_id, model.id.model) &&
                view.modelEnabled(provider_id, QStringLiteral("Qwen/Example")) && view.error().isEmpty(),
                "Switching availability did not update only the targeted model row.");
+
+        using Deployment = ProviderConfig::Deployment;
+        const auto check_deployment = [&](const char *url, int selection, Deployment expected) {
+            QString added;
+            const auto connection = QObject::connect(&view, &ModelCatalog::providerAdded, &snapshot,
+                [&](const QString &id) { added = id; });
+            view.saveProvider({{"type", "openai-compatible"}, {"name", "Deployment fixture"},
+                {"endpoint", QString::fromLatin1(url)}, {"enabled", true}, {"deployment", selection}});
+            if (view.busy())
+                snapshot.exec();
+            QObject::disconnect(connection);
+            expect(!added.isEmpty() && view.error().isEmpty() &&
+                view.providerSettings(added).value("deployment").toInt() == int(expected),
+                "The provider form saved an unexpected deployment.");
+            const auto providers = view.providers();
+            const auto row = std::ranges::find_if(providers, [&](const auto &entry) {
+                return entry.toMap().value("id").toString() == added;
+            });
+            expect(row != providers.end() && row->toMap().value("enabled").toBool() &&
+                row->toMap().value("deployment").toInt() == int(expected),
+                "The provider row did not expose the saved deployment and availability.");
+            if (selection != 0) {
+                auto settings = view.providerSettings(added);
+                settings.insert("endpoint", "https://8.8.8.8");
+                view.saveProvider(std::move(settings));
+                if (view.busy())
+                    snapshot.exec();
+                expect(view.error().isEmpty() && view.providerSettings(added).value("deployment").toInt() == selection,
+                    "Editing the endpoint overwrote the saved deployment.");
+            }
+            view.removeProvider(added);
+            if (view.busy())
+                snapshot.exec();
+        };
+        check_deployment("http://127.0.0.1:8080", 0, Deployment::LocalServer);
+        check_deployment("http://172.17.0.2:8080", 0, Deployment::LocalServer);
+        check_deployment("http://192.168.122.5:8080", 0, Deployment::LocalServer);
+        check_deployment("http://[fd00::2]:8080", 0, Deployment::LocalServer);
+        check_deployment("http://[::ffff:192.168.1.5]:8080", 0, Deployment::LocalServer);
+        check_deployment("http://localhost:8080", 0, Deployment::LocalServer);
+        check_deployment("https://8.8.8.8", 0, Deployment::Cloud);
+        check_deployment("https://192.0.2.1", 0, Deployment::RemoteServer);
+        check_deployment("http://127.0.0.1:8080", int(Deployment::RemoteServer), Deployment::RemoteServer);
         co_await check_discovery(path, logs);
         co_return 0;
     } catch (const std::exception &error) {

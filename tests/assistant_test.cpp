@@ -625,7 +625,18 @@ QCoro::Task<void> managing_context(assistant::Service &assistants, chat::Service
 QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, IEventSource &events,
     IModelService &models, assistant::Service &assistants, chat::Service &conversations, Inference &inference)
 {
-    AssistantModel assistant_model{assistants, events, models};
+    ProviderConfig lan_provider;
+    lan_provider.type = QStringLiteral("openai-compatible");
+    lan_provider.name = QStringLiteral("LAN server");
+    lan_provider.deployment = ProviderConfig::Deployment::RemoteServer;
+    lan_provider.endpoint = QUrl{QStringLiteral("http://192.168.1.10:8080")};
+    ModelConfig lan_model;
+    lan_model.manual = true;
+    lan_model.id.model = QStringLiteral("lan-model");
+    lan_provider.id = co_await models.addProviderWithModel(lan_provider, {}, lan_model);
+    lan_model.id.provider = lan_provider.id;
+
+    AssistantModel assistant_model{assistants, events};
     ChatModel chat_model{conversations, models, events, &conversations};
     ChatModel workflow_model{conversations, models, events, &conversations, nullptr, true};
     tools::Approvals approvals{events, {}};
@@ -666,6 +677,37 @@ QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, I
     try {
         co_await until([&] { return !assistant_model.assistants().isEmpty() && !chat_model.loadingModels(); });
         expect(!item("nav-assistants"), "Assistants still appeared in the main navigation.");
+        auto *navigation = item("navigationPane");
+        auto *settings_button = item("nav-settings");
+        auto *github_button = item("nav-github");
+        auto *about_button = item("nav-about");
+        auto *notes_button = item("nav-notes");
+        auto *about = object("aboutDialog");
+        expect(navigation && settings_button && github_button && about_button && notes_button && about,
+            "The navigation footer did not expose Settings, GitHub and About.");
+        const auto top = [navigation](const QQuickItem *button) { return button->mapToItem(navigation, QPointF{}).y(); };
+        co_await until([&] {
+            return top(settings_button) > top(notes_button) + notes_button->height() + 20 &&
+                top(settings_button) < top(github_button) && top(github_button) < top(about_button) &&
+                top(about_button) + about_button->height() >= navigation->height() - 12;
+        });
+        click(about_button);
+        co_await until([&] { return about->property("opened").toBool(); });
+        expect(window->property("route") == "chat", "Opening About changed the selected route.");
+        expect(QMetaObject::invokeMethod(about, "close"), "Could not dismiss the About dialog.");
+        co_await until([&] { return !about->property("visible").toBool(); });
+
+        const auto original_size = window->size();
+        window->resize(480, 340);
+        co_await until([&] {
+            return window->property("compact").toBool() &&
+                top(about_button) + about_button->height() > navigation->height();
+        });
+        about_button->forceActiveFocus(Qt::TabFocusReason);
+        co_await until([&] { return top(about_button) + about_button->height() <= navigation->height(); });
+        window->resize(original_size);
+        co_await until([&] { return !window->property("compact").toBool(); });
+
         click(item("nav-settings"));
         auto *settings_pane = item("settingsPane");
         expect(settings_pane, "Settings did not open.");
@@ -677,6 +719,19 @@ QCoro::Task<void> desktop(const QTemporaryDir &directory, QString screenshots, I
         click(item("addAssistantDefinition"));
         auto *name = item("assistantDefinitionName");
         auto *save = item("saveAssistantDefinition");
+        auto *preferred = item("assistantPreferredModel");
+        const auto initial_model_count = chat_model.models().size();
+        const auto available_models = co_await models.models();
+        expect(std::ranges::find(available_models, lan_model.id, &ModelDescriptor::id) != available_models.end(),
+            "The external LAN provider's model was missing from the enabled catalog.");
+        expect(preferred && preferred->property("count").toInt() == initial_model_count + 1,
+            "The assistant picker listed a catalog model excluded from chat.");
+        lan_provider.deployment = ProviderConfig::Deployment::LocalServer;
+        co_await models.updateProvider(lan_provider, {});
+        co_await until([&] { return preferred->property("count").toInt() == initial_model_count + 2; });
+        co_await models.removeProvider(lan_provider.id);
+        co_await until([&] { return preferred->property("count").toInt() == initial_model_count + 1; });
+
         expect(name && save && !save->isEnabled(), "A blank draft could be saved.");
         name->setProperty("text", QStringLiteral("GUI assistant"));
         auto *default_policy = item("assistantContextPolicy");

@@ -60,14 +60,27 @@ ApplicationWindow {
         { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
         { route: "dictation", icon: "voice", label: qsTr("Dictation"), description: qsTr("Turn speech into text. This feature is being developed.") }
     ]
-    readonly property var destinations: [
+    readonly property var primaryDestinations: [
         { route: "chat", label: qsTr("Chat") },
         { route: "workflows", icon: "skills", label: qsTr("Workflows") },
         { route: "translate", label: qsTr("Translate") }
     ].concat(featureDestinations, [
-        { route: "notes", label: qsTr("Notes") },
-        { route: "settings", label: qsTr("Settings") }
+        { route: "notes", label: qsTr("Notes") }
     ])
+    readonly property var destinations: primaryDestinations.concat([{ route: "settings" }])
+
+    component RailButton: NavigationButton {
+        width: railItems.width
+        compact: window.compact
+        uiScale: window.uiScale
+
+        onActiveFocusChanged: {
+            if (activeFocus) {
+                const top = mapToItem(railItems, 0, 0).y
+                rail.contentY = Math.max(top + height - rail.height, Math.min(rail.contentY, top), 0)
+            }
+        }
+    }
 
     width: 1366
     height: 768
@@ -340,31 +353,62 @@ ApplicationWindow {
                         id: rail
                         contentHeight: railItems.height
                         boundsBehavior: Flickable.StopAtBounds
+                        clip: true
 
                         Column {
                             id: railItems
                             width: rail.width
-                            spacing: 4 * window.uiScale
 
-                            Repeater {
-                                model: window.destinations
+                            Column {
+                                id: primaryRailItems
+                                width: parent.width
+                                spacing: 4 * window.uiScale
 
-                                NavigationButton {
-                                    required property var modelData
-                                    objectName: "nav-" + modelData.route
-                                    width: railItems.width
-                                    label: modelData.label
-                                    icon.source: "icons/" + (modelData.icon ?? modelData.route) + ".svg"
-                                    compact: window.compact
-                                    uiScale: window.uiScale
-                                    highlighted: window.route === modelData.route
-                                    enabled: highlighted || window.route !== "settings" || !settingsPane.sectionBusy
-                                    onClicked: window.navigate(modelData.route, null)
-                                    onActiveFocusChanged: {
-                                        if (activeFocus)
-                                            rail.contentY = Math.max(y + height - rail.height,
-                                                Math.min(rail.contentY, y), 0)
+                                Repeater {
+                                    model: window.primaryDestinations
+
+                                    RailButton {
+                                        required property var modelData
+                                        objectName: "nav-" + modelData.route
+                                        label: modelData.label
+                                        icon.source: "icons/" + (modelData.icon ?? modelData.route) + ".svg"
+                                        highlighted: window.route === modelData.route
+                                        enabled: window.route !== "settings" || !settingsPane.sectionBusy
+                                        onClicked: window.navigate(modelData.route, null)
                                     }
+                                }
+                            }
+
+                            Item {
+                                width: parent.width
+                                height: Math.max(20 * window.uiScale, rail.height - primaryRailItems.height - footerRailItems.height)
+                            }
+
+                            Column {
+                                id: footerRailItems
+                                width: parent.width
+                                spacing: 4 * window.uiScale
+
+                                RailButton {
+                                    objectName: "nav-settings"
+                                    label: settingsAction.text
+                                    icon.source: "icons/gear.svg"
+                                    highlighted: window.route === "settings"
+                                    onClicked: settingsAction.trigger()
+                                }
+
+                                RailButton {
+                                    objectName: "nav-github"
+                                    label: qsTr("GitHub")
+                                    icon.source: "icons/github.svg"
+                                    onClicked: Qt.openUrlExternally("https://github.com/jgaa/Gloriosus")
+                                }
+
+                                RailButton {
+                                    objectName: "nav-about"
+                                    label: qsTr("About")
+                                    icon.source: "icons/info.svg"
+                                    onClicked: aboutDialog.open()
                                 }
                             }
                         }
@@ -485,7 +529,8 @@ ApplicationWindow {
                 assistantsPage: AssistantsPane {
                     objectName: "pane-assistants"
                     catalog: window.assistantModel
-                    models: window.assistantModel.models
+                    models: window.chatModel.models
+                    modelAvailability: window.chatModel.loadingModels ? "" : window.chatModel.modelAvailability
                     uiScale: window.uiScale
                     sidebarWidth: assistantsLayout.sidebarWidth
                     onSidebarWidthAdjusted: width => assistantsLayout.sidebarWidth = width

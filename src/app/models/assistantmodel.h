@@ -2,7 +2,6 @@
 
 #include <gloriosus/iassistantservice.h>
 #include <gloriosus/ieventsource.h>
-#include <gloriosus/imodelservice.h>
 
 #include <QObject>
 #include <QTimer>
@@ -16,19 +15,17 @@ class AssistantModel final : public QObject {
     Q_OBJECT
     Q_PROPERTY(QVariantList assistants READ assistants NOTIFY catalogChanged FINAL)
     Q_PROPERTY(QVariantList personalities READ personalities NOTIFY catalogChanged FINAL)
-    Q_PROPERTY(QVariantList models READ models NOTIFY catalogChanged FINAL)
     Q_PROPERTY(QString neutralKey READ neutralKey CONSTANT FINAL)
     Q_PROPERTY(QString profileTemplate READ profileTemplate NOTIFY catalogChanged FINAL)
     Q_PROPERTY(bool busy READ busy NOTIFY busyChanged FINAL)
     Q_PROPERTY(QString error READ error NOTIFY errorChanged FINAL)
 
 public:
-    AssistantModel(assistant::IAssistantService &service, IEventSource &events, IModelService &models);
+    AssistantModel(assistant::IAssistantService &service, IEventSource &events);
     QCoro::Task<void> shutdown();
 
     QVariantList assistants() const { return assistants_; }
     QVariantList personalities() const { return personalities_; }
-    QVariantList models() const { return models_; }
     QString neutralKey() const;
     QString profileTemplate() const { return catalog_.profile_template; }
     bool busy() const { return busy_; }
@@ -61,11 +58,9 @@ private:
     void setError(QString message);
 
     assistant::IAssistantService &service_;
-    IModelService &model_service_;
     assistant::Catalog catalog_;
     QVariantList assistants_;
     QVariantList personalities_;
-    QVariantList models_;
     QTimer refresh_timer_;
     std::optional<QCoro::Task<void>> refresh_task_;
     std::optional<QCoro::Task<void>> command_task_;

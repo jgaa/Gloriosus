@@ -302,7 +302,10 @@ Pane {
                         Layout.fillWidth: true
                         Label {
                             Layout.fillWidth: true
-                            text: qsTr("The assistant’s preferred model is unavailable.")
+                            Layout.minimumWidth: 0
+                            text: pane.chat.models.length === 0
+                                ? qsTr("The assistant’s preferred model is unavailable.")
+                                : qsTr("The assistant’s preferred model is unavailable. Check that the model and its provider are enabled, the provider is set to Private server (localhost or LAN), and the model supports streaming text chat.")
                             wrapMode: Text.Wrap
                         }
                         Button {

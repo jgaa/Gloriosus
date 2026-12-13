@@ -9,6 +9,7 @@ Pane {
     id: pane
     required property AssistantModel catalog
     required property var models
+    property string modelAvailability: ""
     required property real uiScale
     property real sidebarWidth: 250
     signal sidebarWidthAdjusted(real width)
@@ -400,6 +401,7 @@ Pane {
                             FieldLabel { visible: !pane.personalityTab; text: qsTr("Preferred model") }
                             ComboBox {
                                 id: modelPicker
+                                objectName: "assistantPreferredModel"
                                 enabled: !pane.catalog.busy
                                 visible: !pane.personalityTab
                                 Layout.fillWidth: true
@@ -410,8 +412,15 @@ Pane {
                                 valueRole: "key"
                                 Accessible.name: qsTr("Preferred model")
                             }
+                            Label {
+                                visible: !pane.personalityTab && pane.modelAvailability.length > 0
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: pane.modelAvailability
+                                wrapMode: Text.Wrap
+                            }
                             Button {
-                                visible: !pane.personalityTab && pane.preferredUnavailable
+                                visible: !pane.personalityTab && (pane.preferredUnavailable || pane.modelAvailability.length > 0)
                                 text: qsTr("Open model settings")
                                 enabled: !pane.catalog.busy
                                 onClicked: pane.openModelsRequested()

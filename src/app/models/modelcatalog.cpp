@@ -1,6 +1,10 @@
 #include "modelcatalog.h"
 
+#include <gloriosus/ip_address.h>
+
+#include <QHostInfo>
 #include <QTimer>
+#include <QCoroTimer>
 #include <QScopedValueRollback>
 #include <QMap>
 
@@ -65,12 +69,57 @@ void apply_defaults(InferenceOptions &defaults, const QVariantMap &settings)
     defaults.max_output_tokens = token_limit(settings, QStringLiteral("outputDefault"));
 }
 
-void apply_provider(ProviderConfig &config, const QVariantMap &settings)
+using Deployment = ProviderConfig::Deployment;
+
+Deployment address_deployment(const QHostAddress &address)
+{
+    const auto ip = address.isInSubnet(QHostAddress{"::ffff:0:0"}, 96)
+        ? QHostAddress{address.toIPv4Address()} : address;
+    if (ip.isLoopback() || ip.isPrivateUse())
+        return Deployment::LocalServer;
+    return is_public_internet_address(ip) ? Deployment::Cloud : Deployment::RemoteServer;
+}
+
+QCoro::Task<Deployment> default_deployment(const QUrl &url, std::stop_token cancellation)
+{
+    const auto host = url.host();
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https") || host.isEmpty() ||
+        url.authority().contains(u'@') || cancellation.stop_requested())
+        co_return Deployment::RemoteServer;
+    if (const QHostAddress literal{host}; !literal.isNull())
+        co_return address_deployment(literal);
+
+    QTimer wake;
+    wake.setSingleShot(true);
+    QList<QHostAddress> addresses;
+    const int lookup = QHostInfo::lookupHost(host, &wake, [&](const QHostInfo &result) {
+        if (result.error() == QHostInfo::NoError)
+            addresses = result.addresses();
+        wake.start(0);
+    });
+    if (lookup < 0)
+        co_return Deployment::RemoteServer;
+    const std::stop_callback stop{cancellation, [&wake] {
+        QMetaObject::invokeMethod(&wake, [&wake] { wake.start(0); }, Qt::QueuedConnection);
+    }};
+    wake.start(2000);
+    co_await qCoro(wake).waitForTimeout();
+    QHostInfo::abortHostLookup(lookup);
+    if (addresses.isEmpty() || cancellation.stop_requested())
+        co_return Deployment::RemoteServer;
+    const auto deployment = address_deployment(addresses.front());
+    co_return std::ranges::all_of(addresses, [deployment](const auto &address) {
+        return address_deployment(address) == deployment;
+    }) ? deployment : Deployment::RemoteServer;
+}
+
+QCoro::Task<void> apply_provider(ProviderConfig &config, const QVariantMap &settings,
+    std::stop_token cancellation = {})
 {
     config.name = string(settings, QStringLiteral("name")).trimmed();
     config.endpoint = QUrl(string(settings, QStringLiteral("endpoint")).trimmed(), QUrl::StrictMode);
     config.enabled = settings.value(QStringLiteral("enabled")).toBool();
-    config.deployment = static_cast<ProviderConfig::Deployment>(settings.value(QStringLiteral("deployment")).toInt());
+    const auto scope = settings.value(QStringLiteral("deployment")).toInt();
     config.discovery_enabled = settings.value(QStringLiteral("discovery")).toBool();
     for (const auto &key : {QStringLiteral("chat_path"), QStringLiteral("models_path")}) {
         const auto path = string(settings, key).trimmed();
@@ -80,6 +129,10 @@ void apply_provider(ProviderConfig &config, const QVariantMap &settings)
             config.options.insert(key, path);
     }
     apply_defaults(config.defaults, settings);
+    if (scope == 0)
+        config.deployment = co_await default_deployment(config.endpoint, cancellation);
+    else
+        config.deployment = static_cast<Deployment>(scope);
 }
 
 CredentialUpdate credential_update(const QVariantMap &settings)
@@ -92,11 +145,12 @@ CredentialUpdate credential_update(const QVariantMap &settings)
     return {};
 }
 
-QVariantMap connection_settings(const QVariantMap &settings)
+QVariantMap connection_settings(const QVariantMap &settings, Deployment deployment)
 {
     QVariantMap result;
     for (const auto *key : {"type", "endpoint", "models_path", "secret", "clearSecret", "discovery", "enabled"})
         result.insert(QLatin1String(key), settings.value(QLatin1String(key)));
+    result.insert(QStringLiteral("deployment"), static_cast<int>(deployment));
     return result;
 }
 
@@ -247,7 +301,9 @@ QVariantList ModelCatalog::providers() const
     QVariantList list;
     for (const auto &provider : providers_)
         list.append(QVariantMap{{QStringLiteral("id"), provider.id.value.toString(QUuid::WithoutBraces)},
-                                {QStringLiteral("name"), provider.name}});
+                                {QStringLiteral("name"), provider.name},
+                                {QStringLiteral("deployment"), static_cast<int>(provider.deployment)},
+                                {QStringLiteral("enabled"), provider.enabled}});
     return list;
 }
 
@@ -467,9 +523,10 @@ QCoro::Task<void> ModelCatalog::fetchPreview(QVariantMap settings, std::stop_tok
 {
     ProviderConfig config;
     config.type = string(settings, QStringLiteral("type"));
-    apply_provider(config, settings);
+    co_await apply_provider(config, settings, cancellation);
+    auto connection = connection_settings(settings, config.deployment);
     auto models = co_await service_.previewModels(std::move(config), credential_update(settings), cancellation);
-    preview_connection_ = connection_settings(settings);
+    preview_connection_ = std::move(connection);
     preview_ = std::move(models);
     emit previewChanged();
 }
@@ -555,10 +612,12 @@ QCoro::Task<void> ModelCatalog::storeProvider(QVariantMap settings)
     if (string(settings, QStringLiteral("id")).isEmpty()) {
         ProviderConfig provider;
         provider.type = string(settings, QStringLiteral("type"));
-        apply_provider(provider, settings);
+        co_await apply_provider(provider, settings);
+        if (stopping_)
+            co_return;
         const auto credential = credential_update(settings);
         ProviderId id;
-        if (preview_ && preview_connection_ == connection_settings(settings))
+        if (preview_ && preview_connection_ == connection_settings(settings, provider.deployment))
             id = co_await service_.addProviderWithCatalog(std::move(provider), credential, *preview_);
         else
             id = co_await service_.addProvider(std::move(provider), credential);
@@ -570,7 +629,9 @@ QCoro::Task<void> ModelCatalog::storeProvider(QVariantMap settings)
     if (!existing)
         throw std::invalid_argument{"The provider no longer exists."};
     auto provider = *existing;
-    apply_provider(provider, settings);
+    co_await apply_provider(provider, settings);
+    if (stopping_)
+        co_return;
     co_await service_.updateProvider(std::move(provider), credential_update(settings));
 }
 

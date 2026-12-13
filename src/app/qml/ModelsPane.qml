@@ -118,17 +118,66 @@ Pane {
                     id: providerRow
                     required property var modelData
 
+                    readonly property var deployment: {
+                        switch (modelData.deployment) {
+                        case 1:
+                            return {
+                                icon: "icons/server.svg",
+                                description: modelData.enabled
+                                    ? qsTr("Private server (localhost or LAN). An enabled streaming text model can be used in private chats.")
+                                    : qsTr("Private server (localhost or LAN). Enable this provider to use its streaming text models in private chats.")
+                            }
+                        case 2:
+                            return {
+                                icon: "icons/network.svg",
+                                description: qsTr("External server. The endpoint is treated as outside your private infrastructure. Unavailable for private chats.")
+                            }
+                        case 3:
+                            return {
+                                icon: "icons/cloud.svg",
+                                description: qsTr("Cloud server. Configured as a hosted inference service. Unavailable for private chats.")
+                            }
+                        default:
+                            return {icon: "icons/info.svg", description: qsTr("Unknown deployment. Unavailable for private chats.")}
+                        }
+                    }
+
                     width: providerList.width
                     height: Math.max(implicitHeight, 38 * pane.uiScale)
                     enabled: !pane.catalog.busy
+                    hoverEnabled: true
                     highlighted: modelData.id === pane.providerId
                     Accessible.name: modelData.name
-                    contentItem: Label {
-                        text: providerRow.modelData.name
-                        textFormat: Text.PlainText
-                        color: providerRow.highlighted ? palette.highlightedText : palette.text
-                        elide: Text.ElideRight
-                        verticalAlignment: Text.AlignVCenter
+                    Accessible.description: deployment.description
+                    contentItem: RowLayout {
+                        spacing: 6 * pane.uiScale
+
+                        ToolButton {
+                            enabled: false
+                            Accessible.ignored: true
+                            Layout.preferredWidth: 18 * pane.uiScale
+                            padding: 0
+                            icon.source: providerRow.deployment.icon
+                            icon.width: 16 * pane.uiScale
+                            icon.height: 16 * pane.uiScale
+                            icon.color: providerRow.highlighted ? providerRow.palette.highlightedText : providerRow.palette.text
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: providerRow.modelData.name
+                            textFormat: Text.PlainText
+                            color: providerRow.highlighted ? providerRow.palette.highlightedText : providerRow.palette.text
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                    RoundedToolTip {
+                        uiScale: pane.uiScale
+                        delay: 500
+                        visible: providerRow.hovered || providerRow.visualFocus
+                        text: providerRow.deployment.description
                     }
                     background: Rectangle {
                         radius: Themes.cornerRadius * pane.uiScale

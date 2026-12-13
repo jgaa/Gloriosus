@@ -1448,7 +1448,9 @@ private:
         if (preference) {
             if (const auto *preferred = find_model(preference))
                 co_return *preferred;
-            throw std::invalid_argument{"The assistant’s preferred model is unavailable. Enable it in Models or choose a different chat model."};
+            throw std::invalid_argument{"The assistant’s preferred model is unavailable. In Models, check that the model and provider are enabled, "
+                                        "the provider is set to Private server (localhost or LAN), and the model supports streaming text chat. "
+                                        "You can also choose a different chat model."};
         }
         if (const auto *last_used = find_model(fallback))
             co_return *last_used;
