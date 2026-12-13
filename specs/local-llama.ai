@@ -8,6 +8,17 @@ ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
 - Pin and record a tested llama.cpp commit. Add a module-local CMake target under
   src/ with upstream headers private. Check actual target names and signatures.
   Keep builds without the optional module functional. No general plugin system.
+- First try one pinned GGML implementation for both engines. The root build
+  defines ggml from externals/ggml before either consumer. Add llama.cpp in
+  that same CMake build after this target exists, with LLAMA_USE_SYSTEM_GGML
+  off. Check both pinned upstream builds honor TARGET ggml. Do not separately
+  configure bundled GGML or mix bundled headers with the shared implementation.
+  Inspect actual compile commands and final link map. Link both engines into
+  the probe executable. Static archives in separate shared modules can duplicate
+  runtime state even when built from the same revision. Verify one runtime copy.
+  Try the existing GGML pin first. On API mismatch identify the missing symbols
+  and test compatible pins for all three projects. Record exact revisions.
+  Never disable Whisper or waive the runtime tests to pass this check.
 - Build a small executable test around server-context and server_routes. Initialize
   common_params, load one local fixture, initialize route metadata and run the
   context loop on a dedicated thread. Invoke the Chat Completions handler using

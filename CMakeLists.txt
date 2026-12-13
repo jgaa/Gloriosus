@@ -52,6 +52,23 @@ endfunction()
 
 add_vendored_qcoro()
 
+# Both native engines must see the same pinned target before either is configured.
+function(add_vendored_ggml)
+    if(NOT EXISTS "${PROJECT_SOURCE_DIR}/externals/ggml/CMakeLists.txt")
+        message(FATAL_ERROR "Initialize the submodule with: git submodule update --init externals/ggml")
+    endif()
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(BUILD_SHARED_LIBS OFF)
+    set(BUILD_STATIC_LIBS ON)
+    set(GGML_NATIVE OFF)
+    set(GGML_BUILD_EXAMPLES OFF)
+    set(GGML_BUILD_TESTS OFF)
+    set(GGML_METAL OFF)
+    add_subdirectory(externals/ggml EXCLUDE_FROM_ALL)
+endfunction()
+
+add_vendored_ggml()
+
 add_subdirectory(src/api)
 add_subdirectory(src/backend)
 add_subdirectory(src/audio)
