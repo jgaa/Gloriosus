@@ -18,6 +18,7 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
 - `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
 - Keep both documents consistent when architectural decisions change.
+- Read `specs/local-llama.ai` for embedded llama.cpp, GGUF inspection, model residency or the in-process chat adapter. Start with its feasibility checks.
 - Read `specs/sse.ai` only when implementing, modifying, reviewing or testing SSE parsing or its HTTP streaming integration. Do not load it for unrelated tasks.
 
 - Read `specs/model-profiles.ai` when implementing, modifying, reviewing or testing model discovery, capability classification, output normalization, compatibility overrides or chat-specific inference configuration. Do not load it for unrelated tasks.

@@ -27,7 +27,9 @@ public:
      *  @param context Backend-owned cancellation/deadline and execution identity.
      *  @return Final output, including any tool calls; never execute tools here.
      *  @note Await the sink for backpressure. No implicit model/cloud fallback.
-     *  Use controlled transport to authorize the final encoded payload.
+     *  Authorize the final encoded payload before dispatch. HTTP uses controlled
+     *  transport. Embedded inference uses a backend-local check and holds a
+     *  residency lease for this invocation only. See specs/local-llama.ai.
      *  Publish available statistics even if inference later fails or is cancelled.
      *  Do not retain the sink or publish after completion.
      */
