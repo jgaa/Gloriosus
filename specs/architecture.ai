@@ -142,7 +142,7 @@ SHOULD use Qt Multimedia for capture/playback and bounded buffers.
 MUST initial chat dictation use a reusable, bounded, in-memory Qt Multimedia microphone recorder with device selection, pause, level and duration. Insert completed text into the editable draft.
 MUST Voice preferences default transcription on, offer small/medium/large-v3 multilingual Whisper models, select an input device, enable a shortlist of Whisper languages including Auto, and accept one known word or phrase per line as local recognition hints.
 MUST download model weights only on explicit action, report progress, support partial resumption where available, and verify pinned SHA-256 and size before installation and use. Never transmit recordings, hints or transcripts to the model host.
-DEFER the Transcript screen and audio/video file ingestion to the follow-up after chat dictation.
+MUST follow the requested Transcript stage in specs/transcript-N.ai. Keep chat dictation independent. Defer video ingestion.
 MUST keep media adaptation separate from orchestration and transport.
 SHOULD use FFmpeg on demand for extraction, resampling, codec/container changes, low-resolution/low-FPS video, frame extraction and segmentation.
 MUST respect target model media constraints; preserve source/derived relationships and timestamps.
