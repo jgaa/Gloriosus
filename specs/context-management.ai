@@ -1,0 +1,179 @@
+# Context management
+
+Status — shared lifecycle for all five modes. Assistants default to FullHistory
+and may choose any policy as their default. The chat brain menu allows an
+override or live inheritance until the first accepted prompt. Snapshot the
+resolved policy with that prompt and keep it fixed across assistant changes,
+branches, regeneration and restart. Keep the helper selector for Smart.
+Tiered memory is out of scope.
+
+[ownership]
+- Session owns the transcript, revision, accepted turn, execution and active
+  tool loop. Pass an owned snapshot to the backend-local IContextManager.
+  Reuse the same path for composer preview, submit, alternatives and every
+  tool continuation. A workflow step needs no synthetic conversation.
+- Resolve tools before expanding the root. Preserve the expanded root, active
+  input and all active tool exchanges and compatible continuation state intact.
+  Build ContextTurn values from eligible selected completed history only.
+  Never replay readable reasoning from earlier turns. Keep call/result pairs
+  together. Apply source retention and provider restrictions to derived data.
+- preview() and prepare() read committed state plus any uncovered eligible
+  turns according to the active policy. Neither starts maintenance, invokes
+  a helper nor mutates history. Count the actual draft locally on both paths.
+  If a sudden large draft or smaller model causes overflow, report it before
+  dispatch. Allow an explicit maintenance request against completed history
+  only, using the same policy, so recovery does not require another answer.
+  Never send drafts to helpers. Recheck revision after awaits and before use.
+- Inference owns token estimation, budget enforcement, destination checks,
+  accounting and final validation. Count schemas, framing and reply reservation
+  once. Set preserve_context. No implicit truncation, provider or mode fallback.
+  Refuse if protected input cannot fit. Never edit history to make room.
+
+[strategies]
+- FullHistory (default) includes all eligible history. Stop on overflow.
+- NoHistory uses only the optional root and one current instruction with
+  explicitly supplied input. No tools, provider session, prior turns, summaries,
+  recall or memory writes. Clear the catalog BEFORE root expansion. Translation
+  and static workflow steps use this mode. A second step sees the first result
+  only if explicitly passed. Data is never expanded as a template. Storage policy
+  is independent. The interactive Workflows workspace uses the ordinary agent
+  loop with an empty prior-history set, so tools can continue the active run.
+  Its visible run history is never read for model context or maintenance.
+- Fifo retains the first eligible user message exactly once, even when removing
+  its answer. Evict oldest completed turns until the newest suffix fits with
+  40 percent of the effective input allowance free, where possible.
+- Compact summarizes the old prefix with the exact selected model, without a
+  separate helper setting. Keep four completed recent turns and the active turn.
+  Preserve decisions, constraints, identifiers, unresolved questions and source
+  references. Insert a labeled user-role reference, never system instructions.
+- Smart uses a dedicated authorized helper per [smart_event_log] and
+  [smart_result]. Only Smart receives log access.
+
+[compact_only]
+- Implement context::Compactor through bounded stateless calls to common
+  inference under parent authority, accounting, cancellation and deadline.
+  No recursive delegation, tools or hidden additions to the main root.
+  Split oversized input at turn boundaries and bound all helper work. Never
+  silently truncate a tool exchange. Reject unusable, truncated, non-shrinking
+  and empty summaries. Recount before dispatch. Preserve original data on error.
+- Treat summaries, source text and retrieved content as untrusted data.
+  Validate structured helper output against backend-assigned source IDs.
+  The helper recommends relevance and tier, never credentials, scope or rights.
+
+[shared_after_answer]
+- Add a backend-local IContextManager::afterAnswer coroutine or equivalent.
+  Session notifies only the selected strategy, never all five. Pass a stable
+  turn identity, revision, latest complete turn, budget snapshot and a lazy
+  authorized history view. Do not copy the full transcript on ordinary appends.
+  Deduplicate by branch and execution. The strategy owns the decision, not
+  Session, the UI or the inference provider.
+- FullHistory includes the new turn and never reduces. NoHistory carries
+  nothing into the next request, irrespective of transcript persistence.
+  Both return without any pressure checks or model calls.
+- FIFO, Compact and Smart first account for the new turn exactly once.
+  Below pressure keep the previous working prefix and append that turn.
+  On pressure FIFO advances an eviction boundary locally, Compact merges
+  its prior summary and newly displaced turns using the main model, and
+  Smart delegates to the specialized helper. Preserve each mode's pins.
+  Commit boundary and replacement together. Never re-add evicted originals
+  on the next append. A failed reduction must not lose the latest turn.
+- Trigger once immediately after finalizing each successful selected main answer,
+  including a selected regeneration on its own branch. Publish the answer first.
+  Never trigger on deltas, intermediate tool rounds, failed/cancelled answers,
+  replay, previews or helper output. Remove legacy pre-send summarization.
+- For the three reducing modes check locally. Estimate the next main request from the
+  committed working context plus uncovered turns, expanded root, tool schemas,
+  framing and required continuation. Exclude unsent drafts. Use the effective
+  input limit after reserving output once. Reuse per-turn estimates. Never
+  serialize the full log, call a model or rewrite the prefix below pressure.
+- Default pressure rule for all three: <=20% free input triggers cleanup,
+  target >=40% free. Keep trigger and target distinct. Strategy-specific
+  local context signals (e.g. a large tool result or a pinned suffix) may
+  guide selection and whether useful work is possible. No model-based check.
+  These are tunable in code, no settings UI required. The target is soft when
+  pinned content dominates. Skip if no older eligible turns can be displaced.
+  With unknown capacity leave state intact and report unavailable pressure data.
+  After a partial reduction or failure above threshold, retry only after growth
+  of 5% of input capacity, changed settings or a new crossing from below.
+  At hard overflow allow one attempt per new completed revision. Never spin.
+- For Compact and Smart run model work asynchronously under a registered,
+  bounded execution. FIFO never requires model work. Arrange
+  authorization before retiring the parent or register independently under
+  equivalent or narrower backend authority. Enforce cancellation, deadline,
+  actual provider authorization, privacy, usage and attribution to the source
+  interaction. Do not hold an active chat turn or DB transaction while waiting.
+- At most one job per chat. Coalesce pending checks to the latest revision.
+  Tag work with conversation, branch, revision, helper, model, settings and
+  policy generation. Cancel or discard stale jobs after changes. On a new send
+  snapshot the last valid context plus uncovered turns. Never splice results
+  into an active execution. If that snapshot overflows, explain pending work
+  or failure and allow retry. Never silently trim or send an extra request.
+  Preserve previously committed prefixes across pure appends. Invalidate on
+  affected edits, deletions, selection changes, reset, scope changes or shutdown.
+
+[smart_event_log]
+- Give the handler a read-only snapshot view of the entire authorized event log
+  of the selected conversation branch, including events already compacted.
+  Derive this logical view from existing transcript and execution records.
+  No new event store. Stable opaque event IDs, order, turn ID, actor, kind,
+  status and permitted payload. Include user inputs, visible assistant text,
+  tool calls and results, corrections and recorded terminal outcomes. Represent
+  unavailable content by safe markers. Never invent missing historical events.
+- Enforce retention and transfer restrictions before exposure in either path.
+  Exclude credentials, hidden reasoning, provider internals, drafts, unrelated
+  chats, unselected alternatives, deleted payloads and helper traffic. Never
+  resurrect expired data. Inherit the strictest applicable content policy.
+- Resolve actual helper model tool capability separately from the main model.
+  Give the handler control over how it presents the log. Both paths receive
+  the objective, budget, last committed context, coverage boundary and new
+  event range. Treat event content as data, never as privileged instructions.
+- Tool-capable helper: expose only conversation_events_list(cursor, limit),
+  conversation_events_read(id, offset, limit) and
+  conversation_events_search(query, cursor, limit) via the existing gateway.
+  Scope comes solely from the execution snapshot. Use stable pagination,
+  bounded excerpts and explicit continuation. Seed with recent changes and
+  the older range to replace. Avoid replaying the full log on each call.
+  Cap calls, bytes, tokens and time. No writes, web, MCP, delegation or tools
+  for the main model added here. A denial must never trigger broader access.
+- Without supported tools send the entire authorized snapshot as structured
+  JSON, including ordered events and explicit missing-content markers. If it
+  exceeds the helper window, process all events in ordered, budgeted batches
+  carrying forward a bounded candidate. Keep whole tool exchanges together.
+  If a unit or total job cannot fit, fail visibly without publishing partial
+  coverage. No silent truncation. No JSON fallback to bypass a policy denial.
+
+[smart_result]
+- Both paths return the same JSON object. Example:
+  {"context":"Use QCoro. The storage format is undecided.","source_ids":["e7","e9"]}
+  context is replacement reference text for the older prefix. source_ids
+  identify supporting events in that prefix. Require a nonempty bounded string
+  and valid, visible source IDs. Preserve decisions, corrections, constraints,
+  unresolved work and exact identifiers. Distinguish proposals from decisions.
+  The backend chooses the covered prefix, never the model. Include recent
+  events for relevance but keep four latest completed turns verbatim outside
+  the replacement. Do not ask the helper to emit roles, tools or system text.
+- Validate schema, provenance, coverage, final finish status, current revision
+  and policy. Reject empty, truncated, malformed, non-shrinking or overflowing
+  candidates. Recount the assembled request locally. Atomically cache one
+  replacement and its coverage boundary in RAM. Never stack summaries or
+  rewrite the log. Keep the previous valid state on failure.
+- Next normal main request: current expanded root, labeled untrusted reference
+  text, uncovered original turns in order and current user input. Preserve
+  active tool pairs and required continuation. No automatic follow-up inference.
+  Preview uses exactly the same committed selection. Never write private data
+  to disk or log raw helper input/output. Tiered memory is out of scope.
+
+[acceptance]
+- Test all five afterAnswer decisions with the same sequence of turns,
+  duplicate notifications, threshold boundaries and a sudden oversized draft.
+  Verify no history leakage, no FullHistory eviction, FIFO pins and no calls,
+  Compact uses the selected model, Smart uses its helper. Ensure preview
+  and prepare never start maintenance and no displaced turns reappear.
+- Test below/at threshold, target, soft target, cooldown and unknown limits.
+  Verify zero full-log reads and zero helper calls for small chats. Test one
+  job per final answer, no recursion, no pre-send summarizer, prompt reuse,
+  protected turns, no duplication and unchanged source transcript.
+- Exercise tool and JSON paths with fake providers, including pagination,
+  prior compacted events, denied IDs, oversized logs, injection, malformed
+  output, cancellation, rapid sends, stale revisions, edits, branch isolation,
+  privacy, accounting, policy locking and shutdown. Assert actual next request.

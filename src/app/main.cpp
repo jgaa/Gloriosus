@@ -1,4 +1,12 @@
+#include "proxymodel.h"
+#include "searchmodel.h"
+#include "voicemodel.h"
+#include "translatemodel.h"
+#include "translation/service.h"
+#include "tools/search_sources.h"
 #include "approvalmodel.h"
+#include "assistantmodel.h"
+#include "assistant/service.h"
 #include "chatmodel.h"
 #include "conversation/conversation_service.h"
 #include "execution/execution_registry.h"
@@ -20,6 +28,7 @@
 #include <QFile>
 #include <QFontInfo>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QQmlApplicationEngine>
 #include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
@@ -94,6 +103,40 @@ int fail(const QString &message)
 {
     std::cerr << "gloriosus: " << message.toStdString() << '\n';
     return 2;
+}
+
+QString securityImpact(quint32 effects)
+{
+    using gloriosus::ToolEffect;
+    constexpr auto medium_effects = static_cast<quint32>(ToolEffect::RestrictedComputation)
+        | static_cast<quint32>(ToolEffect::ReadMemory);
+    if (effects == 0)
+        return QCoreApplication::translate("BuiltInTools", "Low");
+    if ((effects & ~medium_effects) == 0)
+        return QCoreApplication::translate("BuiltInTools", "Medium");
+    return QCoreApplication::translate("BuiltInTools", "High");
+}
+
+QString markdownCell(QString text)
+{
+    return text.simplified().replace(u'\\', QStringLiteral("\\\\")).replace(u'|', QStringLiteral("\\|"));
+}
+
+QString builtInToolsMarkdown(const gloriosus::tools::Gateway &tools)
+{
+    QString markdown = QCoreApplication::translate("BuiltInTools", "Which tools a chat can use depends on your settings and the chat’s permissions.");
+    markdown += QStringLiteral("\n\n| %1 | %2 | %3 |\n| --- | --- | --- |\n")
+        .arg(markdownCell(QCoreApplication::translate("BuiltInTools", "Tool name")),
+             markdownCell(QCoreApplication::translate("BuiltInTools", "Security impact")),
+             markdownCell(QCoreApplication::translate("BuiltInTools", "What it does")));
+
+    for (const auto &tool : tools.builtInTools()) {
+        const auto &description = tool.user_description.isEmpty() ? tool.description : tool.user_description;
+        markdown += QStringLiteral("| `%1` | %2 | %3 |\n")
+            .arg(markdownCell(tool.id.name_space + u'/' + tool.id.name),
+                 markdownCell(securityImpact(tool.effects)), markdownCell(description));
+    }
+    return markdown;
 }
 
 } // namespace
@@ -173,6 +216,7 @@ int main(int argc, char **argv)
     QGuiApplication app(qt_argc, qt_argv);
     app.setApplicationDisplayName("Gloriosus");
     app.setDesktopFileName("eu.lastviking.Gloriosus");
+    app.setWindowIcon(QIcon(QStringLiteral(":/icons/eu.lastviking.Gloriosus.png")));
     QQuickStyle::setStyle("Fusion");
 
     const QString config = isolated ? root.filePath("config")
@@ -221,7 +265,8 @@ int main(int argc, char **argv)
         if (path.trimmed().isEmpty())
             path = "run.log";
         const QString destination = QDir(logs).absoluteFilePath(path);
-        output.open(QFile::encodeName(destination).constData(), std::ios::app);
+        const bool truncate = settings.value("logging/truncateFile", true).toBool();
+        output.open(QFile::encodeName(destination).constData(), truncate ? std::ios::trunc : std::ios::app);
         if (!output)
             return fail("Cannot open log file " + destination);
         const auto threshold = level_override.value_or(
@@ -253,17 +298,38 @@ int main(int argc, char **argv)
         .file_handler = file_handler,
         .private_file = [&settings] { return settings.value("inference/logPrivateDataToFile", false).toBool(); }
     };
-    gloriosus::tools::Approvals approvals{events, database_path};
+    const gloriosus::tools::CallLog tool_log{
+        .viewer = session_handler.get(),
+        .file = file_handler,
+        .enabled = [&settings] { return settings.value("logging/logToolDetails", false).toBool(); },
+        .private_file = session_log.private_file
+    };
+    gloriosus::tools::Approvals approvals{events, database_path, [&settings] {
+        using gloriosus::tools::Approvals;
+        bool valid = false;
+        const auto seconds = settings.value("notifications/toolApprovalTimeoutSeconds",
+            qlonglong(Approvals::default_timeout.count())).toLongLong(&valid);
+        return valid ? std::chrono::seconds{seconds} : Approvals::default_timeout;
+    }, tool_log};
     const auto web_enabled = [&settings] { return settings.value("tools/webEnabled", false).toBool(); };
-    gloriosus::tools::Gateway tools{executions, approvals, session_log};
+    gloriosus::tools::ProxySettings proxy_settings{QDir(config).filePath("network-proxy.ini")};
+    gloriosus::ProxyModel proxy_model{proxy_settings};
+    gloriosus::tools::SearchSources search_sources{QDir(config).filePath("web-search.ini"),
+        QDir(config).filePath("web-search-credentials.ini")};
+    gloriosus::SearchModel search_model{search_sources, proxy_settings};
+    gloriosus::tools::Gateway tools{executions, approvals, tool_log};
     tools.addProvider(QStringLiteral("native.math"), gloriosus::tools::calculator());
     tools.addProvider(QStringLiteral("native.time"), gloriosus::tools::timeTools(executions));
-    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::controlledWeb({}, web_enabled));
+    tools.addProvider(QStringLiteral("native.web"), gloriosus::tools::searchWeb(search_sources, proxy_settings, approvals, executions, web_enabled, database_path));
 #ifdef Q_OS_LINUX
     const auto worker_path = QDir(QCoreApplication::applicationDirPath()).filePath("gloriosus-luau-worker");
-    const auto worker_verified = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
-    if (worker_verified)
-        tools.addProvider(QStringLiteral("native.compute"), gloriosus::tools::restrictedLuau(worker_path, true));
+    const auto luau_available = QCoro::waitFor(gloriosus::tools::verifyLuauWorker(worker_path));
+    if (luau_available) {
+        const auto luau_enabled = [&settings] { return settings.value("tools/luauEnabled", true).toBool(); };
+        tools.addProvider(QStringLiteral("native.compute"), gloriosus::tools::restrictedLuau(worker_path, true, luau_enabled));
+    }
+#else
+    constexpr bool luau_available = false;
 #endif
 
     const auto mcp = gloriosus::mcp::make_service(database_path, events, tools);
@@ -277,7 +343,7 @@ int main(int argc, char **argv)
     const auto inference = gloriosus::inference::make_service(database_path, executions, accounting, session_log,
         [&tools](auto execution, auto invocation, const auto &definitions) {
             return tools.matches(execution, invocation, definitions);
-        });
+        }, model_service.get());
     const auto profile_timeouts = [&settings] {
         using namespace gloriosus;
         const auto read_timeout = [&settings](const char *key, std::chrono::seconds fallback,
@@ -296,19 +362,25 @@ int main(int argc, char **argv)
         return RootTemplate{static_cast<PromptMode>(settings.value("prompts/rootMode", 0).toInt()),
                             settings.value("prompts/rootTemplate").toString()};
     };
+    const auto assistants = gloriosus::assistant::make_service(database_path, events, model_service.get(), profile_prompt, inference.get());
     const auto conversations = gloriosus::chat::make_service(*inference, executions, events,
-        profile_timeouts, session_log, database_path, profile_prompt, model_service.get(), &tools, web_enabled, mcp.get());
+        profile_timeouts, session_log, database_path, profile_prompt, model_service.get(), &tools, web_enabled, mcp.get(), assistants.get());
     try {
         QCoro::waitFor(conversations->restore());
     } catch (const std::exception &exception) {
         LFLOG_ERROR << "Cannot restore conversation history: " << exception.what();
         return fail("Cannot restore conversation history. See the log for details.");
     }
-    gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get()};
+    gloriosus::ChatModel chat_model{*conversations, *model_service, events, conversations.get(), &settings};
+    gloriosus::ChatModel workflow_model{*conversations, *model_service, events, conversations.get(), &settings, true};
+    gloriosus::AssistantModel assistant_model{*assistants, events};
     gloriosus::ApprovalModel approval_model{approvals, events};
     gloriosus::McpModel mcp_model{*mcp, events};
     gloriosus::ModelCatalog model_catalog{*model_service, events};
+    const auto translation = gloriosus::translation::make_service(*inference, *model_service, executions, profile_timeouts);
+    gloriosus::TranslateModel translate_model{*translation, events, settings};
 
+    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper")};
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
         {"factoryRootPrompt", gloriosus::factory_root_prompt},
@@ -317,8 +389,16 @@ int main(int argc, char **argv)
         {"logModel", QVariant::fromValue(&log_model)},
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
         {"mcpModel", QVariant::fromValue(&mcp_model)},
+        {"proxyModel", QVariant::fromValue(&proxy_model)},
+        {"searchModel", QVariant::fromValue(&search_model)},
+        {"voiceModel", QVariant::fromValue(&voice_model)},
+        {"translateModel", QVariant::fromValue(&translate_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
+        {"workflowModel", QVariant::fromValue(&workflow_model)},
+        {"assistantModel", QVariant::fromValue(&assistant_model)},
         {"approvalModel", QVariant::fromValue(&approval_model)},
+        {"builtInToolsMarkdown", builtInToolsMarkdown(tools)},
+        {"luauAvailable", luau_available},
         {"defaultInternalLevel", default_internal_level},
         {"qtVersion", QString::fromLatin1(qVersion())}
     });
@@ -327,9 +407,17 @@ int main(int argc, char **argv)
     if (loaded)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    QCoro::waitFor(translate_model.shutdown());
+    QCoro::waitFor(voice_model.shutdown());
+    QCoro::waitFor(search_model.shutdown());
+    QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());
     QCoro::waitFor(approval_model.shutdown());
     QCoro::waitFor(chat_model.shutdown());
+    QCoro::waitFor(workflow_model.shutdown());
+    QCoro::waitFor(assistant_model.shutdown());
     QCoro::waitFor(conversations->shutdown());
+    model_catalog.stop();
+    QCoro::waitFor(model_service->shutdownLocalModels());
     return exit_code;
 }

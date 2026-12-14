@@ -5,6 +5,7 @@
 [principles]
 MUST distinguish model capabilities, native model conventions and effective provider output representation.
 MUST identify deployment by provider instance ID + native model ID; aliases are not globally unique.
+MUST give embedded models registry-assigned native IDs under the profile’s built-in provider. Preserve IDs when files move.
 MUST use one common inference service for chat and helper calls; no model-family branches in UI or agent loop.
 MUST prefer provider-normalized structured events over parsing model-native text.
 MUST distinguish Unknown, Unsupported and Supported capabilities; a name guess is not proof of support.
@@ -19,6 +20,8 @@ MUST verify API behavior for single-model and router deployments against support
 MUST tolerate absent endpoints, missing fields, unsupported versions and malformed metadata; preserve manual configuration.
 MUST use async QCoro for network discovery, with cancellation, deadlines and bounded response sizes; no blocking UI.
 MUST not load/switch an unloaded model solely to classify it automatically; use available metadata or fallback.
+MUST treat the llama.cpp training context as metadata and prefer its effective per-slot context from the model list or /props. Enrich only llama.cpp listings, request router properties only for explicitly loaded models with autoload disabled, and match the exact returned model alias before applying metadata. Missing optional properties leave listing metadata usable.
+SHOULD interpret explicit capability fields or advertised parameters where supported. Metadata can establish tool calling compatibility, while tool availability and approval remain governed by the existing execution policy.
 SHOULD resolve cheaply at discovery/first use; cache by deployment identity and invalidate on configuration or observed model/template changes.
 MUST not send chat content or private data in discovery; obey existing transport/privacy policy.
 

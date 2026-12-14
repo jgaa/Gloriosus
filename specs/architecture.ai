@@ -9,7 +9,7 @@
 MUST security > privacy > convenience.
 MUST keep Qt Quick UI responsive; native C++20/QCoro.
 MUST prefer simple readable code and minimal dependencies.
-MUST implement only needed components; no placeholder framework or empty class hierarchy.
+MUST implement only needed components; no placeholder framework or empty class hierarchy. The minimal document-result pass-through contract in web-search.ai is an explicit incremental deliverable.
 MUST preserve existing build, profile, logging and test conventions.
 MUST support offline operation; no telemetry.
 
@@ -65,7 +65,7 @@ DEFER event sourcing, replay logs, revision synchronization and reconnect protoc
 MUST follow model-profiles.ai for runtime model classification, effective provider output conventions, per-chat and per-invocation overrides, and incremental provider support.
 MUST own native inference and content representation; isolate wire formats in adapters.
 MUST model identity = provider instance ID + provider-specific model ID.
-MUST allow multiple configured instances of same protocol.
+MUST allow multiple configured instances of external provider protocols, including external llama-server.
 MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
 MUST first implementation type General OpenAI with stable openai-compatible key; allow multiple named instances with distinct IDs, endpoints and credentials.
 MUST Models settings list only saved provider instances. + Add provider offers supported types.
@@ -86,7 +86,10 @@ MUST protect model identity, messages, tools, credentials, destination and strea
 SHOULD reuse shared native protocol/HTTP/SSE code; specialize in C++ only for real behavioral differences.
 DEFER scripting, transformation DSL, external provider profiles, generic REST protocol engine and plugin ABI.
 MUST credentials write-only through configuration API; no plaintext in queries/events.
-FUTURE embedded llama.cpp is another provider adapter, potentially implemented in a dedicated library; no stable plugin ABI or general plugin framework required now.
+MUST provision exactly one built-in embedded llama.cpp LocalLibrary provider per supporting profile, with a persistent provider ID. It may be disabled or have an empty library. It is absent from Add Provider.
+MUST persist local model and directory registrations independently of discovery snapshots. Assign each model a stable provider-scoped ID independent of paths and residency.
+MUST register existing files, discovered directory models and completed managed downloads through a common backend library. Keep model file references in trusted profile storage. Never alter externally owned files.
+MUST invoke llama.cpp server_routes in memory through IModelProvider and keep upstream types private. Use the shared GGML runtime with Whisper. No general plugin ABI.
 MUST separate modality, operation, feature, protocol and deployment.
 MUST describe supported operations with input/output modalities, combinations, features, constraints and typed parameters.
 MUST capabilities reflect actual deployment; unknown != supported.
@@ -97,9 +100,8 @@ PHASE1 adapters: Generic OpenAI Chat Completions including llama.cpp; Anthropic 
 MUST generic adapter support configurable single-model and multi-model endpoints, discovery and explicit model selection per request.
 MUST support llama-server router mode; distinguish available/loaded models when exposed.
 MUST isolate llama-specific extensions from generic protocol handling.
-SHOULD initially use external user-configured llama-server; managed local server later in phase 1.
-MUST leave GPU resource scheduling to llama-server; no independent scheduler.
-MAY add model leases when managed lifecycle requires them.
+MUST leave external server scheduling to llama-server. The built-in provider manages independent residency groups and delegate per-model slot scheduling to upstream.
+MUST pin embedded models per inference invocation. Release before tools or helpers. Discover GGUF metadata without inference.
 DEFER other providers, automatic node scheduling, model repository browsing/downloads.
 
 [execution_registry]
@@ -122,6 +124,7 @@ MUST inference async, with typed streaming events as applicable: text/reasoning 
 MUST validate complete tool calls before execution; bounded buffering and cancellation.
 MUST keep inference layer independent of conversation, frontend and actual tool execution.
 MUST use one backend-local inference service for chat and non-chat model calls; resolve explicit model, defaults, policy, cancellation and accounting before dispatch.
+MUST log inference dispatch, completion and cancellation at Info and failures at Warning or Error. Log eligible text and reasoning as received at Trace only to sinks with the corresponding private-data opt-in.
 MUST distinguish invocation ID from execution ID; normalize finish reasons and preserve native reason; never execute partial tool calls.
 MUST scope opaque provider state to originating provider instance/model/session, enforce privacy and preserve required active continuation; never replay to another model automatically.
 MUST use backpressured event sink; no events after invocation completion. Statistics snapshots merge, not sum.
@@ -136,6 +139,10 @@ MUST no cloud fallback for private transcription.
 MUST pin compatible dependencies; keep GGML internals private; avoid loading incompatible GGML versions into process.
 MUST support dictation and audio/video file transcription; dictation editable before submission.
 SHOULD use Qt Multimedia for capture/playback and bounded buffers.
+MUST initial chat dictation use a reusable, bounded, in-memory Qt Multimedia microphone recorder with device selection, pause, level and duration. Insert completed text into the editable draft.
+MUST Voice preferences default transcription on, offer small/medium/large-v3 multilingual Whisper models, select an input device, enable a shortlist of Whisper languages including Auto, and accept one known word or phrase per line as local recognition hints.
+MUST download model weights only on explicit action, report progress, support partial resumption where available, and verify pinned SHA-256 and size before installation and use. Never transmit recordings, hints or transcripts to the model host.
+DEFER the Transcript screen and audio/video file ingestion to the follow-up after chat dictation.
 MUST keep media adaptation separate from orchestration and transport.
 SHOULD use FFmpeg on demand for extraction, resampling, codec/container changes, low-resolution/low-FPS video, frame extraction and segmentation.
 MUST respect target model media constraints; preserve source/derived relationships and timestamps.
@@ -143,22 +150,41 @@ MUST surface lossy modality substitutions; do not silently pretend extracted fra
 MUST apply original privacy policy to derived data and subprocess outputs.
 DEFER general native plugin infrastructure.
 
+[translation]
+MUST Translate use a single NoHistory generation on the configured private model, with source content as user data and no chat, tools, continuation, or assistant settings.
+MUST keep translation text, results and clipboard images in session memory. Persist only translation preferences and explicitly opted-in diagnostic logs. Use the existing dictation, inference and attachment validation boundaries.
+MUST bind selected files and clipboard images to the intended destination. Clipboard images are bounded PNG data held in RAM and cannot be serialized as conversation attachments.
+
+[workflows]
+MUST list saved and private workflows separately from chats. Reuse the chat composer, assistant selection, tool gateway, approvals, and run transcript.
+MUST use only the expanded assistant prompt, literal reusable instructions, and the current input when starting a run. Keep tool exchanges and compatible provider continuation within that run. Never include earlier runs or compact or recall their content.
+MUST store saved workflow settings and run history under the ordinary conversation storage and retention rules. Keep private workflows in RAM. Clearing run history preserves the workflow, its settings, and reusable instructions.
+
 [session_chat]
 MUST the backend conversation service own transcript edits and one active turn per chat; different chats can stream independently.
 MUST submit return an accepted execution ID and register a chat execution using the conversation storage policy for the chosen model through the backend execution registry. Use the authorized tool gateway for models with supported tool calling on configured private inference servers.
 MUST chats use only enabled configured private providers. Storage policy does not grant external transfer.
+MUST every chat reference a valid assistant; bootstrap default before frontend readiness; follow assistants.ai.
 MUST ordinary chats persist settings and history via the profile SQLite storage worker. Restore the conversation index on startup and load transcripts on demand.
 MUST private (MemoryOnly) and Temporary chats and their metadata stay in RAM and expire with the backend session. Their storage mode is fixed on creation. The separate private diagnostic file opt-in still applies.
 MUST checkpoint the user prompt before persistent inference and save terminal outcome, answer and readable reasoning together. Recover a pending turn from a prior session as interrupted without rerunning inference.
 MUST deletion remove a chat and its transcript, resolve active work first and leave historical accounting independent.
 MUST use per-profile HTTP inactivity and optional overall answer timeouts, overridable per chat. Session chat defaults to 300 seconds of HTTP inactivity and no overall answer deadline.
 MUST apply timing settings to newly registered executions; an enabled overall deadline is independent of HTTP inactivity.
-MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. A per-chat context budget estimates text tokens, reserves output, preserves the root and newest prompt, and removes oldest completed pairs first.
+MUST send the user-owned expanded root prompt as a system message when nonempty; follow prompts.ai. The chat composer estimates the full next request locally and reports overflow instead of silently removing history. Use backend-local IContextManager per context-management.ai for explicit history selection, compaction and scoped recall. Preserve the transcript. Notify only the selected context manager after a final answer. It decides whether to retain, omit or reduce history per context-management.ai. Resolve the assistant context default or chat override at the first accepted prompt and persist the effective policy with that prompt. See chat-input.ai for the brain menu.
 MUST log chat completion summaries with available provider usage and cost at Debug in the in-app log. Outbound JSON and incoming reasoning may enter that log only at Trace with explicit private-data opt-in.
 MAY write the same diagnostic data to the configured log file only with a separate, disabled-by-default profile opt-in for private file logging. Explain clearly that the file retains private chat data after the setting is disabled. Observe the file log level. Never include credentials or transport headers in these diagnostics.
 MUST accumulate readable reasoning separately from the answer. Preserve partial output and terminal status on failure or cancellation.
+MUST run bounded context maintenance as separate owned execution work. Scope Smart event tools to that execution, suppress raw maintenance diagnostics, and cancel and join pending maintenance on chat removal and shutdown.
 MUST build subsequent history from completed turns with complete correlated tool exchanges. Retain compatible provider continuation only within the active execution as required by tools.ai. Never replay readable reasoning across turns, partial replies or incomplete calls after restart.
 MUST bound session chat state, batch transcript updates, and cancel and join active chat work on application shutdown.
+MUST follow chat-input.ai for per-chat controls, answer alternatives, branching, deletion, usage and Notes. Associate auxiliary model calls with their interaction and keep accounting independent of answer edits. A branch copies history without charging copied invocations to its conversation totals.
+
+[assistants]
+MUST follow assistants.ai for assistant/personality service, persistence, startup default, mandatory chat association, bounded non-chat invocation, prompt composition and desktop UI.
+MUST separate reusable definitions, conversation history and execution snapshots; live references affect subsequent turns only.
+MUST use namespace gloriosus::assistant for assistant-specific shared types and interfaces; preserve existing common runtime and policy.
+MUST personality and assistant configuration never confer authority.
 
 [agent_runtime]
 MUST separate conversation (history) from execution (finite task, independent lifetime).
@@ -168,6 +194,7 @@ MUST coroutine loop: build context -> authorize actual inference payload -> infe
 MUST bound execution steps, tokens, time, tool calls and resources.
 MUST use normalized model results; no provider-specific control flow in agent loop.
 MUST treat tool outputs and model requests as untrusted.
+MUST follow network-proxy.ai for controlled proxy routing and web-search.ai for search/fetch, inbound validation and document-result handling.
 MUST follow tools.ai for canonical namespaced tool identity, common gateway, native and network tools, MCP transports, approval and agent loop integration.
 MUST follow prompts.ai for user-owned root templates, inheritance, authorized macro expansion and execution snapshots.
 PHASE1 native and MCP tools with explicit policy and approval enforcement.
@@ -178,6 +205,7 @@ MUST enforce deterministic authorization at actual inference, tool, storage and 
 MUST validate external data structurally, even for models configured as trusted; trust flags do not grant authority.
 MUST execution context identify the registry execution and optionally narrow cancellation and deadline; policy and budgets live in the registry.
 MUST child execution authority <= parent authority.
+MUST provider setup default an unset deployment from the entered endpoint. Classify literal IP addresses directly and resolve hostnames asynchronously with a bounded wait. Use Private server for loopback or private-use addresses, Cloud server for public Internet addresses, and External server for other, unresolved or mixed-scope results. Preserve manually selected and saved settings. Persist the concrete deployment when the user saves the provider.
 MUST authorize ordinary inference to enabled providers explicitly configured as private server infrastructure, including localhost and LAN. This requires neither provider credentials nor an extra execution endpoint grant.
 MUST deny external inference without an exact HTTPS inference URL authorized by trusted backend execution policy. The destination grant is independent of the execution's storage policy.
 MUST reload and revalidate the selected model and provider deployment, endpoint and path for every dispatch. An external destination grant is scoped to the authorized URL and does not transfer to a changed URL.
@@ -202,7 +230,7 @@ MUST embed ordered forward migrations in the binary; keep released migrations an
 MUST serialize migration with a write transaction and commit schema and version changes together; reject unsupported or malformed versions without reset.
 MUST asset IDs not backend-local file paths at service boundary; use bounded access/streaming.
 MUST support persistent, temporary and memory-only policies as implemented.
-MUST memory-only data stay out of persistent databases, caches, logs and temp files. The explicit private file logging opt-in is the sole exception for chat diagnostics.
+MUST memory-only data stay out of persistent databases, caches, logs and temp files. The explicit private file logging opt-in is the sole exception for eligible inference diagnostics.
 MUST account for subprocesses, swap, crash dumps; document actual guarantees.
 DEFER distributed filesystem, event store, vector DB, deduplication subsystem.
 MUST follow database.ai for provider/model configuration and inference statistics.
@@ -222,12 +250,16 @@ v 2. Provider configuration, model registry, manual overrides and optional disco
 v 3. Backend-local execution registry, common inference service, Generic OpenAI-compatible multi-model llama-server inference and statistics collection/persistence. Backend supports both JSON and SSE Chat Completions.
 v 4. In-memory streaming chat, reasoning display, cancellation.
 v 5. SQLite conversation history, temporary/private conversations.
-6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
-7. Simple helper model assignments and structured inference.
+v 6. MCP, agent loop and approvals: common tool contracts/gateway and prompts; safe internal tools including restricted Luau; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP last. Follow tools.ai and prompts.ai.
+7. Assistants and personalities; mandatory chat association and bounded helper invocation (assistants.ai).
 8. Local Whisper dictation and timestamped transcription.
 9. Anthropic Messages and OpenAI Responses adapters.
-10. Image/audio/attachment input and necessary media adaptation.
-11. Managed llama-server lifecycle.
+10. Image, audio and attachment inputs and media adaptation.
+11. Embedded llama.cpp provider, offline inspection and concurrent residency groups. Follow local-llama.ai.
+
+Further: To be decided
+
+
 MUST security/privacy, validation and applicable tests accompany every milestone.
 SHOULD adapt sequence to concrete dependencies; no speculative implementation.
 MUST obey agents.md build and test-entry-point maintenance requirements.
@@ -235,10 +267,15 @@ MUST obey agents.md build and test-entry-point maintenance requirements.
 [source_layout]
 MUST keep the desktop application, QML, and its CMake target in src/app.
 MUST place shared headers in include/gloriosus and implementation headers beside their sources.
-MUST namespace gloriosus; one interface per header; scope interface-specific enums locally; common enums in gloriosus.h.
+MUST namespace gloriosus (assistant-specific contracts in gloriosus::assistant); one interface per header; scope interface-specific enums locally; common enums in gloriosus.h.
 MUST document public contracts with Doxygen comments.
 SHOULD introduce libraries incrementally in separate src subdirectories with module-local CMake targets.
 SHOULD backend subcomponents as needed: conversation, agent, inference, media, security, storage, tools.
 SHOULD inference adapters separate: openai, anthropic, openai-compatible, whisper.
 MUST not generate empty scaffolding.
 MUST update both architecture documents when architectural decisions change.
+
+[external_content_retention]
+MUST keep content retention (PersistentAllowed, SessionOnly, ExecutionOnly), provenance, security classification and execution storage independent. Effective retention is the intersection of content restrictions and execution storage permissions. SessionOnly expires with the applicable backend session; ExecutionOnly expires when the originating execution terminates, including failure and cancellation.
+MUST enforce centrally at every persistence boundary, including transcripts, checkpoints, exports, caches, summaries, assets, documents, workflow output, temporary files and logs. Private-data logging cannot override provider limits. Keep diagnostics and approval records free of restricted payloads.
+MUST propagate the strictest source retention through application-controlled transformations, in-flight inference and tool rounds. Follow tools.ai for retention of completed model answer text in chat. Preserve provider provenance independently. Fetching a URL independently grants no rights over the original search result. Do not claim secure erasure of RAM, swap or crash dumps.

@@ -24,7 +24,9 @@ public:
     QString error() const { return error_; }
 
     Q_INVOKABLE QString nextChat();
+    Q_INVOKABLE void presented(int sequence) const;
     Q_INVOKABLE void resolve(const QString &id, int decision, int scope);
+    Q_INVOKABLE void resolveContent(const QString &id, int decision);
     Q_INVOKABLE void resetGrants();
 
 signals:

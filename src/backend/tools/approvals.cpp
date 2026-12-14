@@ -3,6 +3,7 @@
 #include "../storage/database_task.h"
 
 #include <gloriosus/ieventsource.h>
+#include <gloriosus/logging.h>
 
 #include <QCryptographicHash>
 #include <QJsonArray>
@@ -27,6 +28,11 @@ QString digest(const QString &salt, const ToolApproval &approval, const QJsonObj
         qint64(approval.effects), int(decision), int(scope)};
     if (decision == ApprovalDecision::Chat)
         fields.append(approval.conversation->value.toString(QUuid::WithoutBraces));
+    if (!approval.route_binding.isEmpty()) {
+        // Routed web calls can only use exact grants. Give any tool-wide lookup
+        // a distinct digest which cannot be issued by resolve().
+        fields.append(approval.route_binding);
+    }
     if (scope == ApprovalScope::Specific) {
         fields.append(approval.destination);
         const auto request = approval.payload_disclosure.isEmpty()
@@ -45,6 +51,14 @@ bool found_epoch(Database &db, qint64 epoch)
 
 } // namespace
 
+std::chrono::steady_clock::time_point Approvals::expiry(const ExecutionContext &context) const
+{
+    const auto configured = timeout_ ? timeout_() : default_timeout;
+    const auto timeout = configured >= 1s && configured <= max_timeout ? configured : default_timeout;
+    const auto expires = std::chrono::steady_clock::now() + timeout;
+    return std::min(context.deadline.value_or(expires), expires);
+}
+
 bool Approvals::Request::active() const
 {
     return !context.cancellation.stop_requested() && std::chrono::steady_clock::now() < expires;
@@ -53,13 +67,15 @@ bool Approvals::Request::active() const
 QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, QJsonObject schema,
                                                          ExecutionContext context)
 {
-    if (pending_.size() >= 32 || context.id != approval.execution || resetting_)
+    if (pending_.size() >= 32 || context.id != approval.execution || approval.content_review || resetting_) {
+        LFLOG_TRACE << "Outbound approval could not be queued, queue full=" << (pending_.size() >= 32)
+                    << ", reset active=" << resetting_;
+        log_.approval(approval, QStringLiteral("Request unavailable"));
         co_return Authorization{};
+    }
     approval.id = QUuid::createUuid();
-    approval.can_remember = approval.conversation.has_value() && (!approval.persistent_chat || !path_.isEmpty());
-    const auto now = std::chrono::steady_clock::now();
-    const auto expires = std::min(context.deadline.value_or(now + 60s), now + 60s);
-    Request request{std::move(approval), context, expires, QTimer{}, {}};
+    approval.can_remember = !approval.one_shot_only && approval.input_retention == ContentRetention::PersistentAllowed && approval.conversation.has_value() && (!approval.persistent_chat || !path_.isEmpty());
+    Request request{std::move(approval), context, expiry(context), QTimer{}, {}};
     if (!request.active())
         co_return Authorization{};
 
@@ -88,32 +104,26 @@ QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, 
             });
             epoch = state.epoch;
             salt = std::move(state.salt);
-            if (state.matches && request.active() && generation == generation_ && !resetting_)
+            if (state.matches && request.active() && generation == generation_ && !resetting_) {
+                LFLOG_DEBUG << "Outbound approval matched a saved permission";
+                log_.approval(info, QStringLiteral("Reused saved permission"));
                 co_return Authorization{ApprovalDecision::Always, generation, epoch, {}, {}, true};
+            }
         } else {
             const auto grants = private_grants_.constFind(info.conversation->value);
             const auto specific = digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Specific);
             const auto tool = digest(salt, info, schema, ApprovalDecision::Chat, ApprovalScope::Tool);
-            if (grants != private_grants_.cend() && (grants->contains(specific) || grants->contains(tool)))
+            if (grants != private_grants_.cend() && (grants->contains(specific) || grants->contains(tool))) {
+                LFLOG_DEBUG << "Outbound approval matched an in-memory chat permission";
+                log_.approval(info, QStringLiteral("Reused in-memory chat permission"));
                 co_return Authorization{ApprovalDecision::Chat, generation, -1, {}, info.conversation, true};
+            }
         }
     }
 
     if (!request.active() || generation != generation_ || resetting_ || pending_.size() >= 32)
         co_return Authorization{};
-    request.approval.sequence = ++sequence_;
-    request.wake.setSingleShot(true);
-    request.wake.setTimerType(Qt::PreciseTimer);
-    const std::stop_callback stop{context.cancellation, [&timer = request.wake] {
-        QMetaObject::invokeMethod(&timer, [&timer] { timer.start(0ms); }, Qt::QueuedConnection);
-    }};
-    pending_.emplace(info.id, &request);
-    request.wake.start(std::max(0ms, std::chrono::ceil<std::chrono::milliseconds>(expires - std::chrono::steady_clock::now())));
-    emit events_.eventReceived({BackendEvent::ApprovalsChanged{context.id}});
-    co_await qCoro(request.wake).waitForTimeout();
-
-    pending_.erase(info.id);
-    emit events_.eventReceived({BackendEvent::ApprovalsChanged{context.id}});
+    co_await awaitDecision(request);
     if (!request.active() || !request.decision)
         co_return Authorization{};
 
@@ -135,6 +145,79 @@ QCoro::Task<Approvals::Authorization> Approvals::request(ToolApproval approval, 
         co_return Authorization{};
     co_return Authorization{decision, selected_generation, epoch, digest(salt, info, schema, decision, scope),
         decision == ApprovalDecision::Chat ? info.conversation : std::nullopt};
+}
+
+QCoro::Task<void> Approvals::awaitDecision(Request &request)
+{
+    request.approval.sequence = ++sequence_;
+    request.wake.setSingleShot(true);
+    request.wake.setTimerType(Qt::PreciseTimer);
+    const std::stop_callback stop{request.context.cancellation, [&timer = request.wake] {
+        QMetaObject::invokeMethod(&timer, [&timer] { timer.start(0ms); }, Qt::QueuedConnection);
+    }};
+    pending_.emplace(request.approval.id, &request);
+    const auto remaining = std::max(0ms,
+        std::chrono::ceil<std::chrono::milliseconds>(request.expires - std::chrono::steady_clock::now()));
+    request.wake.start(remaining);
+    LFLOG_DEBUG << "Approval #" << request.approval.sequence << " queued, kind="
+                << (request.approval.content_review ? "inbound content" : "outbound tool")
+                << ", deadline ms=" << remaining.count() << ", remembered permission available="
+                << request.approval.can_remember;
+    log_.approval(request.approval, QStringLiteral("Queued"));
+    emit events_.eventReceived({BackendEvent::ApprovalsChanged{request.context.id}});
+    co_await qCoro(request.wake).waitForTimeout();
+
+    pending_.erase(request.approval.id);
+    if (request.context.cancellation.stop_requested()) {
+        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " cancelled";
+        log_.approval(request.approval, QStringLiteral("Cancelled"));
+    } else if (!request.active()) {
+        LFLOG_WARN << "Approval #" << request.approval.sequence << " timed out";
+        log_.approval(request.approval, QStringLiteral("Timed out"));
+    } else if (request.content_decision) {
+        constexpr const char *actions[]{"abort execution", "fail tool", "remove sections", "allow exact content"};
+        const auto *action = actions[int(*request.content_decision)];
+        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action=" << action;
+        log_.approval(request.approval, QString::fromLatin1(action));
+    } else if (request.decision) {
+        constexpr const char *actions[]{"deny", "allow once", "allow in chat", "allow in profile"};
+        const auto [decision, scope] = *request.decision;
+        const auto *action = actions[int(decision)];
+        LFLOG_DEBUG << "Approval #" << request.approval.sequence << " resolved, action=" << action;
+        log_.approval(request.approval, QString::fromLatin1(action),
+            decision == ApprovalDecision::Chat || decision == ApprovalDecision::Always
+                ? (scope == ApprovalScope::Specific ? QStringLiteral("specific request") : QStringLiteral("tool"))
+                : QString());
+    }
+    emit events_.eventReceived({BackendEvent::ApprovalsChanged{request.context.id}});
+}
+
+QCoro::Task<ContentDecision> Approvals::requestContent(ToolApproval approval, ExecutionContext context)
+{
+    if (pending_.size() >= 32 || context.id != approval.execution || !approval.content_review ||
+        approval.content_review->digest.size() != 32 || !approval.conversation || resetting_) {
+        log_.approval(approval, QStringLiteral("Content review unavailable"));
+        co_return ContentDecision::FailTool;
+    }
+    approval.id = QUuid::createUuid();
+    approval.can_remember = false;
+    Request request{std::move(approval), context, expiry(context), QTimer{}, {}};
+    if (!request.active())
+        co_return ContentDecision::FailTool;
+    co_await awaitDecision(request);
+    co_return request.active() ? request.content_decision.value_or(ContentDecision::FailTool)
+                               : ContentDecision::FailTool;
+}
+
+QCoro::Task<void> Approvals::resolveContent(QUuid id, ContentDecision decision)
+{
+    const auto it = pending_.find(id);
+    if (it == pending_.end() || !it->second->approval.content_review || !it->second->active() ||
+        it->second->content_decision || decision < ContentDecision::AbortExecution ||
+        decision > ContentDecision::AllowExact)
+        co_return;
+    it->second->content_decision = decision;
+    it->second->wake.start(0ms);
 }
 
 bool Approvals::current(const Authorization &authorization) const
@@ -184,7 +267,7 @@ QCoro::Task<std::vector<ToolApproval>> Approvals::pending(ExecutionId execution)
     std::vector<ToolApproval> result;
     for (const auto &[id, request] : pending_)
         if ((execution.isValid() ? request->approval.execution == execution : request->approval.conversation.has_value()) &&
-            !request->decision && request->active())
+            !request->decision && !request->content_decision && request->active())
             result.push_back(request->approval);
     std::ranges::sort(result, std::greater{}, &ToolApproval::sequence);
     co_return result;
@@ -193,12 +276,14 @@ QCoro::Task<std::vector<ToolApproval>> Approvals::pending(ExecutionId execution)
 QCoro::Task<void> Approvals::resolve(QUuid id, ApprovalDecision decision, ApprovalScope scope)
 {
     const auto it = pending_.find(id);
-    if (it == pending_.end() || it->second->decision || !it->second->active())
+    if (it == pending_.end() || it->second->approval.content_review || it->second->decision || !it->second->active())
         co_return;
     const auto &approval = it->second->approval;
     if ((decision != ApprovalDecision::Deny && decision != ApprovalDecision::Once &&
          decision != ApprovalDecision::Chat && decision != ApprovalDecision::Always) ||
         (scope != ApprovalScope::Specific && scope != ApprovalScope::Tool) ||
+        (scope == ApprovalScope::Tool && !approval.route_binding.isEmpty() &&
+         (decision == ApprovalDecision::Chat || decision == ApprovalDecision::Always)) ||
         (decision == ApprovalDecision::Chat && !approval.can_remember) ||
         (decision == ApprovalDecision::Always && (!approval.can_remember || !approval.persistent_chat)))
         throw std::invalid_argument{"This approval choice is not available."};

@@ -5,6 +5,7 @@
 
 #include <gloriosus/logging.h>
 
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -89,19 +90,26 @@ QCoro::Task<Reply> run_worker(const QString &path, QStringList args, QByteArray 
 
 class RestrictedLuau final : public IToolProvider {
 public:
-    RestrictedLuau(QString path, bool verified) : path_{std::move(path)}, verified_{verified} {}
+    RestrictedLuau(QString path, bool verified, std::function<bool()> enabled)
+        : path_{std::move(path)}, verified_{verified}, enabled_{std::move(enabled)} {}
 
     QCoro::Task<std::vector<ToolDescriptor>> discover(ExecutionContext) override
     {
-        if (!verified_ || !QFileInfo(path_).isExecutable())
+        if (!available())
             co_return std::vector<ToolDescriptor>{};
-        co_return std::vector<ToolDescriptor>{{
+        co_return builtInTools();
+    }
+
+    std::vector<ToolDescriptor> builtInTools() const override
+    {
+        return {{
             {QStringLiteral("native.compute"), QStringLiteral("execute_luau")},
             QStringLiteral("Evaluate bounded Luau source in an isolated worker. Read JSON from input, use json_null for JSON null, and return a JSON-compatible value."),
             {{"type", "object"}, {"additionalProperties", false}, {"required", QJsonArray{"source", "input"}},
              {"properties", QJsonObject{{"source", QJsonObject{{"type", "string"}, {"maxLength", int(luau::source_bytes)},
                  {"minLength", 1}}}, {"input", QJsonObject{}}}}},
-            QStringLiteral("1"), static_cast<quint32>(ToolEffect::RestrictedComputation)
+            QStringLiteral("1"), static_cast<quint32>(ToolEffect::RestrictedComputation),
+            QCoreApplication::translate("BuiltInTools", "Runs a short Luau program to work with data. The program has limits on time and memory, and it cannot access your files or the internet.")
         }};
     }
 
@@ -111,6 +119,9 @@ public:
         const auto fail = [&invocation](Status status) -> ToolResult {
             return {{invocation.call.callId, {}, true}, status};
         };
+        if (!available())
+            co_return fail(Status::Unavailable);
+
         const auto &args = invocation.call.arguments;
         const auto source = args.value("source").toString();
         if (source.toUtf8().size() > qsizetype(luau::source_bytes))
@@ -139,8 +150,14 @@ public:
     }
 
 private:
+    bool available() const
+    {
+        return verified_ && (!enabled_ || enabled_()) && QFileInfo(path_).isExecutable();
+    }
+
     const QString path_;
     const bool verified_;
+    const std::function<bool()> enabled_;
 };
 
 } // namespace
@@ -156,9 +173,9 @@ QCoro::Task<bool> verifyLuauWorker(QString absolute_worker_path)
     co_return true;
 }
 
-std::shared_ptr<IToolProvider> restrictedLuau(QString absolute_worker_path, bool verified)
+std::shared_ptr<IToolProvider> restrictedLuau(QString absolute_worker_path, bool verified, std::function<bool()> enabled)
 {
-    return std::make_shared<RestrictedLuau>(std::move(absolute_worker_path), verified);
+    return std::make_shared<RestrictedLuau>(std::move(absolute_worker_path), verified, std::move(enabled));
 }
 
 } // namespace gloriosus::tools

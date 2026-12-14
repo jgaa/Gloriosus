@@ -15,7 +15,8 @@ public:
 
     /** @brief Preview prospective options for an existing authorized chat. */
     virtual QCoro::Task<ExpandedPrompt> preview(
-        ConversationId conversation, ConversationOptions options) = 0;
+        ConversationId conversation, ConversationOptions options,
+        std::optional<ModelId> fallback = {}) = 0;
 };
 
 } // namespace gloriosus

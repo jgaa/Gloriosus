@@ -9,17 +9,19 @@ ColumnLayout {
 
     required property real uiScale
     required property bool existing
-    readonly property bool canDiscover: active.checked && discover.checked
+    required property bool embedded
+    readonly property bool canDiscover: !embedded && active.checked && discover.checked
 
     signal connectionEdited()
 
     function reset(values: var) {
         nameField.text = values.name ?? ""
+        loadOptions.reset(values.localLoadOptions ?? ({}))
         endpoint.text = values.endpoint ?? ""
         chatPath.text = values.chat_path ?? ""
         modelPath.text = values.models_path ?? ""
         active.checked = values.enabled ?? true
-        deployment.currentIndex = (values.deployment ?? 2) - 1
+        deployment.currentIndex = values.deployment ?? 0
         discover.checked = values.discovery ?? true
         clearSecret()
         advanced.checked = false
@@ -37,8 +39,9 @@ ColumnLayout {
             type: type,
             name: nameField.text,
             endpoint: endpoint.text,
+            localLoadOptions: loadOptions.settings(),
             enabled: active.checked,
-            deployment: deployment.currentIndex + 1,
+            deployment: deployment.currentIndex,
             discovery: discover.checked,
             chat_path: chatPath.text,
             models_path: modelPath.text,
@@ -62,11 +65,19 @@ ColumnLayout {
         id: nameField
         Layout.fillWidth: true
         Accessible.name: qsTr("Provider name")
-        placeholderText: qsTr("For example, llama.cpp on LAN")
+        placeholderText: fields.embedded ? qsTr("Embedded llama") : qsTr("For example, llama.cpp on LAN")
         selectByMouse: true
     }
 
     Label {
+        visible: fields.embedded
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Runs on this device and is available for private chats.")
+    }
+
+    Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: qsTr("Server base URL")
@@ -74,6 +85,8 @@ ColumnLayout {
 
     TextField {
         id: endpoint
+        objectName: "modelProviderEndpoint"
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: qsTr("Server base URL")
         placeholderText: "http://llama-server:8080"
@@ -83,6 +96,7 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: qsTr("Model listing path")
@@ -90,6 +104,7 @@ ColumnLayout {
 
     TextField {
         id: modelPath
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: qsTr("Model listing path")
         placeholderText: "/v1/models"
@@ -98,6 +113,7 @@ ColumnLayout {
     }
 
     Label {
+        visible: !fields.embedded
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         text: fields.existing ? qsTr("Replace API key") : qsTr("API key (optional)")
@@ -105,6 +121,8 @@ ColumnLayout {
 
     TextField {
         id: secret
+        objectName: "modelProviderSecret"
+        visible: !fields.embedded
         Layout.fillWidth: true
         Accessible.name: fields.existing ? qsTr("Replace API key") : qsTr("API key")
         echoMode: TextInput.Password
@@ -113,41 +131,48 @@ ColumnLayout {
 
     CheckBox {
         id: removeKey
-        visible: fields.existing
+        visible: fields.existing && !fields.embedded
         enabled: secret.text.length === 0
         text: qsTr("Clear saved API key")
         onToggled: fields.connectionEdited()
     }
 
+    Label {
+        visible: !fields.embedded
+        Layout.fillWidth: true
+        wrapMode: Text.Wrap
+        text: qsTr("Deployment")
+    }
+
+    ComboBox {
+        id: deployment
+        visible: !fields.embedded
+        Layout.fillWidth: true
+        Accessible.name: qsTr("Deployment")
+        model: [qsTr("Automatic (by address)"), qsTr("Private server (localhost or LAN)"),
+            qsTr("External server"), qsTr("Cloud server")]
+        onActivated: fields.connectionEdited()
+    }
+
+    Label {
+        visible: !fields.embedded
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        wrapMode: Text.Wrap
+        text: deployment.currentIndex === 0
+            ? qsTr("Automatic uses Private server for local addresses and Cloud server for public Internet addresses.")
+            : qsTr("Chat and workflows use private servers. Choose Private server for infrastructure you trust with your data.")
+    }
+
     CheckBox {
         id: advanced
-        text: qsTr("Provider options")
+        text: fields.embedded ? qsTr("Provider defaults") : qsTr("Provider options")
     }
 
     ColumnLayout {
         visible: advanced.checked
         Layout.fillWidth: true
         spacing: 6 * fields.uiScale
-
-        Label {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: qsTr("Deployment")
-        }
-
-        ComboBox {
-            id: deployment
-            Layout.fillWidth: true
-            Accessible.name: qsTr("Deployment")
-            model: [qsTr("Private server (localhost or LAN)"), qsTr("External server"), qsTr("Cloud server")]
-        }
-
-        Label {
-            visible: deployment.currentIndex > 0
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            text: qsTr("Chat lists models on private servers. Choose Private server only for infrastructure you trust with your chat data.")
-        }
 
         CheckBox {
             id: active
@@ -156,6 +181,7 @@ ColumnLayout {
         }
 
         Label {
+            visible: !fields.embedded
             Layout.fillWidth: true
             wrapMode: Text.Wrap
             text: qsTr("Chat completions path")
@@ -163,6 +189,7 @@ ColumnLayout {
 
         TextField {
             id: chatPath
+            visible: !fields.embedded
             Layout.fillWidth: true
             Accessible.name: qsTr("Chat completions path")
             placeholderText: "/v1/chat/completions"
@@ -171,6 +198,7 @@ ColumnLayout {
 
         CheckBox {
             id: discover
+            visible: !fields.embedded
             text: qsTr("Enable model discovery")
             onToggled: fields.connectionEdited()
         }
@@ -178,8 +206,16 @@ ColumnLayout {
         Label {
             Layout.fillWidth: true
             wrapMode: Text.Wrap
+            visible: !fields.embedded
             text: qsTr("Provider defaults")
             font.bold: true
+        }
+
+        LocalLoadFields {
+            id: loadOptions
+            visible: fields.embedded
+            Layout.fillWidth: true
+            uiScale: fields.uiScale
         }
 
         ModelDefaultsFields {

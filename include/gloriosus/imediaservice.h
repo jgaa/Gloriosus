@@ -1,6 +1,6 @@
 #pragma once
 
-#include "content.h"
+#include "audio.h"
 #include <QCoroTask>
 
 namespace gloriosus {
@@ -29,10 +29,11 @@ public:
     virtual QCoro::Task<void> releaseAsset(AssetId id) = 0;
 
     /** @brief Start local-only transcription of audio/video using Whisper.
-     *  Never fall back to a cloud model. Report transcript content via events.
+     *  Accept local recognition hints. Never fall back to a cloud model.
+     *  Report transcript content via events.
      */
     virtual QCoro::Task<ExecutionId> transcribe(AssetId source,
-        std::optional<QString> language) = 0;
+        TranscriptionOptions options) = 0;
 };
 
 } // namespace gloriosus

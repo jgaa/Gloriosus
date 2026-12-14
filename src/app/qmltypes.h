@@ -1,11 +1,15 @@
 #pragma once
 
 #include "approvalmodel.h"
+#include "assistantmodel.h"
 #include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
 #include "mcpmodel.h"
 #include "themes.h"
+#include "proxymodel.h"
+#include "searchmodel.h"
+#include "voicemodel.h"
 
 #include <QFont>
 #include <QtQml/qqmlregistration.h>
@@ -20,6 +24,13 @@ public:
     using QObject::QObject;
 
     Q_INVOKABLE QString render(const QString &source, const QFont &font) const;
+};
+
+struct AssistantModelQml {
+    Q_GADGET
+    QML_FOREIGN(AssistantModel)
+    QML_NAMED_ELEMENT(AssistantModel)
+    QML_UNCREATABLE("The application owns the assistant model")
 };
 
 struct ApprovalModelQml {
@@ -55,6 +66,27 @@ struct ModelCatalogQml {
     QML_FOREIGN(ModelCatalog)
     QML_NAMED_ELEMENT(ModelCatalog)
     QML_UNCREATABLE("The application owns the model catalog")
+};
+
+struct ProxyModelQml {
+    Q_GADGET
+    QML_FOREIGN(ProxyModel)
+    QML_NAMED_ELEMENT(ProxyModel)
+    QML_UNCREATABLE("The application owns the proxy model")
+};
+
+struct SearchModelQml {
+    Q_GADGET
+    QML_FOREIGN(SearchModel)
+    QML_NAMED_ELEMENT(SearchModel)
+    QML_UNCREATABLE("The application owns the search model")
+};
+
+struct VoiceModelQml {
+    Q_GADGET
+    QML_FOREIGN(VoiceModel)
+    QML_NAMED_ELEMENT(VoiceModel)
+    QML_UNCREATABLE("The application owns the voice model")
 };
 
 struct ThemesQml {

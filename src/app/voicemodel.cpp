@@ -1,0 +1,356 @@
+#include "voicemodel.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QPermissions>
+#include <qcoro/core/qcorosignal.h>
+
+#include <algorithm>
+
+namespace gloriosus {
+namespace {
+constexpr int max_model_index = int(WhisperModel::Large);
+QVariant languageRow(const QString &code, const QString &name)
+{
+    return QVariantMap{{"code", code}, {"name", name}};
+}
+}
+
+VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory)
+    : settings_(settings), directory_(std::move(modelDirectory)), transcriber_(directory_)
+{
+    for (const auto &[code, name] : whisperLanguages())
+        languages_.append(languageRow(code, name));
+
+    connect(&media_, &QMediaDevices::audioInputsChanged, this, &VoiceModel::devicesChanged);
+    connect(&microphone_, &MicrophoneRecorder::updated, this, &VoiceModel::recordingUpdated);
+    connect(&microphone_, &MicrophoneRecorder::failed, this,
+        [this](const QString &error) { setState(Failed, error); });
+    connect(&download_, &ModelDownload::progress, this, [this](qint64 bytes, qint64 total) {
+        progress_ = total > 0 ? double(bytes) / double(total) : -1.0;
+        emit downloadChanged();
+    });
+    connect(&download_, &ModelDownload::finished, this, [this](bool installed, QString error) {
+        const auto waiting = state_ == WaitingForModel;
+        download_from_dictation_ = false;
+        download_error_ = std::move(error);
+        emit downloadChanged();
+        if (waiting) {
+            if (installed)
+                beginCapture();
+            else
+                setState(NeedsModel);
+        }
+    });
+}
+
+QCoro::Task<void> VoiceModel::shutdown()
+{
+    cancel();
+    cancelDownload();
+    while (inference_active_)
+        co_await qCoro(this, &VoiceModel::stateChanged);
+    while (download_.active())
+        co_await qCoro(this, &VoiceModel::downloadChanged);
+}
+
+void VoiceModel::setPreference(const QString &key, const QVariant &value)
+{
+    settings_.setValue(QStringLiteral("voice/") + key, value);
+    emit preferencesChanged();
+}
+
+bool VoiceModel::enabled() const
+{
+    return settings_.value("voice/enabled", true).toBool();
+}
+
+void VoiceModel::setEnabled(bool value)
+{
+    if (!value) {
+        cancel();
+        cancelDownload();
+    }
+    setPreference("enabled", value);
+}
+
+QVariantList VoiceModel::models() const
+{
+    return {tr("Small (488 MB)"), tr("Medium (1.53 GB)"), tr("Large v3 (3.10 GB)")};
+}
+
+int VoiceModel::selectedModel() const
+{
+    return std::clamp(settings_.value("voice/model", 0).toInt(), 0, max_model_index);
+}
+
+void VoiceModel::setSelectedModel(int index)
+{
+    if (state_ != Idle || downloading() || index < 0 || index > max_model_index)
+        return;
+    download_error_.clear();
+    setPreference("model", index);
+    emit downloadChanged();
+}
+
+bool VoiceModel::modelInstalled() const
+{
+    const auto weights = whisperWeights(WhisperModel(selectedModel()));
+    const QFileInfo file(QDir(directory_).filePath(weights.filename));
+    return file.isFile() && file.size() == weights.size;
+}
+
+QVariantList VoiceModel::devices() const
+{
+    QVariantList devices{QVariantMap{{"id", QString()}, {"name", tr("System default")}}};
+    const auto selected = inputDevice();
+    bool found = selected.isEmpty();
+    for (const auto &device : QMediaDevices::audioInputs()) {
+        const auto id = QString::fromLatin1(device.id().toHex());
+        found |= id == selected;
+        devices.append(QVariantMap{{"id", id}, {"name", device.description()}});
+    }
+    if (!found)
+        devices.append(QVariantMap{{"id", selected}, {"name", tr("Selected microphone (unavailable)")}});
+    return devices;
+}
+
+QString VoiceModel::inputDevice() const
+{
+    return settings_.value("voice/device").toString();
+}
+
+void VoiceModel::setInputDevice(QString id)
+{
+    if (id.isEmpty() || std::ranges::any_of(QMediaDevices::audioInputs(),
+            [&id](const QAudioDevice &device) { return device.id().toHex() == id.toLatin1(); }))
+        setPreference("device", id);
+}
+
+QStringList VoiceModel::languageCodes() const
+{
+    return settings_.value("voice/languages", QStringList{QStringLiteral("en")}).toStringList();
+}
+
+QVariantList VoiceModel::enabledLanguages() const
+{
+    QVariantList result{languageRow({}, tr("Auto (detect language)"))};
+    const auto codes = languageCodes();
+    for (const auto &language : languages_) {
+        if (codes.contains(language.toMap().value("code").toString()))
+            result.append(language);
+    }
+    return result;
+}
+
+void VoiceModel::setLanguageCodes(QStringList codes)
+{
+    QStringList enabled;
+    for (const auto &language : languages_) {
+        const auto code = language.toMap().value("code").toString();
+        if (codes.contains(code))
+            enabled.append(code);
+    }
+    setPreference("languages", enabled);
+}
+
+QString VoiceModel::defaultLanguage() const
+{
+    auto code = settings_.value("voice/language").toString();
+    return languageCodes().contains(code) ? code : QString();
+}
+
+void VoiceModel::setDefaultLanguage(QString code)
+{
+    if (code.isEmpty() || languageCodes().contains(code))
+        setPreference("language", code);
+}
+
+QString VoiceModel::knownPhrases() const
+{
+    return settings_.value("voice/knownPhrases").toString();
+}
+
+void VoiceModel::setKnownPhrases(QString phrases)
+{
+    setPreference("knownPhrases", phrases.left(4096));
+}
+
+QString VoiceModel::transcriptionStatus() const
+{
+    using Stage = TranscriptionProgress::Stage;
+    const auto [stage, percent] = transcription_progress_;
+    switch (stage) {
+    case Stage::VerifyingModel:
+        return percent < 0 ? tr("Checking Whisper model…") : tr("Checking Whisper model… %1%").arg(percent);
+    case Stage::LoadingModel:
+        return percent < 0 ? tr("Loading Whisper model…") : tr("Loading Whisper model… %1%").arg(percent);
+    case Stage::Transcribing:
+        return percent < 0 ? tr("Transcribing on this device…") : tr("Transcribing on this device… %1%").arg(percent);
+    }
+    return {};
+}
+
+void VoiceModel::setState(State state, QString error)
+{
+    state_ = state;
+    error_ = std::move(error);
+    emit stateChanged();
+    emit recordingUpdated();
+}
+
+void VoiceModel::downloadModel()
+{
+    if (!enabled() || downloading())
+        return;
+    progress_ = 0.0;
+    download_error_.clear();
+    download_.start(directory_, whisperWeights(WhisperModel(selectedModel())));
+    emit downloadChanged();
+}
+
+void VoiceModel::cancelDownload()
+{
+    download_.cancel();
+}
+
+void VoiceModel::begin()
+{
+    if (!enabled() || !available())
+        return;
+    if (downloading())
+        setState(WaitingForModel);
+    else if (!modelInstalled())
+        setState(NeedsModel);
+    else
+        beginCapture();
+}
+
+void VoiceModel::downloadForDictation()
+{
+    if (state_ != NeedsModel || !enabled())
+        return;
+    download_from_dictation_ = !downloading();
+    setState(WaitingForModel);
+    downloadModel();
+}
+
+void VoiceModel::beginCapture()
+{
+    const QMicrophonePermission permission;
+    switch (qApp->checkPermission(permission)) {
+    case Qt::PermissionStatus::Undetermined: {
+        setState(RequestingPermission);
+        const auto generation = ++permission_generation_;
+        qApp->requestPermission(permission, this, [this, generation](const QPermission &result) {
+            if (state_ != RequestingPermission || generation != permission_generation_)
+                return;
+            if (result.status() == Qt::PermissionStatus::Granted)
+                beginCapture();
+            else
+                setState(Failed, tr("Microphone permission was denied."));
+        });
+        return;
+    }
+    case Qt::PermissionStatus::Denied:
+        setState(Failed, tr("Microphone permission is denied. Check your system settings."));
+        return;
+    case Qt::PermissionStatus::Granted:
+        break;
+    }
+
+    const auto id = QByteArray::fromHex(inputDevice().toLatin1());
+    QAudioDevice selected = QMediaDevices::defaultAudioInput();
+    if (!id.isEmpty()) {
+        const auto inputs = QMediaDevices::audioInputs();
+        const auto found = std::ranges::find(inputs, id, &QAudioDevice::id);
+        if (found == inputs.end()) {
+            setState(Failed, tr("The selected microphone is unavailable. Choose a device in Settings → Voice."));
+            return;
+        }
+        selected = *found;
+    }
+    if (microphone_.start(selected))
+        setState(Recording);
+}
+
+void VoiceModel::togglePause()
+{
+    if (state_ == Recording)
+        microphone_.togglePause();
+}
+
+void VoiceModel::finish(QString language)
+{
+    if (state_ != Recording)
+        return;
+    auto samples = microphone_.finish();
+    TranscriptionOptions options;
+    if (languageCodes().contains(language))
+        options.language = std::move(language);
+    for (const auto &line : knownPhrases().split(u'\n')) {
+        auto phrase = line.trimmed();
+        if (!phrase.isEmpty())
+            options.known_words_and_phrases.append(std::move(phrase));
+    }
+    inference_stop_ = std::stop_source{};
+    inference_active_ = true;
+    transcription_progress_ = {};
+    emit transcriptionProgressChanged();
+    setState(Transcribing);
+    recognize(std::move(samples), std::move(options));
+}
+
+QCoro::Task<void> VoiceModel::recognize(std::vector<float> samples, TranscriptionOptions options)
+{
+    TranscriptionResult result;
+    try {
+        const auto stop = inference_stop_.get_token();
+        result = co_await transcriber_.transcribe(WhisperModel(selectedModel()), std::move(samples),
+            std::move(options), stop, [this, stop](TranscriptionProgress progress) {
+                QMetaObject::invokeMethod(this, [this, stop, progress] {
+                    if (state_ != Transcribing || stop.stop_requested() || stop != inference_stop_.get_token())
+                        return;
+                    transcription_progress_ = progress;
+                    emit transcriptionProgressChanged();
+                }, Qt::QueuedConnection);
+            });
+    } catch (const std::exception &) {
+        result.error = tr("Local transcription failed. Check available memory.");
+    }
+    inference_active_ = false;
+    if (inference_stop_.stop_requested()) {
+        emit stateChanged();
+        co_return;
+    }
+    if (!result.error.isEmpty()) {
+        setState(Failed, std::move(result.error));
+        co_return;
+    }
+    QString text;
+    for (const auto &segment : result.transcript.segments) {
+        if (!text.isEmpty())
+            text += u' ';
+        text += segment.text.trimmed();
+    }
+    if (text.trimmed().isEmpty()) {
+        setState(Failed, tr("No speech was recognized."));
+        co_return;
+    }
+    setState(Idle);
+    emit transcribed(text.trimmed());
+}
+
+void VoiceModel::cancel()
+{
+    if (download_from_dictation_)
+        cancelDownload();
+    download_from_dictation_ = false;
+    if (inference_active_)
+        inference_stop_.request_stop();
+    microphone_.cancel();
+    setState(Idle);
+}
+
+} // namespace gloriosus

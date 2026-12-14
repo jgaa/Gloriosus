@@ -10,6 +10,8 @@ Item {
     property alias detail: detailHost.data
     required property real uiScale
     property real preferredWidth: 250
+    property bool singlePane: false
+    property bool showDetail: false
     signal widthAdjusted(real logicalWidth)
 
     readonly property real handleWidth: 10 * uiScale
@@ -24,7 +26,8 @@ Item {
 
     Item {
         id: listHost
-        width: Math.max(layout.minimumSidebar, Math.min(layout.maximumSidebar, layout.preferredWidth * layout.uiScale))
+        visible: !layout.singlePane || !layout.showDetail
+        width: layout.singlePane ? layout.width : Math.max(layout.minimumSidebar, Math.min(layout.maximumSidebar, layout.preferredWidth * layout.uiScale))
         anchors.left: parent.left
         anchors.top: parent.top
         anchors.bottom: parent.bottom
@@ -33,6 +36,7 @@ Item {
     Control {
         id: divider
         objectName: "sidebarDivider"
+        visible: !layout.singlePane
         x: listHost.width
         width: layout.handleWidth
         height: parent.height
@@ -75,7 +79,8 @@ Item {
 
     Item {
         id: detailHost
-        anchors.left: divider.right
+        visible: !layout.singlePane || layout.showDetail
+        anchors.left: layout.singlePane ? parent.left : divider.right
         anchors.right: parent.right
         anchors.top: parent.top
         anchors.bottom: parent.bottom

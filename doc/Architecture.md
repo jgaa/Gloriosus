@@ -21,6 +21,9 @@ graph TD
     end
     subgraph Backend
         CHAT[Conversation service] --> AGENT[Agent runtime]
+        CHAT --> ASST[Assistant service]
+        ASST --> STORE
+        AGENT --> ASST
         AGENT --> CTX[Context builder]
         AGENT --> INF[Inference service]
         AGENT --> TOOL[Tool service]
@@ -36,6 +39,7 @@ graph TD
     VM --> SVC
     EVT --> VM
     SVC --> CHAT
+    SVC --> ASST
     SVC --> REG
     SVC --> MEDIA
     CHAT --> EVT
@@ -44,7 +48,8 @@ graph TD
     MEDIA --> EVT
     INF --> OA[OpenAI]
     INF --> AN[Anthropic]
-    INF --> LL[OpenAI-compatible llama-server]
+    INF --> LL[External llama-server]
+    INF --> LOCAL[Embedded llama.cpp]
     INF --> WH[Local whisper.cpp]
 ```
 
@@ -130,7 +135,7 @@ Most orchestration can run on the main Qt event loop. Coroutines do not move com
 | SQLite | Storage worker |
 | Whisper inference | Dedicated worker |
 | Heavy media processing and parsing | Worker or subprocess |
-| Local LLM inference | llama-server process |
+| Local LLM inference | Embedded llama.cpp library or external llama-server |
 
 Propagate cancellation and deadlines to child operations and underlying I/O. Own tasks explicitly; join or cancel children before their dependencies disappear. Do not hold conventional mutexes across suspension points. Streaming queues must be bounded and support backpressure. Use existing Qt/QCoro mechanisms before adding reusable primitives. Persist logical checkpoints, not coroutine frames, for future durable workflows.
 
@@ -154,7 +159,29 @@ Keep provider-specific options and metadata available through validated extensio
 
 The Models page lists saved provider instances. **+ Add provider** offers **General OpenAI** for OpenAI-compatible servers such as llama.cpp. Users can save an instance with an empty catalog or preview its catalog first, then save both together. The selected provider shows grouped models, per-model settings and enable switches. Groups use the provider’s advertised family when available. Otherwise the catalog extracts a base family and major generation from the model name or native ID. A saved group override takes priority. **+ Add model** accepts a manual native ID for that provider. One configured instance can serve a single model or several models with distinct native IDs. Each configured instance has its own stable ID, display name, endpoint, credentials and options. Users may create multiple instances of the same type. The main model picker lists models from enabled, configured instances only; it does not advertise every supported provider. Provider credentials are write-only through the configuration API and never appear in catalog responses or events. The local catalog stores them in a separate table in the profile database, protected by the database file permissions.
 
-A future embedded llama.cpp implementation is another provider type implementing the same backend-local adapter interface. It may have a substantial implementation in a separate library (for example local-llama.so), but this does not establish a stable C++ plugin ABI or require a general plugin system now. Keep GGML compatibility and native-code isolation in mind.
+### Embedded llama.cpp
+
+Each profile in a supporting build has one configurable **Embedded llama** provider with a persistent ID. Its SQLite library can be empty or contain many registered GGUF models. Each model retains its own identity, overrides and residency group across rescans and relocation. External llama-server instances continue to use General OpenAI and can be configured independently.
+
+The Models page registers files or directories by reference using the desktop’s native picker. On Flatpak it keeps the document paths returned by XDG Desktop Portal. The backend also accepts registrations for completed managed downloads. It inspects metadata on workers and keeps availability separate from runtime state. The residency manager holds a lease for each invocation, delegates slot scheduling to upstream, and evicts idle weights within the requested group. The default group holds one model. For the embedded provider, call the upstream Chat Completions handler in memory so upstream handles templates, sampling, reasoning and tool formatting. Reuse our JSON and streaming response handling without opening a listening socket. Prove this against a pinned revision before committing to its internal APIs. Keep llama.cpp and GGML behind a private module boundary.
+
+```mermaid
+graph TD
+    P[Local provider] -->|Discover| I[GGUF inspector]
+    P -->|Acquire lease| M[Residency manager]
+    M --> R[Reasoning group]
+    M --> C[Context group]
+    M --> S[Security group]
+    R --> A[Loaded reasoning model]
+    C --> B[Loaded context model]
+    S --> D[Loaded security model]
+```
+
+A task assignment selects a model. A residency group determines which loaded models can displace one another. The family groups on the Models page remain presentation settings. Each local provider starts with one default residency group, with capacity one. Users can add groups and increase capacity. For example, switching reasoning models waits for any active reasoning lease, then replaces the idle model while the context and security models stay loaded. Groups share physical hardware and do not reserve VRAM.
+
+Each invocation holds a lease until generation and pending callbacks finish. Release it before calling tools or helpers. Keep idle models warm and evict the least recently used idle member when space is needed. The upstream context schedules inference slots within each model. QCoro bridges blocking work to the backend without blocking Qt's event loop.
+
+Inspect GGUF metadata and templates before loading weights. Record evidence and uncertainty in model profiles, then refine capabilities on load. See [local-llama.ai](../specs/local-llama.ai) for implementation order, isolation limits and acceptance tests.
 
 The initial public contracts live in `include/gloriosus/`, namespace `gloriosus`. Each interface has its own header. Shared values are separate from implementation-local execution controls. The event source is a Qt signal emitter; its implementation target must arrange MOC processing when it is first used.
 
@@ -164,7 +191,7 @@ Protocols are native C++ implementations. Provider types supply defaults and des
 
 Capabilities, deployment constraints and preferences are distinct. The effective model descriptor advertises supported, unsupported or unknown features and options, with accepted ranges and values. The chat toolbar shows only supported controls; advanced model settings can override incomplete metadata and supply arbitrary provider-specific arguments. Common inference options are typed C++ values with optional fields, not wire JSON. Validated extensions accommodate unknown arguments, but may not replace protected identity, messages, tools, credentials, destination or streaming semantics.
 
-Defaults resolve from provider/model defaults through instance preferences, user model preferences, task, conversation and individual request. Constraints and security policy are independent of preference precedence. Context window, input/output limits and the user's context budget are distinct. Optional token counting can be added when needed; estimates must account for tool definitions, instructions, continuation, media and reserved output.
+Defaults resolve from provider/model defaults through instance preferences, user model preferences, assistant preferences, conversation and individual request; task constraints remain independent. Constraints and security policy are independent of preference precedence. Context window, input/output limits and the user's context budget are distinct. Optional token counting can be added when needed; estimates must account for tool definitions, instructions, continuation, media and reserved output.
 
 ```mermaid
 graph TD
@@ -211,7 +238,7 @@ graph TD
     R2 --> M3[Model C]
 ```
 
-The generic adapter discovers available model IDs where supported, permits manually configured IDs, and sends the exact native model ID with each Chat Completions request. The configured path defaults to `/v1/chat/completions`, relative to the provider base URL. It supports non-streaming JSON and streaming SSE, with separate typed text and reasoning and validated tool-call data. It sends a bearer header only when an API key is configured. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
+The generic adapter discovers available model IDs where supported, permits manually configured IDs, and sends the exact native model ID with each Chat Completions request. The configured path defaults to `/v1/chat/completions`, relative to the provider base URL. It supports non-streaming JSON and streaming SSE, with separate typed text and reasoning and validated tool-call data. It sends a bearer header only when an API key is configured. Support llama-server router mode and distinguish available from loaded models where the server exposes that information. Keep llama.cpp-specific discovery, lifecycle and performance extensions separate from generic OpenAI-compatible behavior. Refresh reads explicit capability metadata and supported parameters when advertised. For llama.cpp it also reads model-specific properties passively and matches the returned alias. Router requests target loaded models with autoload disabled. The live per-slot context governs inference budgeting. The GGUF training context is shown separately in model Advanced settings and the discovery log, including when a model is unloaded. Discovered tool calling support controls eligibility for the existing tool catalog and approval checks. Model and chat preferences take precedence where the deployment permits them. Initially the user can configure an existing endpoint; managed local llama-server can follow. Let the server manage model loading and GPU resources. Do not build an independent GPU scheduler.
 
 A model lease can be added when needed for managed model lifetimes; cloud and external endpoints must not pay for unnecessary resource-management machinery.
 
@@ -237,7 +264,17 @@ graph LR
     TR --> ASSET[Transcript asset]
 ```
 
-Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Local LLM inference uses an external llama-server, avoiding the need to link incompatible llama.cpp and Whisper GGML versions into the same process. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
+Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Verify that embedded llama.cpp and Whisper coexist without GGML symbol collisions. A module boundary alone provides no crash or security isolation. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
+
+Chat dictation uses a reusable Qt Multimedia microphone recorder and bounded in-memory PCM. Settings → Voice controls whether dictation is available, the input device, Whisper model, enabled languages, default language and recognition hints. The recording dialog shows elapsed recording time and input level, supports pause and cancel, and inserts completed text into the editable draft. The local transcription interface returns the detected language and timestamped segments for future reuse in the Transcript screen and file ingestion.
+
+The Translate workspace reuses the recording dialog and submits one generation to the private model selected in Settings → Translate. Each request contains the translation instruction and the current source text or media. It has no chat history, assistant settings, tools or provider continuation. The profile stores the model and language preferences. Source text, translations and clipboard images remain in memory. Dropped files and clipboard images both use the existing attachment authorization and transport checks. Clipboard images use a bounded in-memory PNG reference.
+
+The Workflows workspace shares the chat composer and agent loop. It lists saved and private workflows separately. Each run starts with the expanded assistant prompt, literal reusable instructions and the current input. Tool calls use the chat permission and approval path. Tool exchanges and provider continuation belong to the active run. Earlier inputs, outputs and tool exchanges stay out of subsequent requests.
+
+Saved workflows retain their settings and run history in the profile database. Private workflows keep both in memory. Clearing run history preserves the reusable instructions, assistant, model and tool settings. The chat transcript bounds also apply to workflow history. A workflow can continue after clearing its history.
+
+Model weights live under the active profile’s data directory. Explicit downloads from the Whisper.cpp model repository expose progress, keep partial files for retry, and check the pinned size and SHA-256 before installation. The local worker verifies the model before loading. Recordings and recognition hints stay on the device. A dictated draft follows the chat’s existing storage and inference behavior when the user sends it.
 
 Media adaptation is separate from model orchestration and transport. Adapters describe accepted formats, sizes, resolution, duration and other constraints. Use FFmpeg as needed for audio extraction/resampling, video transcoding, reduced resolution or frame rate, timestamped frame extraction and segmentation.
 
@@ -257,15 +294,15 @@ A model with image-only vision may receive selected frames plus transcript; a na
 
 ## 6. Agent runtime and tools
 
-The conversation service owns transcripts and registers one execution for the selected model using the conversation’s storage policy. Submitting a text message returns the execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. The conversation service grants no external destinations for desktop chat. It exposes safe native tools through the gateway only when the effective model on a configured private server supports tool calling. Different chats can stream independently, with one active reply per chat.
+The conversation service owns transcripts and registers one execution for the selected model using the conversation’s storage policy. New saved and private chats start with the last eligible model used to submit a message. The last model used in a saved chat is a profile preference. Model use in private chats updates the default for the current session. Submitting a text message returns the execution ID while a backend-owned coroutine streams the reply. The chat picker lists enabled text models on configured private servers. The conversation service grants no external destinations for desktop chat. It exposes safe native tools through the gateway only when the effective model on a configured private server supports tool calling. Different chats can stream independently, with one active reply per chat.
 
-Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens, including the expanded root and tool schemas, and reserves space for the reply. It preserves the root prompt and latest message and keeps as much recent completed history as fits. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
+Settings / Inference saves a profile-wide HTTP inactivity timeout and an optional overall answer timeout. The defaults are five minutes of HTTP inactivity and no overall answer deadline. Chat properties can override either limit, set a root prompt and tune sampling and output. A chat context budget estimates text tokens, including the expanded root and tool schemas, and reserves space for the reply. It estimates the full next request locally and surfaces overflow before sending it to the provider. A configured context assistant can summarize an older group of text-only turns while preserving the original turns and complete tool exchanges. Chat settings apply to subsequent turns. Saved chats retain their settings between sessions.
 
-The in-app log shows completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records authorized outbound JSON and readable reasoning as the adapter receives it. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private chat data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
+The common inference gateway logs model dispatch and completion at Info, and failures at Warning or Error. The in-app log shows chat completion details at Debug, including available token counts and provider-reported cost. At Trace with **Log private data in app** enabled, it records eligible outbound JSON and model text and reasoning as the adapter receives them. A separate **Log private data to file** opt-in sends those diagnostics to the configured file at its corresponding Debug and Trace levels. It is off by default. The file can retain private inference data after the app closes or the setting is disabled. These diagnostics exclude credentials and request headers.
 
 Transcript snapshots preserve the answer, readable reasoning and the per-reply outcome. The desktop batches updates for the visible chat and renders reasoning in a separate expandable section. Stopping a reply requests registry cancellation and leaves partial output visible. Later turns include completed prompts, replies, and complete correlated tool exchanges. Readable reasoning and compatible opaque provider state can support the active turn. Interrupted and failed turns are excluded from later inference. Closing the application cancels and joins chat executions before tearing down inference dependencies.
 
-Saved chats use the profile SQLite database through the storage worker. The service restores the index at startup and loads transcripts on demand. It saves the prompt before inference, then commits the terminal outcome, readable reply, and complete tool rounds together. Each complete tool round is checkpointed before the next inference. The saved exchange metadata includes the canonical tool identity and original call ID. Partial readable output from a stopped reply is retained. After an abrupt exit, a pending turn is shown as interrupted and is never rerun automatically. Private chats use MemoryOnly storage. Both MemoryOnly and Temporary chats expire with the backend session and keep their settings and history in RAM. The storage mode is fixed when the chat is created. Deleting a saved chat removes its transcript and leaves inference accounting independent.
+Saved chats use the profile SQLite database through the storage worker. The service restores the index at startup and loads transcripts on demand. It saves the prompt before inference, then commits the terminal outcome, readable reply, and complete tool rounds together. Each complete persistable tool round is checkpointed before the next inference. The saved exchange metadata includes the canonical tool identity and original call ID. Partial readable output from a stopped reply is retained. After an abrupt exit, a pending turn is shown as interrupted and is never rerun automatically. Private chats use MemoryOnly storage. Both MemoryOnly and Temporary chats expire with the backend session and keep their settings and history in RAM. The storage mode is fixed when the chat is created. Deleting a saved chat removes its transcript and leaves inference accounting independent.
 
 The agent runtime is independent of the UI, persistence and individual model adapters. A conversation is message history; an execution is a finite operation with its own lifetime, permissions and resource budget. Not every execution needs a visible conversation.
 
@@ -303,13 +340,27 @@ graph TD
 
 Start with calculator, clock, calendar arithmetic, time-zone conversion and restricted Luau computation. Luau is a pinned submodule under externals/; link its compiler and VM into an isolated worker, use a fresh bounded VM per call, accept only source and JSON data, and expose no IO or system capabilities. Enforce OS isolation, external deadlines and resource ceilings; do not enable it by default until the restrictions are verified. Python is a later unsafe tool requiring a separate OS sandbox and authorization. See the [Luau worker limits and platform constraints](LuauWorker.md).
 
-Network search and fetch are separately authorized, disabled by default, with controlled destinations, no implicit credentials, strict resource limits and untrusted results. MCP uses explicit configured server instances, stable namespaces and bounded catalogs. Server annotations are hints, not authority. All calls are checked at execution time. One-shot approval binds the execution, invocation, canonical tool, revision, destination and validated payload. A user can remember an exact request or canonical tool for a saved chat or the profile. Saved grants use salted fingerprints, and Settings / Data resets them. Private chat grants stay in memory and apply only to the same chat. Public fetch can request approval after explicit enablement in Settings / Built-in. Initial web responses are limited to uncompressed UTF-8 plain text and JSON, and requests use a pinned, validated public address with HTTPS certificate verification for the approved host. Native computation is not permission to invoke other tools.
+Network search and fetch are separately authorized; usable keyless search sources are enabled by default while fetch retains explicit enablement, with controlled destinations, no implicit credentials, strict resource limits and untrusted results. MCP uses explicit configured server instances, stable namespaces and bounded catalogs. Server annotations are hints, not authority. All calls are checked at execution time. One-shot approval binds the execution, invocation, canonical tool, revision, destination and validated payload. The approval timeout in **Settings → Notifications** defaults to five minutes for new outbound approvals and web content reviews. A shorter execution deadline takes precedence. The timeout for tool I/O is independent. A user can remember an exact request or canonical tool for a saved chat or the profile. Saved grants use salted fingerprints, and Settings / Data resets them. Private chat grants stay in memory and apply only to the same chat. Public fetch can request approval after explicit enablement in Settings / Built-in. Public fetch accepts bounded uncompressed UTF-8 text, Markdown, HTML and JSON. Its direct route pins a validated public address and verifies TLS for HTTPS. Plain HTTP requires a configured exact hostname and one-shot approval. Native computation is not permission to invoke other tools.
+
+Implement [network proxy support](../specs/network-proxy.ai) first: system proxy by default, independent search/fetch settings, per-source overrides, HTTP and SOCKS5, with fail-closed routing and DNS safeguards. The [web search setup guide](WebSearch.md) covers provider configuration and retention. The [web search specification](../specs/web-search.ai) defines DuckDuckGo (compile-time selectable initial default), external SearXNG, Wikipedia, Brave, Exa and Cloudflare. Google is deferred. Source discovery is local and optional for models. All incoming web content passes deterministic validation; suspicious content is quarantined pending a one-shot user decision to abort the execution, fail the tool, redact and revalidate, or allow the exact content as untrusted data. A small document-result contract initially passes bounded validated data inline; document storage and restricted Luau extraction are deferred, as is agentic validation.
+
+External results carry provenance and a retention limit independently of chat storage and security classification. PersistentAllowed content follows the chat storage policy. SessionOnly content expires with the backend session. ExecutionOnly content expires when the originating execution finishes, fails or is cancelled. Brave Search uses ExecutionOnly under its [standard API terms](https://api-dashboard.search.brave.com/terms-of-service) and is available for every chat type.
+
+The active model can use the complete authorized exchange within its resource limits. Checkpoints and saved transcripts record provider, status and reason markers for omitted content. Transformations, in-flight inference, reasoning and tool rounds inherit source restrictions. The final model answer text from a completed turn follows the chat storage policy. A saved chat restores and exports the answer alongside the tool-result retention notice. Later inference includes the completed answer as ordinary assistant text and omits affected exchanges as whole rounds, including continuation. Restoration never repeats the search. Private-data logging cannot override a provider restriction. The default-off **Log tool calls, output, and approvals** checkbox in **Settings → Logging** adds correlated Trace entries for eligible arguments and validated output, authorization decisions, and the rules that triggered inbound security review. Configure Trace on the in-app or file sink. Private and temporary chats additionally require the private file opt-in to write these diagnostics to disk. Restricted payloads, review excerpts, and grant bindings stay out of the diagnostics. Cache, document, asset and workflow persistence follow the same limits. These rules govern application-managed data and do not guarantee erasure from process memory, swap or crash dumps.
 
 The **Tools** page lists saved MCP servers by name and shows each server's transport, configuration, and discovered tool switches. A saved catalog is display-only until refreshed in the current app session. Gateway dispatch revalidates the live tool definition and requires approval. Stdio uses a fresh Bubblewrap-isolated Linux process and checks the live catalog in the same process that executes the approved call. The network client uses the [MCP 2026-07-28 stateless Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), including request-scoped SSE responses. Network credentials are scoped to one saved HTTPS endpoint.
 
+### Assistants and personalities
+
+Every chat references an assistant, including private and temporary chats. The backend ensures a default assistant exists after profile migration and before frontend readiness. Assistants are reusable definitions, independent of chat history and execution state. A definition contains role instructions, optional model and inference preferences, and a reference to a reusable personality. Packaged personalities are read-only resources; custom personalities are profile-owned. Neutral adds no instructions. The default is an ordinary editable assistant, not a distinct runtime.
+
+Schema version 11 adds assistant and custom personality records and backfills saved chats to the default assistant in the migration transaction. Schema version 12 remembers the last model used by each saved chat. An available explicit chat choice takes priority, and a missing selected model falls back to the assistant preference. The assistant service owns configuration, reference integrity and events. Chats use live references for future turns; each execution snapshots the resolved definition and personality. A bounded helper invocation can use the same service and runtime without creating a chat. Existing authorization, cancellation, storage and accounting rules remain authoritative. Assistant instructions and personalities cannot grant permissions.
+
+Settings contains an Assistants section with Assistants and Personalities tabs, using the existing MCP Servers list-detail layout. The chat header and properties expose assistant selection independently of model selection. See [assistants.ai](../specs/assistants.ai) for mandatory lifecycle, persistence, prompt composition, UI and acceptance requirements.
+
 ### User-owned root prompt
 
-The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template and a chat inherits from its profile. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
+The [prompt specification](../specs/prompts.ai) defines inheritance and single-pass expansion. The profile and chat settings support inherit, extend and replace, including an explicitly empty root. The profile inherits from the factory template, the assistant inherits from the profile, and the chat inherits from the assistant including its personality. Chat Replace suppresses the entire inherited root. Existing stored chat templates migrate to Replace, including empty templates because they previously suppressed the root message. The factory default is:
 
 ```text
 You are a helpful AI assistant.
@@ -321,7 +372,57 @@ You are a helpful AI assistant.
 
 Macros supply only authorized runtime information and describe tools actually available. The root template and expansion are snapshotted for the turn, stable across tool/inference iterations to preserve prefix caching. Users may remove every macro; tool availability and authorization remain independent. The chat settings preview shows the composed template, expanded text, warnings and the available context without running inference. Chat clock values use UTC until users can choose an authorized time zone. Provider/model chat templates and mandatory provider instructions are distinct from the user-controlled application root. Later runtime-message injection and project/workflow inheritance are deferred.
 
+### Context management
+
+The backend-local [IContextManager](../include/gloriosus/icontextmanager.h)
+separates the conversation we store from the request we send. Preview and
+dispatch share the same selection, including the expanded root and any active
+tool exchanges. The session publishes each successful final answer before
+notifying the selected policy through `afterAnswer()`.
+See [Context management](../specs/context-management.ai).
+
+| Mode | Behaviour |
+|---|---|
+| Full history | Keep eligible history and report overflow before dispatch. |
+| No history | Use the optional root and explicit input alone. |
+| FIFO | Evict older completed turns locally and retain the first user message once. |
+| Compact | Merge newly displaced turns into a summary using the selected main model. |
+| Smart | Use the configured helper assistant to propose a replacement for the older prefix. |
+
+FIFO, Compact and Smart check the working context after each completed answer.
+They start reduction at 80% of the effective input allowance and aim for 60%.
+A failed or partial reduction above the threshold waits for 5% growth, a
+settings change or a new crossing from below. At hard overflow a new completed
+revision can trigger another attempt.
+
+The assistant editor sets a default context policy. The brain menu lets a new
+chat inherit that default or choose an override. The first accepted prompt
+locks the effective policy for the chat, and hovering over the brain shows
+which policy is active. The existing helper selector chooses the model for
+Smart. The composer offers a retry against completed history when a reducing
+policy fails or the draft exceeds the allowance.
+
+Smart rebuilds a read-only event view from the selected branch, including
+earlier turns already replaced in working context. A tool-capable helper can
+list, read and search that view through its own authorized gateway scope.
+Other helpers receive the permitted events as JSON. Oversized snapshots are
+batched at event boundaries while each tool call stays with its result.
+Both paths return replacement text and supporting event IDs. The backend
+checks coverage, provenance and the size of the assembled request before it
+commits the replacement in memory.
+
+The next normal answer and the meter use the cached prefix with the original
+latest four turns. The source transcript stays intact. The helper is
+attributed to the original interaction and sends no extra main-model request.
+
 Context construction, knowledge retrieval, classification helpers and future workflows can use the same inference interface. Keep the model layer free of conversation and tool-execution logic.
+
+
+### Composer controls, answer actions and Notes
+
+Chat controls change only the selected chat. The composer applies the effective endpoint's available parameters and local tool catalog. Turning off a tool group stops an affected active turn and excludes those tools from subsequent prompts. Translation and context management use explicitly selected assistants with available models on the same configured private provider. Derived summaries are held in memory and invalidated when the source history changes.
+
+Answer alternatives have separate interaction IDs. Regeneration keeps the original model and settings and disables tools for the new answer. An alternative for a turn with later messages is generated on a branch through that turn. Schema version 13 stores answer selection, alternate replies, settings snapshots and persistent Notes. Deleting an answer removes its associated history in one transaction. Notes are independent Markdown documents. Notes copied from private chats last only as long as their source session. Read aloud uses a locally available eSpeak client when installed.
 
 ## 7. Security and privacy
 
@@ -341,7 +442,9 @@ graph TD
 
 The in-memory execution registry is backend-local. Trusted backend components register each execution with an immutable policy containing permitted model IDs, storage policy, authorized external destinations, budgets, purpose and optional conversation ID. Cancellation and resource use are mutable registry state. The execution context identifies an existing execution and can narrow its deadline or cancel its work. Unknown, expired, cancelled and retired executions are rejected. Child executions may only narrow authority.
 
-An enabled provider configured as a **Private server (localhost or LAN)** authorizes ordinary inference to that configured infrastructure. The designation comes from the provider configuration. An external or cloud provider requires an exact HTTPS inference URL authorized in the execution policy, independently of whether that execution stores data. Each dispatch reloads the enabled model and provider and revalidates the current deployment and destination. An external grant is specific to its authorized URL. The transport validates the encoded payload before adding credentials, uses normal TLS verification and refuses redirects.
+An enabled provider configured as a **Private server (localhost or LAN)** authorizes ordinary inference to that configured infrastructure. In provider setup, **Automatic (by address)** uses the endpoint to select a default when saving or previewing a new provider. Loopback and private-use addresses select Private server. Public Internet addresses select Cloud server. Hostnames use a bounded, asynchronous lookup, and unresolved results or results with mixed scopes select External server. Saving records the resolved deployment. A manual selection takes precedence.
+
+An external or cloud provider requires an exact HTTPS inference URL authorized in the execution policy, independently of whether that execution stores data. Each dispatch reloads the enabled model and provider and revalidates the current deployment and destination. An external grant is specific to its authorized URL. The transport validates the encoded payload before adding credentials, uses normal TLS verification and refuses redirects.
 
 Milestone 3 allows one in-flight invocation per execution. It enforces attempts, request and response bytes, network inactivity, an overall deadline and an output-token allowance. Each dispatch reserves its full requested output allowance from the execution budget. Provider usage is recorded separately. The reply-byte cap bounds output from servers that omit usage or ignore the requested limit. The current Chat Completions adapter has no tokenizer. Local transcription has no cloud fallback, and network tools require their own authorization.
 
@@ -355,13 +458,13 @@ The database is `gloriosus.sqlite3` in the selected profile's data directory. Na
 
 Startup opens and migrates the database on a worker before loading the frontend. The `config` table stores the integer schema version under `schema_version`. An empty database starts at version zero. Migrations ship in the binary and run in order inside one SQLite write transaction, with each step recording its new version in the same transaction. An unsupported or malformed schema stops startup. Version 1 creates the configuration table. Version 2 adds provider, credential and model configuration. Version 3 adds the discovery snapshot. Version 4 adds the independent inference statistics table.
 
-Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits chat diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
+Support persistent, temporary and memory-only storage policies. Keep memory-only data out of persistent databases, caches, logs and temporary files. The private file logging opt-in permits eligible inference diagnostics in the configured log file. Account for subprocess behavior, swap and crash dumps when defining the actual guarantees. Do not claim stronger protection than the operating system and configured mode provide. Asset references rather than local file paths cross the public API; streaming or bounded access retrieves their contents.
 
 ### Inference accounting
 
 Collect available provider-reported input/output/cache/reasoning token counts, costs and performance metrics for every inference attempt, including failed and cancelled attempts and helper invocations. Measure elapsed time and time to first token locally; keep these separate from provider-reported timings. Streaming statistics are cumulative snapshots, not additive updates.
 
-The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Accounting records for Temporary and MemoryOnly executions stay in a bounded in-memory history for the open profile. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
+The inference service writes one eligible terminal record per invocation to SQLite, independently of conversation history, indexed by provider instance ID, native model ID and timestamp. Retries that may incur usage are accounted for separately. Unknown statistics remain absent rather than zero. Ordinary catalog or conversation removal does not cascade to historical accounting; explicit deletion and privacy rules still apply. Accounting records for Temporary and MemoryOnly conversations stay in RAM until their session ends. Each interaction groups its tool-loop and attributed helper invocations. Conversation totals include discarded answers and count each invocation once. Branches show usage for inherited answers without adding those invocations to their own totals. Store only bounded validated statistical metadata, never raw provider responses, prompts or credentials.
 
 Costs are recorded only when explicitly reported by the provider, using exact decimal amounts and currency. No local price catalogs or estimated monetary costs. Summaries aggregate separately by currency and show incomplete coverage; reported cost is not necessarily the final invoice. See [database specification](../specs/database.ai) for the schema, migration and validation requirements. No analytics service or dashboard is required yet.
 
@@ -406,12 +509,12 @@ Respect current source/build conventions during migration. The existing `agents.
 | 3 | Backend execution registry, common inference service, Generic OpenAI adapter and inference statistics |
 | 4 | In-memory session chat with streaming, separate reasoning and cancellation |
 | 5 | SQLite history and temporary/private conversations |
-| 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP clients last |
-| 7 | Simple helper model assignments and structured inference |
+| 6 | MCP, agent loop and approvals: common tool gateway and prompt contracts; safe native tools; proxy support before expanded controlled network tools; agent loop and UI; MCP stdio and stateless Streamable HTTP clients last |
+| 7 | Assistants and personalities, mandatory chat association, bounded helper invocation; structured inference contracts follow |
 | 8 | Local Whisper dictation and timestamped transcription |
 | 9 | Anthropic Messages and OpenAI Responses adapters |
 | 10 | Image, audio and attachment inputs; media adaptation where needed |
-| 11 | Managed llama-server lifecycle |
+| 11 | Embedded llama.cpp and model residency groups |
 
 Security, privacy, validation and tests are part of every milestone, not a final phase. The order is a working plan, not a requirement to build unused infrastructure first.
 

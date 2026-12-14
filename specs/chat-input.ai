@@ -1,0 +1,142 @@
+# Chat composer, answer actions and Notes
+
+Design target for src/app/qml/ChatPane.qml and related services. Follow architecture.ai,
+assistants.ai, model-profiles.ai, prompts.ai, tools.ai and web-search.ai where applicable.
+Keep policy, prompt construction, history mutation and accounting in the backend.
+QML displays observable state and submits commands using stable chat, turn and answer IDs.
+
+## Composer
+
+Use one rounded, subtly outlined surface aligned with the conversation margins.
+The upper area is an uncluttered multiline editor. Preserve the height grip, scrolling,
+per-chat draft, IME handling, enter-to-send preference and existing keyboard shortcuts.
+Keep the toolbar inside the bottom edge. Use a short placeholder such as "Message".
+Do not advertise unimplemented shortcuts.
+
+Left to right:
+- Plus opens available attachment and insertion actions.
+- Sliders opens a compact model settings popup anchored above the button. Show active
+  model and Reset all. Offer supported Temperature, Top P, Top K and Repeat penalty
+  with slider, numeric editor, brief help and individual reset. Add parameter lists
+  remaining supported options. Respect provider ranges and steps. Reset removes chat
+  overrides and reveals inherited values. Never alter global defaults here.
+- Globe toggles web access with one click when search or fetch is available.
+  Adjacent disclosure or keyboard menu selects Search, Fetch or both where supported.
+  Remember the subset when toggled off. Explain the active subset in the tooltip.
+  Disabling excludes these tools from subsequent requests and blocks new dispatches.
+  Enabling never grants permissions or bypasses proxy, approval or content policies.
+- Brain opens the context policy popup. A new chat can inherit the assistant
+  default or choose any policy. The first accepted prompt locks the choice.
+  Show the active policy in the tooltip and the locked popup. Keep the helper
+  setting for Smart. Offer retry against completed history when a reducing
+  policy reports an error or the draft overflows.
+- Give other configured tool groups direct toggles where space permits.
+- Flexible space.
+- Effort shows a gauge icon, the selected value and a dropdown only for models
+  offering effort.
+  Include Default and exactly the supported choices. Respect chat overrides and
+  distinguish inherited from explicit settings. Do not invent effort levels for a
+  binary reasoning switch or a token budget. Re-evaluate on provider/model change
+  and never forward stale options. Settings affect the next request.
+- Microphone reuses icons/voice.svg and the existing recording workflow. Insert
+  transcription into the editable draft without sending.
+- Keep the existing Send/Stop button and cancellation behavior at far right.
+
+Expose on/off state through shape or checkmark as well as color. Use accessible names,
+tooltips, keyboard navigation and visible focus. Use app palette, font, uiScale and
+Themes.cornerRadius. At narrow widths move secondary controls into a labeled overflow
+menu with checked states. Preserve mic and Send/Stop. Keep popups within the window.
+
+## Context meter
+
+Place a slim horizontal progress bar directly below the editor above the toolbar.
+Show used and free tokens with a compact label, e.g. "12,288 used · 20,480 free".
+Expose capacity, percentage, output reservation and remaining usable input on hover,
+focus and accessible description. Free = capacity minus occupied input, floored at zero.
+Subtract reserved output once for remaining input when the window is shared.
+Use the effective configured window for the selected endpoint and model.
+
+Count the actual next prompt including instructions, active history, summaries,
+tool schemas/results, attachments, template overhead and draft. Debounce edits and
+discard stale async counts. Never transmit drafts just to update the meter.
+Mark estimates with ≈. Show unknown when unavailable and omit a misleading fill.
+Update after history changes, model switches, tool changes and compaction.
+Warn when the reply reservation no longer fits. Explain known overflow and offer
+shortening the draft, changing model or managing context. Never silently drop text.
+Cumulative billed tokens have no role in this calculation.
+
+## Assistant answer footer
+
+Put a compact row under each completed answer, aligned to its text. Keep Info at
+the far right. Collapse lower-priority actions into More on narrow windows.
+Preserve selection while streaming. Show stopped/failed state for partial answers.
+Prevent competing generations and destructive edits during an affected operation.
+
+- Copy opens Plain text (rendered text preserving code and line breaks), Markdown
+  (original answer source), JSON (valid object with role, content and available
+  model identifier). Exclude reasoning, hidden prompts, credentials and tool internals.
+- Read aloud speaks the visible answer with the configured speech service. Toggle
+  to Stop during playback. Stop on deletion or chat switch.
+- Regenerate repeats the originating prompt with the same model and settings.
+- Answer with another model opens a provider/model picker for the same prompt.
+  Validate capabilities and privacy again. Keep the chat default unchanged.
+  Both operations use history up to and including that prompt, excluding the old
+  answer and later turns. Retain alternatives with model labels and previous/next
+  controls. Only the selected answer enters subsequent context. For a turn with
+  descendants create a branch before changing its answer. Never silently replay
+  side-effecting tools.
+- Translate offers a target language and displays the translation separately.
+  Preserve the source and keep the translation out of future prompts by default.
+- Save to note opens the Notes editor with a copy of the answer Markdown and an
+  editable title. Save explicitly. Cancel leaves no record.
+- Delete confirms the scope, removes this answer from the view and underlying chat
+  history, including its associated tool exchanges, and invalidates derived summaries,
+  cached prompts and reusable model sessions containing it. Preserve the user prompt
+  and unrelated turns. If alternatives remain, make the new selection explicit.
+  Rebuild valid context before sending again. Report failures without pretending
+  deletion succeeded. Explain that independent notes, branches and exported copies
+  remain. Deletion cannot retract content already sent to a provider.
+- More contains Branch (new chat through this answer, same privacy mode), Save
+  (answer only to a local file), Export (choose format and scope, answer or thread
+  through this answer). Support plain text, Markdown and JSON.
+- Info opens an anchored popup with columns Input tokens, Output tokens and Cost.
+  Rows show This interaction and Conversation. On the newest answer this gives
+  the latest interaction. Older answers show their own interaction. Identify the
+  provider/model and distinguish totals from current context occupancy.
+
+Group invocation records by interaction, including tool-loop calls and attributed
+helper work. Give regenerated alternatives distinct interaction IDs. Count each
+invocation once in conversation totals, including failed/cancelled usage when
+reported. Switching answers or deleting content must not rewrite actual usage.
+Do not charge copied branch history again. Show unknown separately from zero,
+mark partial totals, group provider-reported decimal costs by currency and never
+infer prices. Keep memory-only usage in RAM.
+
+## Notes and privacy
+
+Provide a Notes destination with list/add on the left and selected Markdown editor
+on the right. Support create, open, edit, rename, delete with confirmation and a
+clear empty state. Use responsive single-pane navigation at narrow widths. Keep
+unsaved edits through resize and prompt before discarding. Store persistent notes
+in the current profile. A note is independent and never automatically added to
+model context. Private chats offer session-only notes, visibly marked and cleared
+with their private session. Never silently persist private content.
+
+Apply existing backend restrictions to every action, including clipboard, speech,
+translation, notes, branch, save and export. Explain unavailable actions. Never
+let a secondary action bypass restrictedContent or expose hidden model data.
+
+## Acceptance checks
+
+- Exercise light/dark/Auto, enlarged scale, narrow layout, keyboard-only operation,
+  dictation into an existing draft, IME composition, streaming and cancellation.
+- Switch between effort-capable and unsupported models. Verify effective outbound
+  settings, individual and full reset, missing tools and independent toggle states.
+- Test exact, estimated, unknown and overflowing windows, stale counts and helper
+  failure. Verify 12,288 of 32,768 leaves 20,480 free and 16,384 usable with 4,096 reserved.
+- Inspect the next serialized request after switching alternatives, branching and
+  deleting a summarized answer. Reopen persistent chat and check deletion survives.
+- Round-trip Unicode and fenced code in copy formats. Test speech cancellation,
+  translation isolation, Notes save/cancel/reopen/delete and private session cleanup.
+- Test multi-call turns, retries, unknown usage, zero cost, mixed currencies,
+  restricted content and absence of private data from persistent storage.

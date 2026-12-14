@@ -34,6 +34,20 @@ Pane {
         return rows
     }
 
+    readonly property bool localProvider: provider.type === "local-llama"
+    readonly property var residencyGroups: {
+        const listed = catalog.providers.find(entry => entry.id === providerId)
+        return listed && localProvider ? catalog.residencyGroups(listed.id) : []
+    }
+    property int runtimeRevision: 0
+
+    Timer {
+        interval: 500
+        running: pane.visible && pane.localProvider
+        repeat: true
+        onTriggered: ++pane.runtimeRevision
+    }
+
     property string selectedId: ""
     property var collapsedGroups: []
     onProviderIdChanged: collapsedGroups = []
@@ -60,11 +74,18 @@ Pane {
         catalog.clearError()
         modelDialog.providerId = providerId
         modelDialog.editing = nativeId.length > 0
-        modelFields.reset(modelDialog.editing ? catalog.settingsForModel(providerId, nativeId) : ({}))
+        const settings = modelDialog.editing ? catalog.settingsForModel(providerId, nativeId) : ({})
+        modelDialog.nativeId = nativeId
+        modelFields.reset(settings)
+        modelDialog.localAvailable = settings.localAvailable ?? false
+        modelGroup.currentIndex = modelGroup.indexOfValue(settings.residencyGroup ?? "")
+        modelLoadOptions.reset(settings.localLoadOptions ?? ({}))
         modelDialog.open()
     }
 
     function openProviderMenu(provider: var) {
+        if (provider.type === "local-llama")
+            return
         providerMenu.entry = provider
         providerMenu.popup()
     }
@@ -81,6 +102,8 @@ Pane {
                 modelDialog.close()
             if (deleteDialog.visible)
                 deleteDialog.close()
+            if (residencyDialog.visible)
+                residencyDialog.close()
         }
     }
 
@@ -118,17 +141,68 @@ Pane {
                     id: providerRow
                     required property var modelData
 
+                    readonly property var deployment: {
+                        switch (modelData.deployment) {
+                        case 0:
+                            return {icon: "icons/server.svg", description: qsTr("Embedded llama. Runs on this device for private chats.")}
+                        case 1:
+                            return {
+                                icon: "icons/server.svg",
+                                description: modelData.enabled
+                                    ? qsTr("Private server (localhost or LAN). An enabled streaming text model can be used in private chats.")
+                                    : qsTr("Private server (localhost or LAN). Enable this provider to use its streaming text models in private chats.")
+                            }
+                        case 2:
+                            return {
+                                icon: "icons/network.svg",
+                                description: qsTr("External server. The endpoint is treated as outside your private infrastructure. Unavailable for private chats.")
+                            }
+                        case 3:
+                            return {
+                                icon: "icons/cloud.svg",
+                                description: qsTr("Cloud server. Configured as a hosted inference service. Unavailable for private chats.")
+                            }
+                        default:
+                            return {icon: "icons/info.svg", description: qsTr("Unknown deployment. Unavailable for private chats.")}
+                        }
+                    }
+
                     width: providerList.width
                     height: Math.max(implicitHeight, 38 * pane.uiScale)
                     enabled: !pane.catalog.busy
+                    hoverEnabled: true
                     highlighted: modelData.id === pane.providerId
                     Accessible.name: modelData.name
-                    contentItem: Label {
-                        text: providerRow.modelData.name
-                        textFormat: Text.PlainText
-                        color: providerRow.highlighted ? palette.highlightedText : palette.text
-                        elide: Text.ElideRight
-                        verticalAlignment: Text.AlignVCenter
+                    Accessible.description: deployment.description
+                    contentItem: RowLayout {
+                        spacing: 6 * pane.uiScale
+
+                        ToolButton {
+                            enabled: false
+                            Accessible.ignored: true
+                            Layout.preferredWidth: 18 * pane.uiScale
+                            padding: 0
+                            icon.source: providerRow.deployment.icon
+                            icon.width: 16 * pane.uiScale
+                            icon.height: 16 * pane.uiScale
+                            icon.color: providerRow.highlighted ? providerRow.palette.highlightedText : providerRow.palette.text
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            text: providerRow.modelData.name
+                            textFormat: Text.PlainText
+                            color: providerRow.highlighted ? providerRow.palette.highlightedText : providerRow.palette.text
+                            elide: Text.ElideRight
+                            verticalAlignment: Text.AlignVCenter
+                        }
+                    }
+                    RoundedToolTip {
+                        uiScale: pane.uiScale
+                        delay: 500
+                        visible: providerRow.hovered || providerRow.visualFocus
+                        text: providerRow.deployment.description
                     }
                     background: Rectangle {
                         radius: Themes.cornerRadius * pane.uiScale
@@ -191,7 +265,7 @@ Pane {
 
                 Label {
                     Layout.fillWidth: true
-                    text: pane.provider.endpoint ?? ""
+                    text: pane.provider.type === "local-llama" ? qsTr("Local library") : (pane.provider.endpoint ?? "")
                     textFormat: Text.PlainText
                     elide: Text.ElideRight
                 }
@@ -207,9 +281,35 @@ Pane {
                     }
 
                     Button {
-                        text: qsTr("Refresh")
-                        enabled: !pane.catalog.busy && pane.provider.enabled === true && pane.provider.discovery === true
+                        text: pane.localProvider ? qsTr("Rescan") : qsTr("Refresh")
+                        enabled: !pane.catalog.busy && (pane.localProvider ||
+                            (pane.provider.enabled === true && pane.provider.discovery === true))
                         onClicked: pane.catalog.refreshProvider(pane.providerId)
+                    }
+
+                    Button {
+                        visible: pane.localProvider
+                        text: qsTr("Add existing model(s)…")
+                        enabled: !pane.catalog.busy
+                        onClicked: pane.catalog.chooseLocalFiles(pane.providerId, false)
+                    }
+
+                    Button {
+                        visible: pane.localProvider
+                        text: qsTr("Add model directory…")
+                        enabled: !pane.catalog.busy
+                        onClicked: pane.catalog.chooseLocalFiles(pane.providerId, true)
+                    }
+
+                    Button {
+                        visible: pane.localProvider
+                        text: qsTr("Residency groups…")
+                        enabled: !pane.catalog.busy
+                        onClicked: {
+                            groupSelector.currentIndex = 0
+                            residencyDialog.resetFields()
+                            residencyDialog.open()
+                        }
                     }
 
                     Button {
@@ -249,6 +349,7 @@ Pane {
 
                 Button {
                     text: qsTr("+ Add model")
+                    visible: pane.provider.type !== "local-llama"
                     enabled: !pane.catalog.busy
                     onClicked: pane.editModel("")
                 }
@@ -257,7 +358,8 @@ Pane {
             Label {
                 visible: pane.providerId.length > 0 && pane.groups.length === 0
                 Layout.fillWidth: true
-                text: qsTr("No models yet. Refresh the catalog or add a model by ID.")
+                text: pane.provider.type === "local-llama" ? qsTr("Add existing GGUF models or register a model directory.")
+                    : qsTr("No models yet. Refresh the catalog or add a model by ID.")
                 wrapMode: Text.Wrap
             }
 
@@ -376,9 +478,16 @@ Pane {
                                     }
 
                                     Label {
-                                        visible: text !== variant.item.name
+                                        visible: pane.localProvider || text !== variant.item.name
                                         Layout.fillWidth: true
-                                        text: variant.item.nativeId
+                                        text: {
+                                            if (!pane.localProvider)
+                                                return variant.item.nativeId
+                                            const revision = pane.runtimeRevision
+                                            const runtime = pane.catalog.localModelState(pane.providerId, variant.item.nativeId)
+                                            return variant.item.available ? qsTr("Files available · %1").arg(runtime)
+                                                : qsTr("Files unavailable · %1").arg(runtime)
+                                        }
                                         textFormat: Text.PlainText
                                         font.pointSize: pane.font.pointSize * 0.9
                                         elide: Text.ElideRight
@@ -520,6 +629,7 @@ Pane {
 
     Dialog {
         id: providerDialog
+        objectName: "modelProviderDialog"
 
         property string currentId: ""
         property string type: ""
@@ -554,6 +664,7 @@ Pane {
 
                     ItemDelegate {
                         id: providerType
+                        objectName: "modelProviderType-" + modelData.key
                         required property var modelData
 
                         Layout.fillWidth: true
@@ -588,11 +699,13 @@ Pane {
 
                 ProviderFields {
                     id: providerFields
+                    objectName: "modelProviderFields"
                     Layout.fillWidth: true
                     visible: !providerDialog.choosing
                     enabled: !pane.catalog.busy
                     uiScale: pane.uiScale
                     existing: providerDialog.currentId.length > 0
+                    embedded: providerDialog.type === "local-llama"
                     onConnectionEdited: pane.catalog.discardPreview()
                 }
 
@@ -665,6 +778,7 @@ Pane {
 
             Button {
                 visible: !providerDialog.choosing
+                objectName: "saveModelProvider"
                 text: qsTr("Save provider")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                 onClicked: pane.catalog.saveProvider(providerFields.settings(providerDialog.currentId, providerDialog.type))
@@ -673,10 +787,117 @@ Pane {
     }
 
     Dialog {
+        id: residencyDialog
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(490 * pane.uiScale, parent.width - 16 * pane.uiScale)
+        height: Math.min(implicitHeight, parent.height - 16 * pane.uiScale)
+        modal: true
+        closePolicy: pane.catalog.busy ? Popup.NoAutoClose : Popup.CloseOnEscape
+        title: qsTr("Residency groups")
+
+        function resetFields() {
+            const group = pane.residencyGroups[groupSelector.currentIndex]
+            residencyName.text = group?.name ?? ""
+            groupCapacity.value = group?.capacity ?? 1
+            idleSeconds.text = group?.idleSeconds ?? ""
+            groupOptions.reset(group?.loadOptions ?? ({}))
+        }
+
+        contentItem: ScrollView {
+            id: residencyScroll
+            implicitHeight: residencyForm.implicitHeight
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: residencyForm
+                width: residencyScroll.availableWidth
+                enabled: !pane.catalog.busy
+                spacing: 6 * pane.uiScale
+
+                ComboBox {
+                    id: groupSelector
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Residency group")
+                    model: pane.residencyGroups.map(group => group.name).concat([qsTr("New group…")])
+                    onActivated: residencyDialog.resetFields()
+                }
+                TextField {
+                    id: residencyName
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Group name")
+                    placeholderText: qsTr("Group name")
+                }
+                Label { text: qsTr("Maximum resident models") }
+                SpinBox {
+                    id: groupCapacity
+                    from: 1
+                    to: 128
+                    editable: true
+                    Accessible.name: qsTr("Maximum resident models")
+                }
+                TextField {
+                    id: idleSeconds
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Idle timeout in seconds")
+                    placeholderText: qsTr("Idle timeout in seconds (optional)")
+                    validator: IntValidator { bottom: 1 }
+                }
+                LocalLoadFields {
+                    id: groupOptions
+                    Layout.fillWidth: true
+                    uiScale: pane.uiScale
+                }
+                Label {
+                    visible: text.length > 0
+                    Layout.fillWidth: true
+                    text: pane.catalog.error
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
+        footer: DialogButtonBox {
+            standardButtons: Dialog.Cancel
+            enabled: !pane.catalog.busy
+            onRejected: residencyDialog.close()
+            Button {
+                text: qsTr("Save group")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: pane.catalog.saveResidencyGroup(pane.providerId, {
+                    id: pane.residencyGroups[groupSelector.currentIndex]?.id ?? "",
+                    name: residencyName.text,
+                    capacity: groupCapacity.value,
+                    idleSeconds: idleSeconds.text,
+                    loadOptions: groupOptions.settings()
+                })
+            }
+        }
+    }
+
+    Dialog {
+        id: removeLocalDialog
+        property string nativeId: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        title: qsTr("Remove from library?")
+        standardButtons: Dialog.Cancel | Dialog.Ok
+        onAccepted: {
+            modelDialog.close()
+            pane.catalog.removeLocalModel(modelDialog.providerId, nativeId)
+        }
+    }
+
+    Dialog {
         id: modelDialog
 
         property string providerId: ""
         property bool editing: false
+        property string nativeId: ""
+        property bool localAvailable: false
+        readonly property bool local: editing && pane.localProvider
 
         parent: Overlay.overlay
         anchors.centerIn: parent
@@ -697,6 +918,55 @@ Pane {
                 width: modelScroll.availableWidth
                 spacing: 8 * pane.uiScale
                 enabled: !pane.catalog.busy
+
+                Label {
+                    visible: modelDialog.local
+                    text: qsTr("Residency group")
+                }
+                ComboBox {
+                    id: modelGroup
+                    visible: modelDialog.local
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Residency group")
+                    model: pane.residencyGroups
+                    textRole: "name"
+                    valueRole: "id"
+                }
+                LocalLoadFields {
+                    id: modelLoadOptions
+                    visible: modelDialog.local
+                    Layout.fillWidth: true
+                    uiScale: pane.uiScale
+                }
+                Flow {
+                    visible: modelDialog.local
+                    Layout.fillWidth: true
+                    spacing: 6 * pane.uiScale
+
+                    Button {
+                        text: qsTr("Locate…")
+                        onClicked: {
+                            modelDialog.close()
+                            pane.catalog.chooseLocalFiles(modelDialog.providerId, false, modelDialog.nativeId)
+                        }
+                    }
+                    Button {
+                        text: qsTr("Load")
+                        enabled: modelDialog.localAvailable
+                        onClicked: pane.catalog.setLocalModelLoaded(modelDialog.providerId, modelDialog.nativeId, true)
+                    }
+                    Button {
+                        text: qsTr("Unload")
+                        onClicked: pane.catalog.setLocalModelLoaded(modelDialog.providerId, modelDialog.nativeId, false)
+                    }
+                    Button {
+                        text: qsTr("Remove from library")
+                        onClicked: {
+                            removeLocalDialog.nativeId = modelDialog.nativeId
+                            removeLocalDialog.open()
+                        }
+                    }
+                }
 
                 ModelFields {
                     id: modelFields
@@ -724,7 +994,14 @@ Pane {
             Button {
                 text: modelDialog.editing ? qsTr("Save model") : qsTr("Add model")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
-                onClicked: pane.catalog.saveModel(modelFields.settings(modelDialog.providerId))
+                onClicked: {
+                    const settings = modelFields.settings(modelDialog.providerId)
+                    if (modelDialog.local) {
+                        settings.residencyGroup = modelGroup.currentValue
+                        settings.localLoadOptions = modelLoadOptions.settings()
+                    }
+                    pane.catalog.saveModel(settings)
+                }
             }
         }
     }

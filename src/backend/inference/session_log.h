@@ -24,17 +24,6 @@ struct SessionLog {
         return accepts(logfault::LogLevel::TRACE);
     }
 
-    bool fileTraceEnabled() const
-    {
-        return accepts_file(logfault::LogLevel::TRACE);
-    }
-
-    void traceFile(const QString &text) const
-    {
-        if (fileTraceEnabled())
-            file_handler->LogMessage(logfault::Message{text.toStdString(), logfault::LogLevel::TRACE});
-    }
-
     void write(logfault::LogLevel level, const QString &text) const
     {
         const auto in_app = accepts_in_app(level);

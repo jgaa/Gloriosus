@@ -14,6 +14,7 @@ struct ReasoningOptions {
     std::optional<bool> enabled;
     std::optional<Effort> effort;
     std::optional<quint64> token_budget;
+    std::optional<QString> provider_effort;
 };
 
 /** @brief Canonical inference preferences, merged before adapter invocation.

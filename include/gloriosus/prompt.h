@@ -23,6 +23,7 @@ struct ExpandedPrompt {
     QStringList warnings;
     QString effective_template;
     QStringList context;
+    QString parent_template; ///< Effective template before the edited layer.
 };
 
 } // namespace gloriosus

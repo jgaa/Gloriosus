@@ -21,7 +21,7 @@ Pane {
 
             Label {
                 Layout.fillWidth: true
-                text: qsTr("Log")
+                text: qsTr("Log viewer")
                 font.bold: true
             }
 

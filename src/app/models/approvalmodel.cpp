@@ -1,5 +1,7 @@
 #include "approvalmodel.h"
 
+#include <gloriosus/logging.h>
+
 #include <QJsonDocument>
 #include <QTimer>
 
@@ -51,10 +53,17 @@ QCoro::Task<void> ApprovalModel::refresh()
                 if (approval.effects & static_cast<quint32>(effect))
                     effects.append(label);
             rows.append(QVariantMap{
+                {"inbound", approval.content_review.has_value()},
+                {"restricted", approval.content_review.has_value() ||
+                    !contentMayPersist(approval.input_retention, StoragePolicy::Persistent)},
+                {"source", approval.content_review ? approval.content_review->source : QString{}},
+                {"findings", approval.content_review ? approval.content_review->findings : QString{}},
                 {"id", approval.id.toString(QUuid::WithoutBraces)}, {"chat", chat},
+                {"sequence", approval.sequence},
                 {"tool", approval.tool.name_space + u'/' + approval.tool.name},
                 {"destination", approval.destination}, {"effects", effects.join(u'\n')},
-                {"arguments", QString::fromUtf8(QJsonDocument(approval.arguments).toJson(QJsonDocument::Indented)).trimmed()},
+                {"route", approval.route_description}, {"specificOnly", !approval.route_binding.isEmpty()},
+                {"arguments", approval.arguments.isEmpty() ? QString{} : QString::fromUtf8(QJsonDocument(approval.arguments).toJson(QJsonDocument::Indented)).trimmed()},
                 {"payload", approval.payload_disclosure}, {"canRemember", approval.can_remember},
                 {"canAlways", approval.can_remember && approval.persistent_chat}
             });
@@ -71,6 +80,11 @@ QCoro::Task<void> ApprovalModel::refresh()
         // Queue the refresh after the current coroutine has returned to its owner.
         QTimer::singleShot(0, this, [this] { refreshSoon(); });
     }
+}
+
+void ApprovalModel::presented(int sequence) const
+{
+    LFLOG_DEBUG << "Approval #" << sequence << " displayed in the chat dialog";
 }
 
 QString ApprovalModel::nextChat()
@@ -94,6 +108,12 @@ void ApprovalModel::resolve(const QString &id, int decision, int scope)
     if (!stopped_ && !busy_)
         command_ = run(approvals_.resolve(QUuid{id}, static_cast<ApprovalDecision>(decision),
                                           static_cast<ApprovalScope>(scope)), false);
+}
+
+void ApprovalModel::resolveContent(const QString &id, int decision)
+{
+    if (!stopped_ && !busy_)
+        command_ = run(approvals_.resolveContent(QUuid{id}, static_cast<ContentDecision>(decision)), false);
 }
 
 void ApprovalModel::resetGrants()

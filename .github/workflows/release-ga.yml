@@ -1,0 +1,86 @@
+name: Release GA
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release-ga
+
+jobs:
+  release:
+    name: Publish the current version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the latest successful Flatpak for this version
+        id: bundle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(sed -nE 's/^project\(Gloriosus VERSION ([0-9]+\.[0-9]+\.[0-9]+) LANGUAGES CXX\)$/\1/p' CMakeLists.txt)"
+          if [[ -z "$version" ]]; then
+            echo 'Failed to read the Gloriosus version from CMakeLists.txt' >&2
+            exit 1
+          fi
+
+          tag="v$version"
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Tag $tag already exists" >&2
+            exit 1
+          fi
+
+          artifact="gloriosus-flatpak-$version"
+          # Use push runs only. Their artifacts were built from commits on main.
+          runs="$(gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/flatpak.yml/runs?branch=main&event=push&status=success&per_page=100" \
+            --jq '.workflow_runs[] | [.run_number, .id, .head_sha] | @tsv' | sort -k1,1nr)"
+
+          while IFS=$'\t' read -r _ run_id build_commit; do
+            if [[ -z "$run_id" ]] || ! git merge-base --is-ancestor "$build_commit" HEAD; then
+              continue
+            fi
+            artifact_id="$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts?name=$artifact" \
+              --jq '.artifacts[] | select(.expired == false) | .id')"
+            if [[ -n "$artifact_id" ]]; then
+              printf 'run_id=%s\ncommit=%s\nartifact=%s\ntag=%s\nfile=gloriosus-%s.flatpak\n' \
+                "$run_id" "$build_commit" "$artifact" "$tag" "$version" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done <<< "$runs"
+
+          echo "No successful main build has an unexpired Flatpak artifact for $tag" >&2
+          exit 1
+
+      - name: Download the build artifact
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.bundle.outputs.run_id }}
+          ARTIFACT: ${{ steps.bundle.outputs.artifact }}
+          BUNDLE: ${{ steps.bundle.outputs.file }}
+        run: |
+          gh run download "$RUN_ID" --name "$ARTIFACT" --dir release-artifact
+          test -s "release-artifact/$BUNDLE"
+
+      - name: Publish the GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.bundle.outputs.tag }}
+          BUILD_COMMIT: ${{ steps.bundle.outputs.commit }}
+          BUNDLE: ${{ steps.bundle.outputs.file }}
+        run: |
+          gh release create "$TAG" "release-artifact/$BUNDLE" \
+            --target "$BUILD_COMMIT" --title "Gloriosus $TAG" --generate-notes

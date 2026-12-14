@@ -1,5 +1,6 @@
 #include "native.h"
 
+#include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
 #include <QRegularExpression>
@@ -131,10 +132,16 @@ class Calculator final : public IToolProvider {
 public:
     QCoro::Task<std::vector<ToolDescriptor>> discover(ExecutionContext) override
     {
-        co_return std::vector<ToolDescriptor>{{
+        co_return builtInTools();
+    }
+
+    std::vector<ToolDescriptor> builtInTools() const override
+    {
+        return {{
             {QStringLiteral("native.math"), QStringLiteral("calculate")},
             QStringLiteral("Evaluate decimal arithmetic using +, -, *, /, ^ and parentheses. Binary64 precision."),
-            object({{"expression", string(1024)}}, {"expression"}), QStringLiteral("1"), 0
+            object({{"expression", string(1024)}}, {"expression"}), QStringLiteral("1"), 0,
+            QCoreApplication::translate("BuiltInTools", "Works out arithmetic, including powers and expressions with parentheses.")
         }};
     }
 
@@ -219,25 +226,35 @@ public:
     QCoro::Task<std::vector<ToolDescriptor>> discover(ExecutionContext context) override
     {
         const auto access = executions_.toolAccess(context.id);
+        auto descriptors = builtInTools();
+        if (!access || !access->clock.isValid()) {
+            std::erase_if(descriptors, [](const auto &tool) { return tool.id.name == "get_current_time"; });
+        }
+        co_return descriptors;
+    }
+
+    std::vector<ToolDescriptor> builtInTools() const override
+    {
         const auto time = string(19);
         const auto timezone = string(128);
-        std::vector<ToolDescriptor> descriptors{
+        return {
             entry(QStringLiteral("date_calculate"),
                 QStringLiteral("Add calendar or elapsed units to YYYY-MM-DDTHH:mm:ss in an IANA zone or UTC. Calendar days preserve local time; elapsed days are 86400 seconds. Reject DST gaps and ambiguity."),
                 object({{"datetime", time}, {"timezone", timezone},
                         {"amount", QJsonObject{{"type", "integer"}, {"minimum", -10000}, {"maximum", 10000}}},
                         {"unit", string(7, {"seconds", "minutes", "hours", "days", "weeks", "months", "years"})},
                         {"mode", string(8, {"calendar", "elapsed"})}},
-                    {"datetime", "timezone", "amount", "unit", "mode"})),
+                    {"datetime", "timezone", "amount", "unit", "mode"}),
+                QCoreApplication::translate("BuiltInTools", "Adds or subtracts time from a date. For example, it can find the date three weeks from today.")),
             entry(QStringLiteral("convert_timezone"),
                 QStringLiteral("Convert YYYY-MM-DDTHH:mm:ss from one IANA zone or UTC to another. Reject ambiguous or skipped source times."),
                 object({{"datetime", time}, {"from_timezone", timezone}, {"to_timezone", timezone}},
-                    {"datetime", "from_timezone", "to_timezone"}))
+                    {"datetime", "from_timezone", "to_timezone"}),
+                QCoreApplication::translate("BuiltInTools", "Shows what the same moment looks like in another time zone.")),
+            entry(QStringLiteral("get_current_time"),
+                QStringLiteral("Return the current time in the execution's authorized time zone."), object({}, {}),
+                QCoreApplication::translate("BuiltInTools", "Reads the current date and time in the time zone the app allows for this chat."))
         };
-        if (access && access->clock.isValid())
-            descriptors.push_back(entry(QStringLiteral("get_current_time"),
-                QStringLiteral("Return the current time in the execution's authorized time zone."), object({}, {})));
-        co_return descriptors;
     }
 
     QCoro::Task<ToolResult> invoke(ToolId id, QString, ToolTarget, ToolInvocation invocation, ExecutionContext context) override
@@ -260,9 +277,10 @@ public:
     }
 
 private:
-    static ToolDescriptor entry(QString name, QString description, QJsonObject schema)
+    static ToolDescriptor entry(QString name, QString description, QJsonObject schema, QString user_description)
     {
-        return {{QStringLiteral("native.time"), std::move(name)}, std::move(description), std::move(schema), QStringLiteral("1"), 0};
+        return {{QStringLiteral("native.time"), std::move(name)}, std::move(description), std::move(schema),
+                QStringLiteral("1"), 0, std::move(user_description)};
     }
 
     const execution::Registry &executions_;

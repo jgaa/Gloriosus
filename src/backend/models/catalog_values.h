@@ -10,6 +10,7 @@ void validate(const ProviderConfig &config);
 void validate(const CredentialUpdate &credential);
 void validate(const ModelConfig &config);
 void validate(const ModelId &id);
+void validate_inference_defaults(const InferenceOptions &defaults);
 void validate_native_id(const QString &id);
 
 QString encode(const QJsonObject &options);

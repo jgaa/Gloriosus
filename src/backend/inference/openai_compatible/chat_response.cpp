@@ -125,6 +125,23 @@ QCoro::Task<void> ChatResponse::publish(quint64 part, InferenceEvent::Payload pa
     co_await sink_.publish(InferenceEvent{part, std::move(payload)}, cancellation_);
 }
 
+QCoro::Task<void> ChatResponse::consume(QByteArray chunk)
+{
+    if (!streaming_) {
+        json_.append(chunk);
+        co_return;
+    }
+    auto batch = parser_.feed(chunk);
+    for (const auto &event : batch.events) {
+        require(!terminal_ && event.type == "message", "Unexpected event from the inference provider.");
+        if (event.data == "[DONE]")
+            terminal_ = true;
+        else
+            co_await json(event.data);
+    }
+    require(!batch.failed, "The inference event stream exceeded a framing limit.");
+}
+
 QCoro::Task<void> ChatResponse::json(QByteArrayView bytes)
 {
     QJsonParseError error;
@@ -225,6 +242,10 @@ QCoro::Task<void> ChatResponse::tool(QJsonObject value, int position)
 
 QCoro::Task<InferenceResult> ChatResponse::finish()
 {
+    if (streaming_)
+        require(parser_.finish() && terminal_, "The inference event stream ended without a terminal marker.");
+    else
+        co_await json(json_);
     using Reason = InferenceResult::FinishReason;
     require(!result_.native_finish_reason.isEmpty(), "Missing inference finish reason.");
     require(calls_.empty() == (result_.finish_reason != Reason::ToolCalls),

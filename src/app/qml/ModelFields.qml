@@ -47,6 +47,8 @@ ColumnLayout {
             inheritedGroup: inherited.inheritedGroup,
             inheritedDescription: inherited.inheritedDescription,
             inheritedContext: inherited.inheritedContext,
+            trainingContext: inherited.trainingContext,
+            discoveredUnloaded: inherited.discoveredUnloaded,
             inheritedInputLimit: inherited.inheritedInputLimit,
             inheritedOutputLimit: inherited.inheritedOutputLimit,
             inheritedTemperature: inherited.inheritedTemperature,
@@ -155,6 +157,14 @@ ColumnLayout {
             text: qsTr("Capabilities")
             font.bold: true
             Accessible.role: Accessible.Heading
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: (fields.inherited.discoveredUnloaded ?? false) &&
+                     (fields.inherited.trainingContext?.length ?? 0) > 0
+            text: qsTr("This model was unloaded at the last refresh. Refresh again once the server loads it to read its runtime capabilities.")
+            wrapMode: Text.Wrap
         }
 
         Repeater {
@@ -271,6 +281,13 @@ ColumnLayout {
             placeholderText: fields.inherited.inheritedContext || qsTr("Inherit")
             inputMethodHints: Qt.ImhDigitsOnly
             selectByMouse: true
+        }
+
+        Label {
+            Layout.fillWidth: true
+            visible: (fields.inherited.trainingContext?.length ?? 0) > 0
+            text: qsTr("Training context: %1 tokens").arg(fields.inherited.trainingContext ?? "")
+            wrapMode: Text.Wrap
         }
 
         Label {

@@ -13,3 +13,11 @@
 [submodule "externals/luau"]
 	path = externals/luau
 	url = https://github.com/luau-lang/luau.git
+[submodule "externals/whisper.cpp"]
+	path = externals/whisper.cpp
+	url = https://github.com/ggml-org/whisper.cpp.git
+	branch = master
+[submodule "externals/ggml"]
+	path = externals/ggml
+	url = https://github.com/ggml-org/ggml.git
+	branch = master

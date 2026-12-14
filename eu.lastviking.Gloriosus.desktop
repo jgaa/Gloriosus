@@ -3,6 +3,6 @@ Type=Application
 Name=Gloriosus
 Comment=AI agent desktop application
 Exec=gloriosus
-Icon=applications-utilities
+Icon=eu.lastviking.Gloriosus
 Terminal=false
 Categories=Utility;

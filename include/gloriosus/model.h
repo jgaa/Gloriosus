@@ -73,6 +73,7 @@ struct ModelDescriptor {
     QJsonObject metadata;
     QString group;
     InferenceOptions defaults; ///< Defaults advertised by the model deployment.
+    std::optional<quint64> training_context_tokens; ///< Informational context from the model weights.
 };
 
 /** @brief Explicit user overrides; absent fields inherit discovered/default values.

@@ -35,6 +35,14 @@ struct ProviderConfig {
     InferenceOptions defaults;
 };
 
+inline constexpr auto embedded_llama_type = "local-llama";
+
+inline bool private_inference_provider(ProviderConfig::Deployment deployment)
+{
+    return deployment == ProviderConfig::Deployment::LocalLibrary ||
+           deployment == ProviderConfig::Deployment::LocalServer;
+}
+
 /** @brief Credential update; write-only, never included in events or queries. */
 struct CredentialUpdate {
     enum class Action { Keep, Replace, Clear };

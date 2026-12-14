@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 9;
+    constexpr int latest_version = 18;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -76,6 +76,61 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
+
+    const auto remove_local_schema = R"sql(
+        DROP INDEX builtin_local_provider;
+        DROP TABLE local_model;
+        DROP TABLE local_model_directory;
+        DROP TABLE local_residency_group;
+        DROP TABLE excluded_local_model;
+        DELETE FROM provider_config WHERE type = 'local-llama';
+    )sql";
+    if (!run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
+        INSERT INTO provider_config VALUES ('fixture', 'openai-compatible', 'Fixture', 1, 1, 'http://localhost', 1, '{}', '{}');
+        INSERT INTO provider_credential VALUES ('fixture', 'fixture-key');
+        INSERT INTO model_config VALUES ('fixture', 'fixture-model', 1, 1, '{}', '{}');
+        INSERT INTO model_discovery VALUES ('fixture', 'fixture-model', '{}');
+        UPDATE config SET value=16 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, R"sql(
+        CREATE TEMP TABLE check_migration(ok INTEGER CHECK(ok=1));
+        INSERT INTO check_migration SELECT EXISTS (
+            SELECT 1 FROM provider_config AS p
+            JOIN provider_credential AS c ON c.provider_id=p.id
+            JOIN model_config AS m ON m.provider_id=p.id
+            JOIN model_discovery AS d USING (provider_id, model_id)
+            WHERE p.id='fixture' AND c.secret='fixture-key' AND d.descriptor='{}'
+        );
+    )sql")) {
+        std::cerr << "Provider migration did not preserve the credentials and catalog\n";
+        return 1;
+    }
+
+    if (!run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
+        INSERT INTO provider_config VALUES
+            ('13cdf252-6665-11ee-8c99-0242ac120002', 'local-llama', 'Old local', 1, 0, '', 1,
+                '{"version":1,"data":{"model_file":"/old/One.gguf"}}', '{}'),
+            ('23cdf252-6665-11ee-8c99-0242ac120002', 'local-llama', 'Other local', 1, 0, '', 1,
+                '{"version":1,"data":{"model_file":"/old/Two.gguf"}}', '{}');
+        INSERT INTO model_config VALUES
+            ('13cdf252-6665-11ee-8c99-0242ac120002', 'model', 0, 0, '{"name":"Custom"}', '{}');
+        UPDATE config SET value=17 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) ||
+        !run_sql(path, R"sql(
+        CREATE TEMP TABLE check_local(count INTEGER CHECK(count = 2));
+        INSERT INTO check_local SELECT count(*) FROM local_model l
+        JOIN model_config m USING(provider_id, model_id)
+        JOIN provider_config p ON p.id = l.provider_id
+        WHERE l.provider_id = '13cdf252-6665-11ee-8c99-0242ac120002'
+          AND json_extract(p.options, '$.data.model_file') IS NULL
+          AND ((l.model_id = 'model' AND json_extract(l.files, '$[0]') = '/old/One.gguf'
+            AND NOT m.enabled AND json_extract(m.overrides, '$.name') = 'Custom')
+            OR (l.model_id = '23cdf252-6665-11ee-8c99-0242ac120002'
+            AND json_extract(l.files, '$[0]') = '/old/Two.gguf'));
+    )sql")) {
+        std::cerr << "Version 17 did not migrate the embedded model registrations\n";
+        return 1;
+    }
 
     if (!run_sql(path, "UPDATE config SET value=2147483648 WHERE key='schema_version'") ||
         QCoro::waitFor(initialize_database(path)) || !has_version(path, 2147483648LL)) {
@@ -113,20 +168,42 @@ int main(int argc, char **argv)
         std::cerr << "Migration did not roll back and retry cleanly\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
+    const auto remove_chat_input_schema = R"sql(
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
+        DROP INDEX idx_inference_stats_conversation;
+        DROP TABLE conversation_alternatives;
+        DROP TABLE notes;
+        ALTER TABLE conversation_turns DROP COLUMN answer_snapshot;
+        ALTER TABLE conversation_turns DROP COLUMN prompt_parts;
+        ALTER TABLE conversations DROP COLUMN effort_model;
+        ALTER TABLE conversations DROP COLUMN effort_provider;
+        ALTER TABLE conversations DROP COLUMN automatic_context;
+        ALTER TABLE conversations DROP COLUMN context_mode;
+        ALTER TABLE conversations DROP COLUMN locked_context_mode;
+        ALTER TABLE assistants DROP COLUMN default_context_mode;
+        ALTER TABLE conversations DROP COLUMN translation_helper;
+        ALTER TABLE conversations DROP COLUMN context_helper;
+        ALTER TABLE conversations DROP COLUMN web_subset;
+        ALTER TABLE conversations DROP COLUMN enabled_tools;
+    )sql";
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT descriptor FROM model_discovery")) {
         std::cerr << "Version 2 did not upgrade to the discovery schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, "DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT outcome, cost_amount FROM inference_statistics")) {
         std::cerr << "Version 3 did not upgrade to the inference statistics schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, R"sql(
-        DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations;
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
+        DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
+        DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations;
         DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt');
         UPDATE config SET value=4 WHERE key='schema_version'
     )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
@@ -134,20 +211,85 @@ int main(int argc, char **argv)
         std::cerr << "Version 4 did not upgrade to the conversation history schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
+        DROP TRIGGER validate_chat_assistant_insert;
+        DROP TRIGGER validate_chat_assistant_update;
+        DROP TRIGGER protect_chat_assistant;
+        DROP INDEX conversation_assistant;
+        ALTER TABLE conversations DROP COLUMN last_model_id;
+        ALTER TABLE conversations DROP COLUMN last_provider_id;
+        ALTER TABLE conversations DROP COLUMN assistant_id;
+        DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
         ALTER TABLE conversations DROP COLUMN prompt_mode;
         ALTER TABLE conversation_turns DROP COLUMN tool_rounds;
         INSERT INTO conversations (id, title, updated_at, defaults, root_prompt)
             VALUES ('custom', 'Custom', 0, '{}', 'My prompt'), ('empty', 'Empty', 0, '{}', '');
-        DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt');
+        DROP TABLE web_search_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt');
         UPDATE config SET value=5 WHERE key='schema_version'
     )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, R"sql(
             CREATE TEMP TABLE check_prompts (count INTEGER CHECK(count = 2));
             INSERT INTO check_prompts SELECT count(*) FROM conversations WHERE prompt_mode=2
+                AND assistant_id=(SELECT value FROM config WHERE key='default_assistant_id')
                 AND ((id='custom' AND root_prompt='My prompt') OR (id='empty' AND root_prompt=''))
         )sql")) {
         std::cerr << "Version 5 did not preserve custom and empty prompts as replacements\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+        !run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN last_model_id;
+        ALTER TABLE conversations DROP COLUMN last_provider_id;
+        UPDATE config SET value=11 WHERE key='schema_version';
+        UPDATE conversations SET provider_id='explicit-provider', model_id='explicit-model' WHERE id='custom';
+        INSERT INTO conversation_turns (conversation_id, position, execution_id, prompt_id, prompt, reply_id, outcome)
+            VALUES ('custom', 0, 'old', 'prompt-0', 'old prompt', 'reply-0', 0),
+                   ('custom', 1, 'recent', 'prompt-1', 'new prompt', 'reply-1', 0);
+        INSERT INTO inference_statistics (id, execution_id, conversation_id, provider_id, model_id, started_at, outcome)
+            VALUES ('stat-0', 'old', 'custom', 'old-provider', 'old-model', 100, 0),
+                   ('stat-1', 'recent', 'custom', 'used-provider', 'used-model', 200, 0);
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_models (count INTEGER CHECK(count = 2));
+            INSERT INTO check_models SELECT count(*) FROM conversations
+            WHERE (id='custom' AND provider_id='explicit-provider' AND model_id='explicit-model'
+                AND last_provider_id='used-provider' AND last_model_id='used-model')
+                OR (id='empty' AND last_provider_id IS NULL AND last_model_id IS NULL);
+            CREATE TEMP TABLE check_composer (count INTEGER CHECK(count = 2));
+            INSERT INTO check_composer SELECT count(*) FROM conversations
+                WHERE enabled_tools=63 AND web_subset=3 AND NOT automatic_context
+                  AND context_helper IS NULL AND effort_model IS NULL;
+        )sql")) {
+        std::cerr << "Version 11 did not restore the actual model separately from the explicit choice\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN context_mode;
+        ALTER TABLE conversations DROP COLUMN locked_context_mode;
+        ALTER TABLE assistants DROP COLUMN default_context_mode;
+        UPDATE conversations SET automatic_context=1 WHERE id='custom';
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
+        UPDATE config SET value=14 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_policy (count INTEGER CHECK(count = 2));
+            INSERT INTO check_policy SELECT count(*) FROM conversations
+            WHERE (id='custom' AND context_mode=4 AND locked_context_mode=4)
+               OR (id='empty' AND context_mode IS NULL AND locked_context_mode IS NULL);
+        )sql")) {
+        std::cerr << "Version 14 did not migrate the Smart preference and freeze the existing chat\n";
+        return 1;
+    }
+    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
+        ALTER TABLE conversations DROP COLUMN workflow_instructions;
+        UPDATE config SET value=15 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
+        !run_sql(retry_path, R"sql(
+            CREATE TEMP TABLE check_workflows (count INTEGER CHECK(count = 2));
+            INSERT INTO check_workflows SELECT count(*) FROM conversations WHERE workflow_instructions IS NULL;
+        )sql")) {
+        std::cerr << "Version 15 did not preserve existing sessions as ordinary chats\n";
         return 1;
     }
     return 0;

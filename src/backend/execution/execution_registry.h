@@ -37,6 +37,7 @@ struct ToolPermission {
     QStringList destinations; ///< Exact allowed destinations for this execution.
     bool approval_required = false;
     bool public_https = false; ///< Native web tools only; still requires approval of the concrete request.
+    quint32 network_routes = static_cast<quint32>(NetworkRoute::Direct); ///< Opt in to proxy kinds in backend policy.
 };
 
 struct Policy {
@@ -51,6 +52,8 @@ struct Policy {
     std::optional<ConversationId> conversation;
     std::vector<ToolPermission> tools;
     QTimeZone tool_clock; ///< Invalid unless exact clock/time-zone information is allowed.
+    bool context_maintenance = false; ///< Scoped event tools and private diagnostics.
+    std::optional<ExecutionId> interaction; ///< Account an auxiliary execution under its originating interaction.
 };
 
 /** @brief Backend-owned authority, used on its owning event-loop thread.
@@ -90,6 +93,7 @@ public:
         QTimeZone clock;
         StoragePolicy storage;
         std::optional<ConversationId> conversation;
+        bool context_maintenance;
     };
 
     ExecutionId registerExecution(Policy policy);
@@ -97,6 +101,7 @@ public:
     bool chargeTool(ExecutionId id, qsizetype bytes, bool begin);
     Lease acquire(ExecutionId id, const ModelId &model);
     void cancel(ExecutionId id);
+    bool cancelled(ExecutionId id) const;
     void retire(ExecutionId id);
 
 private:

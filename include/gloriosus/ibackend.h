@@ -1,6 +1,7 @@
 #pragma once
 
 #include "iconversationservice.h"
+#include "iassistantservice.h"
 #include "imodelservice.h"
 #include "imediaservice.h"
 #include "ieventsource.h"
@@ -17,6 +18,7 @@ public:
     virtual ~IBackend() = default;
 
     virtual IConversationService& conversations() = 0;
+    virtual assistant::IAssistantService& assistants() = 0;
     virtual IModelService& models() = 0;
     virtual IMediaService& media() = 0;
     virtual IEventSource& events() = 0;

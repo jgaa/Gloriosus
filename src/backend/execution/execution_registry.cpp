@@ -17,11 +17,13 @@ ExecutionId Registry::registerExecution(Policy policy)
         budget.inactivity > 1h || budget.attempts == 0 || budget.attempts > 256 ||
         budget.per_attempt_output_tokens == 0 || budget.per_attempt_output_tokens > 1'000'000 ||
         budget.output_tokens == 0 || budget.output_tokens > 1'000'000 ||
-        budget.request_bytes <= 0 || budget.request_bytes > 4 * 1024 * 1024 ||
+        budget.request_bytes <= 0 || budget.request_bytes > 8 * 1024 * 1024 ||
         budget.response_bytes <= 0 || budget.response_bytes > 16 * 1024 * 1024 ||
         budget.tool_calls > 64 || budget.tool_bytes < 0 || budget.tool_bytes > 4 * 1024 * 1024 ||
         budget.tool_duration <= 0ms || budget.tool_duration > 60s || policy.tools.size() > 32 ||
         (policy.conversation && !policy.conversation->isValid()) ||
+        (policy.context_maintenance && (!policy.interaction || policy.purpose != Purpose::Helper)) ||
+        (policy.interaction && (!policy.interaction->isValid() || !policy.conversation || policy.purpose != Purpose::Helper)) ||
         (policy.chat_context_tokens && (*policy.chat_context_tokens == 0 || *policy.chat_context_tokens > 1'000'000)) ||
         (policy.purpose != Purpose::Chat && policy.purpose != Purpose::Helper) ||
         (policy.storage != StoragePolicy::Persistent && policy.storage != StoragePolicy::Temporary &&
@@ -65,7 +67,7 @@ std::optional<Registry::ToolAccess> Registry::toolAccess(ExecutionId id) const
     if (state.stop.stop_requested() || (state.deadline && std::chrono::steady_clock::now() >= *state.deadline))
         return std::nullopt;
     return ToolAccess{state.policy.tools, state.stop.get_token(), state.deadline, state.policy.budget.tool_duration,
-                      state.policy.tool_clock, state.policy.storage, state.policy.conversation};
+                      state.policy.tool_clock, state.policy.storage, state.policy.conversation, state.policy.context_maintenance};
 }
 
 bool Registry::chargeTool(ExecutionId id, qsizetype bytes, bool begin)
@@ -84,6 +86,12 @@ void Registry::cancel(ExecutionId id)
 {
     if (auto execution = active_.find(id.value); execution != active_.end())
         execution->second->stop.request_stop();
+}
+
+bool Registry::cancelled(ExecutionId id) const
+{
+    const auto it = active_.find(id.value);
+    return it != active_.end() && it->second->stop.stop_requested();
 }
 
 void Registry::retire(ExecutionId id)

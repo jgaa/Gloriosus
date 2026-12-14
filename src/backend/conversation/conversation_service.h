@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gloriosus/iconversationservice.h>
+#include <gloriosus/context.h>
 #include <gloriosus/ipromptservice.h>
 #include <gloriosus/imodelservice.h>
 
@@ -15,6 +16,7 @@ class IInferenceService;
 namespace execution { class Registry; }
 namespace tools { class Gateway; }
 namespace mcp { class Service; }
+namespace assistant { class Service; }
 
 namespace chat {
 
@@ -32,7 +34,8 @@ std::unique_ptr<Service> make_service(IInferenceService &inference, execution::R
                                       IEventSource &events, std::function<InferenceTimeouts()> profile_timeouts = {},
                                       inference::SessionLog session_log = {}, QString database_path = {},
                                       std::function<RootTemplate()> profile_prompt = {}, IModelService *models = nullptr,
-                                      tools::Gateway *tools = nullptr, std::function<bool()> web_enabled = {}, mcp::Service *mcp = nullptr);
+                                      tools::Gateway *tools = nullptr, std::function<bool()> web_enabled = {}, mcp::Service *mcp = nullptr,
+                                      assistant::Service *assistants = nullptr);
 
 } // namespace chat
 } // namespace gloriosus

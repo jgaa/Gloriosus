@@ -1,4 +1,7 @@
+#include "assistant/service.h"
 #include "conversation/conversation_service.h"
+#include "conversation/history.h"
+#include "storage/database_task.h"
 #include "execution/execution_registry.h"
 #include "tools/gateway.h"
 #include "tools/native.h"
@@ -6,12 +9,18 @@
 #include "inference/inference_service.h"
 #include "models/model_service.h"
 #include "storage/database.h"
+#include "translation/service.h"
 
 #include <qcoro/core/qcorosignal.h>
+#include <QCoroTimer>
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
+#include <QDir>
+#include <QProcess>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -20,6 +29,7 @@
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <gloriosus/itoolprovider.h>
 #include <iostream>
 #include <stdexcept>
 #include <sstream>
@@ -102,6 +112,8 @@ public:
         }
         if (on_event)
             on_event(event);
+        if (wait_for_consumer)
+            co_await wait_for_consumer();
         expect(!cancellation.stop_requested(), "Consumer was called after cancellation.");
         seen.push_back(std::move(event));
         busy = false;
@@ -111,6 +123,7 @@ public:
     bool busy = false;
     std::vector<InferenceEvent> seen;
     std::function<void(const InferenceEvent &)> on_event;
+    std::function<QCoro::Task<void>()> wait_for_consumer;
 };
 
 InferenceId next_id() { return {QUuid::createUuid()}; }
@@ -134,6 +147,310 @@ QCoro::Task<bool> rejected(IInferenceService &service, ExecutionContext context,
         co_return true;
     }
     co_return false;
+}
+
+QCoro::Task<void> check_translation(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize translation fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ProviderConfig draft;
+    draft.type = QStringLiteral("openai-compatible");
+    draft.deployment = ProviderConfig::Deployment::LocalServer;
+    draft.name = QStringLiteral("Translation fixture");
+    draft.endpoint = server.endpoint();
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("translate-fixture");
+    config.id.provider = co_await models->addProviderWithModel(draft, {}, config);
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    std::ostringstream private_trace;
+    std::ostringstream in_app_trace;
+    logfault::StreamHandler file{private_trace, logfault::LogLevel::TRACE};
+    logfault::StreamHandler in_app{in_app_trace, logfault::LogLevel::TRACE};
+    bool trace_to_file = true;
+    const inference::SessionLog log{&in_app, [] { return false; }, &file, [&] { return trace_to_file; }};
+    std::vector<std::pair<logfault::LogLevel, std::string>> lifecycle;
+    auto &logger = logfault::LogManager::Instance();
+    logger.AddHandler(std::make_unique<logfault::ProxyHandler>("translation fixture",
+        [&](const logfault::Message &message) {
+            if (message.msg_.starts_with("Inference ") || message.msg_.starts_with("Dispatching inference ") ||
+                message.msg_.starts_with("Translation rejected inference "))
+                lifecycle.emplace_back(message.level_, message.msg_);
+        }, logfault::LogLevel::INFO));
+    const auto remove_handler = qScopeGuard([&] { logger.RemoveHandler("translation fixture"); });
+    const auto logged = [&](logfault::LogLevel level, std::string_view text) {
+        return std::ranges::any_of(lifecycle, [&](const auto &entry) {
+            return entry.first == level && entry.second.find(text) != std::string::npos;
+        });
+    };
+    auto inference = inference::make_service(path, registry, accounting, log);
+    auto translate = translation::make_service(*inference, *models, registry, [] { return InferenceTimeouts{}; });
+    const auto choices = co_await translate->models();
+    expect(choices.size() == 1 && choices.front().id == config.id && !choices.front().image && !choices.front().audio,
+        "Translation model eligibility or media gating was incorrect.");
+
+    const QByteArray first_chunk = R"(data: {"choices":[{"index":0,"delta":{"reasoning_content":"Identified English","content":"en\nDer kleine "}}]})"
+        "\n\n";
+    const QByteArray last_chunk = R"(data: {"choices":[{"index":0,"delta":{"content":"Fuchs"},"finish_reason":"stop"}]})"
+        "\n\ndata: [DONE]\n\n";
+    QTcpSocket *stream_socket = nullptr;
+    server.on_request = [&](QTcpSocket &socket) {
+        stream_socket = &socket;
+        socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+            QByteArray::number(first_chunk.size() + last_chunk.size()) + "\r\n\r\n" + first_chunk);
+    };
+    translation::Request request{config.id, {}, QStringLiteral("de"), QStringLiteral("The little fox")};
+    auto pending = translate->translate(request, {});
+    const auto early_output = [&] { return private_trace.str().find("Der kleine ") != std::string::npos; };
+    for (int i = 0; i < 100 && !early_output(); ++i)
+        co_await QCoro::sleepFor(5ms);
+    const auto traced_while_running = early_output();
+    if (stream_socket) {
+        stream_socket->write(last_chunk);
+        stream_socket->disconnectFromHost();
+    }
+    const auto detected = co_await pending;
+    expect(detected.detected_language == "en" && detected.text == "Der kleine Fuchs", "Auto translation did not separate the detected language.");
+    expect(traced_while_running && private_trace.str().find("Identified English") != std::string::npos &&
+        private_trace.str().find("[\"Fuchs\"]") != std::string::npos && in_app_trace.str().empty() &&
+        logged(logfault::LogLevel::INFO, "to model translate-fixture") &&
+        logged(logfault::LogLevel::INFO, "(completed)"), "Live translation output or the inference lifecycle was missing from its authorized log.");
+    auto wire_messages = server.request.value("messages").toArray();
+    expect(wire_messages.size() == 2 && wire_messages.first().toObject().value("role") == "system" &&
+        wire_messages.first().toObject().value("content").toString().contains("Identify the main source language") &&
+        wire_messages.last().toObject().value("content") == "The little fox" && !server.request.contains("tools") &&
+        server.request.value("stream").toBool(), "Auto translation did not send a single isolated, tool-free stream.");
+
+    using Feature = OperationDescriptor::Feature;
+    config.overrides.generation_features = {{Feature::StreamingOutput, Support::Unsupported}};
+    co_await models->configureModel(config);
+    auto response = QByteArray{R"({"choices":[{"index":0,"message":{"role":"assistant","content":"The big fox"},"finish_reason":"stop"}]})"};
+    server.on_request = [&](QTcpSocket &socket) { send(socket, response, false); };
+    request.from = QStringLiteral("de");
+    request.to = QStringLiteral("en");
+    request.text = QStringLiteral("Der große Fuchs");
+    const auto explicit_source = co_await translate->translate(request, {});
+    wire_messages = server.request.value("messages").toArray();
+    expect(server.requests == 2 && explicit_source.detected_language.isEmpty() && explicit_source.text == "The big fox" &&
+        wire_messages.size() == 2 && wire_messages.last().toObject().value("content") == request.text &&
+        wire_messages.first().toObject().value("content").toString().contains("source language is German") &&
+        !server.request.value("stream").toBool() && !QJsonDocument(server.request).toJson().contains("little fox") &&
+        private_trace.str().find("[\"The big fox\"]") != std::string::npos,
+        "A model without streaming support lost its response trace or received prior context.");
+
+    request.from.clear();
+    bool malformed = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+        malformed = true;
+    }
+    expect(malformed && server.requests == 3 && logged(logfault::LogLevel::WARN, "valid detected language"),
+        "Auto translation accepted or silently rejected an unrecognized detection response.");
+
+    config.overrides.generation_features.reset();
+    co_await models->configureModel(config);
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, QByteArray{R"(data: {"choices":[{"index":0,"delta":{"content":"PARTIAL_TRANSLATION"}}]})"}
+            + "\n\n" + R"(data: {"error":{"message":"RAW_PROVIDER_ERROR"}})" + "\n\n", true);
+    };
+    bool failed = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+        failed = true;
+    }
+    const auto traced = private_trace.str();
+    expect(failed && server.requests == 4 && traced.find("PARTIAL_TRANSLATION") != std::string::npos &&
+        traced.find("RAW_PROVIDER_ERROR") == std::string::npos &&
+        logged(logfault::LogLevel::WARN, "The inference server reported an error."),
+        "An interrupted stream lost partial output or logged an unsafe provider error.");
+    trace_to_file = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &) {
+    }
+    expect(private_trace.str() == traced && in_app_trace.str().empty(), "Private response output bypassed Trace opt-in settings.");
+
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, QByteArray{R"(data: {"choices":[{"index":0,"delta":{"content":"en\nUnfinished"},"finish_reason":"length"}]})"}
+            + "\n\ndata: [DONE]\n\n", true);
+    };
+    bool hit_token_limit = false;
+    try {
+        co_await translate->translate(request, {});
+    } catch (const std::runtime_error &error) {
+        hit_token_limit = std::string_view(error.what()).find("output token limit") != std::string_view::npos;
+    }
+    expect(hit_token_limit && logged(logfault::LogLevel::WARN, "output token limit reached"),
+        "A length-limited translation did not report and log its finish reason.");
+
+    std::stop_source stop;
+    stop.request_stop();
+    bool cancelled = false;
+    try {
+        co_await translate->translate(request, stop.get_token());
+    } catch (const std::runtime_error &) {
+        cancelled = true;
+    }
+    expect(cancelled && server.requests == 6 && logged(logfault::LogLevel::INFO, "cancelled"),
+        "Cancelled translation reached the provider or lacked a terminal log.");
+}
+
+QCoro::Task<void> check_embedded(QString path, QString model_file, QString splitter, QStringList document_parts = {})
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize embedded provider database.");
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    const auto types = co_await models->providerTypes();
+    expect(std::ranges::none_of(types, [](const auto &type) {
+        return type.key == QLatin1String(embedded_llama_type);
+    }), "Embedded llama appeared in Add provider.");
+    const auto settings = co_await models->providers();
+    expect(settings.size() == 1 && settings.front().endpoint.isEmpty() &&
+        private_inference_provider(settings.front().deployment), "The embedded provider was not provisioned.");
+    const auto provider = settings.front().id;
+    expect((co_await models->models()).empty(), "An empty embedded provider advertised a model.");
+
+    const QTemporaryDir directory;
+    const auto second_file = directory.filePath(QStringLiteral("second.gguf"));
+    const auto third_file = directory.filePath(QStringLiteral("third.gguf"));
+    expect(directory.isValid() && QFile::copy(model_file, second_file) && QFile::copy(model_file, third_file),
+        "Could not create independent inference fixtures.");
+    LocalModelConfig first;
+    if (!document_parts.isEmpty()) {
+        first.files = document_parts;
+    } else if (splitter.isEmpty()) {
+        first.files.append(model_file);
+    } else {
+        const QDir root(directory.path());
+        QProcess split;
+        split.start(splitter, {QStringLiteral("--split-max-tensors"), QStringLiteral("16"),
+            model_file, root.filePath(QStringLiteral("weights"))});
+        expect(split.waitForFinished(10000) && split.exitCode() == 0, "Could not split the real model fixture.");
+        const auto parts = root.entryList({QStringLiteral("weights-*.gguf")}, QDir::Files, QDir::Name);
+        expect(parts.size() > 1, "The fixture did not produce multiple GGUF parts.");
+        for (const auto &part : parts) {
+            const auto export_dir = QStringLiteral("document-%1").arg(first.files.size());
+            expect(root.mkdir(export_dir), "Could not create separate document export roots.");
+            const auto exported = root.filePath(export_dir + u'/' + part);
+            expect(QFile::rename(root.filePath(part), exported), "Could not relocate a split GGUF fixture.");
+            first.files.append(exported);
+        }
+    }
+    first.load_overrides.insert("gpu_layers", 0);
+    const auto first_id = co_await models->registerLocalModel(provider, first);
+    LocalModelConfig second;
+    second.files.append(second_file);
+    const auto second_id = co_await models->registerLocalModel(provider, second);
+    LocalModelConfig third;
+    third.files.append(third_file);
+    const auto third_id = co_await models->registerLocalModel(provider, third);
+    expect((co_await models->models()).size() == 3 && first_id != second_id, "Expected three models under one provider.");
+    if (const auto document_directory = qEnvironmentVariable("GLORIOSUS_TEST_DOCUMENT_DIRECTORY");
+        !document_parts.isEmpty() && !document_directory.isEmpty()) {
+        QStringList directories{document_directory};
+        co_await models->importLocalModels(provider, directories, true);
+        expect((co_await models->models()).size() == 3,
+            "An overlapping directory export duplicated separately granted shards.");
+    }
+
+    ResidencyGroup helpers{{QUuid::createUuid()}, provider, QStringLiteral("Context management")};
+    co_await models->configureLocalGroup(helpers);
+    co_await models->configureLocalModel(second_id, helpers.id, {});
+
+    inference::Accounting accounting(path);
+    execution::Registry registry;
+    auto service = inference::make_service(path, registry, accounting, {}, {}, models.get());
+    execution::Policy policy;
+    policy.models = {first_id, second_id, third_id};
+    policy.storage = StoragePolicy::MemoryOnly;
+    policy.budget.attempts = 1;
+    policy.budget.output_tokens = 32;
+    const auto invoke = [&](ModelId id, bool streaming, Sink *controlled = nullptr) -> QCoro::Task<void> {
+        const auto execution = registry.registerExecution(policy);
+        auto request = make_request(id, streaming);
+        request.options.max_output_tokens = 16;
+        request.messages.back().content = {TextContent{QStringLiteral("Tell me a story about a dragon.")}};
+        Sink sink;
+        const auto result = co_await service->infer(next_id(), request, controlled ? *controlled : sink,
+            ExecutionContext{execution, {}, {}});
+        expect(!result.content.empty() && result.statistics.usage.outputTokens > 0,
+               "The embedded private model returned no normalized inference output.");
+        if (!controlled)
+            expect(models->localModelState(id) == u"ready", "The requested model was not retained.");
+    };
+    auto cold_first = models->setLocalModelLoaded(first_id, true);
+    auto cold_second = models->setLocalModelLoaded(first_id, true);
+    co_await cold_first;
+    co_await cold_second;
+    expect(models->localModelState(first_id) == u"ready", "Concurrent cold acquisitions did not retain the model.");
+    co_await invoke(first_id, true);
+#ifdef Q_OS_LINUX
+    QFile mappings(QStringLiteral("/proc/self/maps"));
+    expect(mappings.open(QIODevice::ReadOnly), "Could not read the process memory maps.");
+    const auto process_maps = mappings.readAll();
+    const auto lines = process_maps.split('\n');
+    for (const auto &part : first.files) {
+        const QFileInfo file(part);
+        // Flatpak mounts the per-app document subtree under a different prefix.
+        // The FUSE mapping can carry Linux's " (deleted)" suffix while it is live.
+        const auto suffix = QFile::encodeName(u'/' + file.dir().dirName() + u'/' + file.fileName());
+        expect(std::ranges::any_of(lines, [&](const QByteArray &line) {
+            return line.endsWith(suffix) || line.endsWith(suffix + " (deleted)");
+        }), "A registered GGUF part was not memory-mapped.");
+    }
+#endif
+    co_await invoke(first_id, false);
+    co_await invoke(second_id, false);
+    expect(models->localModelState(first_id) == u"ready", "Independent group evicted the first model.");
+    co_await invoke(third_id, true);
+    expect(models->localModelState(first_id) == u"unloaded" && models->localModelState(second_id) == u"ready",
+        "Swapping models evicted the wrong residency group.");
+    // Hold a streaming sink so the residency pin stays active while a conflicting
+    // request queues. A later hit on the active model must wait behind it.
+    using namespace std::chrono_literals;
+    bool holding = false;
+    bool release_stream = false;
+    Sink blocked;
+    blocked.wait_for_consumer = [&]() -> QCoro::Task<void> {
+        holding = true;
+        while (!release_stream)
+            co_await QCoro::sleepFor(5ms);
+    };
+    auto stream = invoke(third_id, true, &blocked);
+    for (int i = 0; i < 200 && !holding && !stream.isReady(); ++i)
+        co_await QCoro::sleepFor(5ms);
+    if (!holding) {
+        release_stream = true;
+        co_await stream;
+        throw std::runtime_error{"The fixture did not hold an active residency pin."};
+    }
+    const auto release_on_error = qScopeGuard([&] { release_stream = true; });
+    std::stop_source cancellation;
+    auto queued = models->setLocalModelLoaded(first_id, true, cancellation.get_token());
+    while (models->localModelState(first_id) != u"queued" && !queued.isReady())
+        co_await QCoro::sleepFor(5ms);
+    auto late_hit = models->setLocalModelLoaded(third_id, true);
+    co_await QCoro::sleepFor(30ms);
+    const bool waited = !late_hit.isReady();
+    cancellation.request_stop();
+    bool canceled = false;
+    try {
+        co_await queued;
+    } catch (const std::exception &) {
+        canceled = true;
+    }
+    co_await late_hit;
+    release_stream = true;
+    co_await stream;
+    expect(waited && canceled, "Conflicting residency admission did not observe FIFO ordering or cancellation.");
+
+    co_await models->setLocalModelLoaded(third_id, false);
+    expect(models->localModelState(third_id) == u"unloaded", "Manual unload left the model resident.");
 }
 
 QCoro::Task<void> check_inference(QString path)
@@ -357,6 +674,15 @@ QCoro::Task<void> check_inference(QString path)
     });
     moved.on_request = [&](QTcpSocket &socket) { send(socket, stream, true); };
     const ExecutionContext bounded_context{bounded, {}, {}};
+    auto strict = bounded_request;
+    strict.preserve_context = true;
+    const auto requests_before_preview = moved.requests;
+    const auto usage_preview = co_await service->previewContext(strict, bounded_context);
+    expect(usage_preview.estimated && usage_preview.capacity == 128 && usage_preview.overflows() &&
+           usage_preview.free() == 0 && usage_preview.usable() == 0 && moved.requests == requests_before_preview,
+        "The context meter ignored overflowing history or dispatched a request.");
+    expect(co_await rejected(*service, bounded_context, strict, sink) && moved.requests == requests_before_preview,
+        "A chat request silently trimmed overflowing history or reached the endpoint.");
     co_await service->infer(next_id(), bounded_request, sink, bounded_context);
     const auto traced = private_trace.str();
     expect(traced.find("outbound JSON") != std::string::npos && traced.find("root prompt") != std::string::npos &&
@@ -423,7 +749,219 @@ QCoro::Task<void> check_inference(QString path)
     registry.retire(execution);
 }
 
-QCoro::Task<void> check_agent_chat(QString path)
+// A deterministic Brave stand-in for the normal native search entry point.
+class RestrictedSearchFixture final : public IToolProvider {
+public:
+    QCoro::Task<std::vector<ToolDescriptor>> discover(ExecutionContext) override
+    {
+        co_return std::vector<ToolDescriptor>{{{"native.web", "search"}, "Fake Brave search",
+            {{"type", "object"}, {"additionalProperties", false}, {"required", QJsonArray{"query"}},
+             {"properties", QJsonObject{{"query", QJsonObject{{"type", "string"}, {"maxLength", 512}}}}}}, "fixture",
+             quint32(ToolEffect::NetworkAccess)}};
+    }
+
+    QCoro::Task<ToolTarget> prepareTarget(const ToolId &, const QJsonObject &args, ExecutionContext) const override
+    {
+        co_return ToolTarget{"https://example.test", args.value("query").toString()};
+    }
+
+    QCoro::Task<ToolResult> invoke(ToolId, QString, ToolTarget, ToolInvocation invocation, ExecutionContext) override
+    {
+        ++calls;
+        co_return ToolResult{{invocation.call.callId, {StructuredContent{QJsonObject{
+            {"title", "RESTRICTED_SEARCH_SNIPPET"}, {"url", "https://example.test/restricted"}}}}, false,
+            {ContentRetention::ExecutionOnly, {"brave"}}}, ToolResult::Status::Completed};
+    }
+
+    int calls = 0;
+};
+
+QCoro::Task<void> check_restricted_checkpoint(const QString &path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize restricted checkpoint fixture.");
+    chat::History history{path};
+    const ConversationId id{QUuid::createUuid()};
+    const MessageId reply_id{QUuid::createUuid()};
+    IEventSource source;
+    const auto assistants = assistant::make_service(path, source, nullptr, {});
+    const auto definition = co_await assistants->resolve();
+    const ConversationSummary summary{id, {.title = "Checkpoint fixture", .assistant = definition.definition.id}};
+    ConversationExecution state{.id = {QUuid::createUuid()}, .reply = reply_id};
+    const Message message{{QUuid::createUuid()}, Message::Role::User, {TextContent{"Visible prompt"}}};
+    co_await history.create(summary);
+    co_await history.begin(summary, 0, message, state);
+    ToolExchange exchange{{"kept-correlation-only-in-memory", "native_web__search", {{"query", "RESTRICTED_QUERY"}}},
+        {{QStringLiteral("kept-correlation-only-in-memory"), {TextContent{"RESTRICTED_SNIPPET"}}, false,
+            {ContentRetention::ExecutionOnly, {"brave"}}}, ToolResult::Status::Completed, {}, ToolId{"native.web", "search"}}};
+    state.tool_rounds.push_back({{ReasoningContent{"RESTRICTED_REASON"}, TextContent{"RESTRICTED_ASSISTANT"}}, {exchange}});
+    co_await history.checkpointRounds(id, 0, state);
+    const auto row = co_await storage::database_task(path, "inspect test checkpoint", storage::Access::Read,
+        [](storage::Database &db) {
+            auto row = db.prepare("SELECT tool_rounds FROM conversation_turns");
+            return row.next() ? row.text(0) : QString{};
+        });
+    const auto recovered = co_await history.load(id);
+    expect(row.contains("brave") && !row.contains("RESTRICTED_") && !row.contains("kept-correlation") &&
+        recovered.executions.front().tool_rounds.empty() && recovered.executions.front().retention_markers.size() == 1 &&
+        recovered.executions.front().outcome == Outcome::Failed,
+        "An interrupted checkpoint retained restricted content or restored an incomplete exchange.");
+}
+
+void check_retention_matrix()
+{
+    for (const auto storage : {StoragePolicy::Persistent, StoragePolicy::Temporary, StoragePolicy::MemoryOnly}) {
+        using Retention = ContentRetention;
+        expect(effectiveRetention(Retention::PersistentAllowed, storage) ==
+            (storage == StoragePolicy::Persistent ? Retention::PersistentAllowed : Retention::SessionOnly) &&
+            effectiveRetention(Retention::SessionOnly, storage) == Retention::SessionOnly &&
+            effectiveRetention(Retention::ExecutionOnly, storage) == Retention::ExecutionOnly,
+            "The content retention and storage policy intersection was incorrect.");
+    }
+    ContentPolicy joined{ContentRetention::SessionOnly, {"one"}};
+    joined.restrictWith({ContentRetention::ExecutionOnly, {"two"}});
+    joined.restrictWith({ContentRetention::PersistentAllowed, {"one"}});
+    expect(joined.retention == ContentRetention::ExecutionOnly && joined.providers == QStringList{"one", "two"},
+        "Combining provenance weakened content retention.");
+}
+
+QCoro::Task<void> check_composer(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize composer fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("Effort model");
+    config.overrides.context_tokens = 32768;
+    OperationDescriptor generation;
+    generation.parameters = {
+        {QStringLiteral("temperature"), QStringLiteral("Temperature"), {}, QJsonObject{
+            {"minimum", 0}, {"maximum", 2}, {"multipleOf", 0.1}},
+            {}, InferenceParameter::Temperature, Support::Supported},
+        {QStringLiteral("reasoning_effort"), QStringLiteral("Reasoning effort"), {},
+            QJsonObject{{"enum", QJsonArray{"low", "high"}}},
+            {}, InferenceParameter::ReasoningEffort, Support::Supported}
+    };
+    config.overrides.operations = std::vector{generation};
+    ProviderConfig provider;
+    provider.type = QStringLiteral("openai-compatible");
+    provider.deployment = ProviderConfig::Deployment::LocalServer;
+    provider.name = QStringLiteral("Composer fixture");
+    provider.endpoint = server.endpoint();
+    provider.discovery_enabled = false;
+    provider.defaults.temperature = 0.3;
+    config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
+    auto unsupported = config;
+    unsupported.id.model = QStringLiteral("Other model");
+    unsupported.overrides.operations = std::vector{OperationDescriptor{}};
+    co_await models->addModel(unsupported);
+
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    auto inference = inference::make_service(path, registry, accounting);
+    auto chats = chat::make_service(*inference, registry, source, {}, {}, path, {}, models.get());
+    co_await chats->restore();
+    ConversationOptions options;
+    options.model = config.id;
+    options.prompt_mode = PromptMode::Replace;
+    options.enabled_tools = 0;
+    const auto id = co_await chats->create(options);
+    const auto meter = co_await chats->composer(id, QString(12276, QChar(0x754c)), {});
+    expect(meter.usage.capacity == 32768 && meter.usage.estimated && meter.usage.occupied == 12288 &&
+        meter.usage.free() == 20480 && meter.usage.usable() == 16384 && meter.usage.reserved == 4096 &&
+        meter.parameters.size() == 2 && meter.inherited.value("temperature").toDouble() == 0.3 &&
+        meter.available_tools == 0 && server.requests == 0, "Composer occupancy, inherited values, or offline counting is incorrect.");
+
+    co_await chats->setParameter(id, QStringLiteral("temperature"), QJsonValue(0.7), {});
+    co_await chats->setParameter(id, QStringLiteral("reasoning_effort"), QJsonValue(QStringLiteral("high")), {});
+    bool invalid = false;
+    try {
+        co_await chats->setParameter(id, QStringLiteral("reasoning_effort"), QJsonValue(QStringLiteral("medium")), {});
+    } catch (const std::invalid_argument &) {
+        invalid = true;
+    }
+    expect(invalid, "The composer accepted an effort the model does not offer.");
+    unsigned finished = 0;
+    QObject observer;
+    QObject::connect(&source, &IEventSource::eventReceived, &observer, [&](const BackendEvent &event) {
+        if (std::holds_alternative<BackendEvent::ExecutionFinished>(event.payload))
+            ++finished;
+    });
+    const auto submit = [&](unsigned count) -> QCoro::Task<Conversation> {
+        SubmitMessage message{{TextContent{QStringLiteral("Fixture draft")}}};
+        co_await chats->submit(id, std::move(message));
+        QTimer timer;
+        timer.setSingleShot(true);
+        for (auto n = 0; finished < count && n < 100; ++n) {
+            timer.start(5ms);
+            co_await qCoro(timer).waitForTimeout();
+        }
+        expect(finished == count, "Composer fixture did not finish its turn.");
+        co_return co_await chats->get(id);
+    };
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":0},\"cost\":{\"currency\":\"EUR\",\"amount\":\"0\"}}\n\ndata: [DONE]\n\n", true);
+    };
+    auto initial = co_await submit(1);
+    expect(initial.executions.back().outcome == Outcome::Completed &&
+        server.request.value("temperature").toDouble() == 0.7 && server.request.value("reasoning_effort") == "high",
+        "Supported composer parameters did not reach the endpoint.");
+    co_await chats->setParameter(id, QStringLiteral("temperature"), QJsonValue(), {});
+    const auto reset = co_await chats->composer(id, {}, {});
+    expect(!reset.overrides.contains("temperature") && reset.inherited.value("temperature").toDouble() == 0.3 &&
+        reset.overrides.value("reasoning_effort") == "high", "Resetting temperature changed inherited values or effort.");
+    options = initial.summary.options;
+    options.model = unsupported.id;
+    options.defaults.temperature.reset();
+    co_await chats->update(id, options);
+    const auto second = co_await submit(2);
+    expect(second.executions.back().outcome == Outcome::Completed && !server.request.contains("reasoning_effort") &&
+        server.request.value("temperature").toDouble() == 0.3, "Switching models forwarded stale effort.");
+    co_await chats->setParameter(id, {}, QJsonValue(), {});
+    expect(!(co_await chats->get(id)).summary.options.defaults.reasoning,
+        "Reset all did not remove the chat's effort override.");
+    const auto info = co_await chats->answerInfo(id, initial.executions.front().reply);
+    expect(info.model == config.id && info.interaction.invocations == 1 && info.interaction.output == 0 &&
+        info.interaction.reported_output == 1 && info.interaction.costs.value("EUR") == "0" &&
+        info.conversation.invocations == 2 && info.conversation.input == 24,
+        "Older answer usage lost reported zeroes, cost, identity, or conversation coverage.");
+    co_await chats->deleteAnswer(id, initial.executions.front().reply);
+    const auto remaining = co_await chats->answerInfo(id, second.executions.back().reply);
+    expect(remaining.conversation.invocations == 2, "Deletion rewrote the conversation usage totals.");
+    const ConversationId private_chat{QUuid::createUuid()};
+    const ExecutionId old_interaction{QUuid::createUuid()};
+    const ExecutionId current_interaction{QUuid::createUuid()};
+    const auto record = [&](ExecutionId interaction, execution::Purpose purpose, const QString &currency) {
+        inference::Attempt attempt{next_id(), interaction, config.id, purpose, private_chat, 1, Outcome::Completed};
+        attempt.statistics.usage.inputTokens = 1;
+        attempt.statistics.cost = InferenceCost{currency, QStringLiteral("0.001")};
+        return accounting.record(std::move(attempt), StoragePolicy::MemoryOnly);
+    };
+    co_await record(old_interaction, execution::Purpose::Chat, QStringLiteral("USD"));
+    for (int i = 0; i < 513; ++i)
+        co_await record(current_interaction, execution::Purpose::Helper, QStringLiteral("EUR"));
+    const auto private_usage = co_await accounting.conversationUsage(private_chat, old_interaction, StoragePolicy::MemoryOnly);
+    expect(accounting.recentVolatile().size() == 512 && private_usage.interaction.invocations == 1 &&
+        private_usage.conversation.invocations == 514 && private_usage.conversation.input == 514 &&
+        private_usage.conversation.costs.value("EUR") == "0.513" && private_usage.conversation.costs.value("USD") == "0.001",
+        "Bounded accounting lost an older interaction, mixed currencies, or rewrote conversation totals.");
+    accounting.forgetInteraction(old_interaction);
+    const auto deleted_usage = co_await accounting.conversationUsage(private_chat, old_interaction, StoragePolicy::MemoryOnly);
+    expect(deleted_usage.interaction.invocations == 0 && deleted_usage.conversation.invocations == 514,
+        "An expired session answer changed actual conversation usage.");
+    accounting.forgetInteraction(current_interaction);
+    accounting.forgetConversation(private_chat);
+    expect((co_await accounting.conversationUsage(private_chat, current_interaction, StoragePolicy::MemoryOnly))
+               .conversation.invocations == 0 && accounting.recentVolatile().empty(),
+        "Ending a private session kept its accounting data.");
+    co_await chats->shutdown();
+}
+
+QCoro::Task<void> check_agent_chat(QString path, bool restricted = false,
+                                   StoragePolicy chat_storage = StoragePolicy::Persistent, Outcome terminal = Outcome::Completed,
+                                   bool revoke_before_approval = false, bool workflow = false)
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize the agent fixture database.");
     Fixture server;
@@ -439,14 +977,22 @@ QCoro::Task<void> check_agent_chat(QString path)
     provider.deployment = ProviderConfig::Deployment::LocalServer;
     provider.name = QStringLiteral("Agent fixture");
     provider.endpoint = server.endpoint();
+    provider.discovery_enabled = false;
     config.id.provider = co_await models->addProviderWithModel(provider, {}, config);
 
     execution::Registry registry;
     inference::Accounting accounting(path);
     tools::Approvals approvals{source};
     tools::Gateway gateway{registry, approvals};
-    gateway.addProvider("native.math", tools::calculator());
-    const auto inference = inference::make_service(path, registry, accounting, {},
+    const auto fixture = std::make_shared<RestrictedSearchFixture>();
+    if (restricted)
+        gateway.addProvider("native.web", fixture);
+    else
+        gateway.addProvider("native.math", tools::calculator());
+    std::ostringstream private_logs;
+    logfault::StreamHandler handler{private_logs, logfault::LogLevel::TRACE};
+    const inference::SessionLog log{&handler, [] { return true; }, &handler, [] { return true; }};
+    const auto inference = inference::make_service(path, registry, accounting, log,
         [&gateway](auto execution, auto invocation, const auto &definitions) {
             return gateway.matches(execution, invocation, definitions);
         });
@@ -457,45 +1003,111 @@ QCoro::Task<void> check_agent_chat(QString path)
     co_await chat->restore();
     ConversationOptions options;
     options.model = config.id;
+    options.storage = chat_storage;
     options.context_tokens = 4096;
+    if (workflow)
+        options.workflow_instructions = QStringLiteral("Use the configured calculation tool. Keep {{literal}} intact.");
     const auto id = co_await chat->create(options);
-    options.prompt_mode = PromptMode::Extend;
-    options.root_prompt = QStringLiteral("Use the configured calculation tool.");
+    expect((co_await chat->get(id)).summary.options.enabled_tools == safe_chat_tools,
+        "A new chat inherited unsafe tool permissions.");
+    const auto independent = co_await chat->create({.title = "Independent tool permissions", .storage = chat_storage});
+    if (restricted)
+        co_await chat->setTools(id, safe_chat_tools | WebSearch, WebSearch);
+    auto independent_options = (co_await chat->get(independent)).summary.options;
+    independent_options.enabled_tools = all_chat_tools;
+    independent_options.model = config.id;
+    co_await chat->update(independent, independent_options);
+    expect((co_await chat->get(independent)).summary.options.enabled_tools == safe_chat_tools,
+        "An opt-in leaked into another chat or a model selection widened its permissions.");
+    co_await chat->remove(independent);
+
+    if (!workflow) {
+        options.prompt_mode = PromptMode::Extend;
+        options.root_prompt = QStringLiteral("Use the configured calculation tool.");
+    }
     const auto preview = co_await chat->preview(id, options);
-    expect(preview.text.contains("native_math__calculate") &&
-           preview.text.endsWith(options.root_prompt) && server.requests == 0,
+    expect(preview.text.contains(restricted ? "native_web__search" : "native_math__calculate") &&
+           (workflow || preview.text.endsWith(options.root_prompt)) && server.requests == 0,
            "Prompt preview omitted the authorized catalog or performed inference.");
     co_await chat->update(id, options);
 
     QString root;
     bool correct_followup = false;
     bool surviving_history = false;
+    bool exact_first_workflow_input = false;
+    bool isolated_workflow_input = false;
     server.on_request = [&](QTcpSocket &socket) {
         const auto messages = server.request.value("messages").toArray();
         const auto system = messages.first().toObject().value("content").toString();
         if (server.requests == 1) {
             root = system;
-            send(socket, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"calc\","
-                         "\"function\":{\"name\":\"native_math__calculate\",\"arguments\":\"{\\\"expression\\\":\\\"2+3\\\"}\"}}]},"
-                         "\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", true);
+            if (workflow)
+                exact_first_workflow_input = messages.size() == 2 &&
+                    messages.at(1).toObject().value("content").toString() ==
+                    "Workflow instructions:\nUse the configured calculation tool. Keep {{literal}} intact.\n\nInput data:\nWhat is 2 + 3?";
+            const QJsonObject function{{"name", restricted ? "native_web__search" : "native_math__calculate"},
+                {"arguments", restricted ? R"({"query":"fixture"})" : R"({"expression":"2+3"})"}};
+            const QJsonArray calls{QJsonObject{{"index", 0}, {"id", "calc"}, {"function", function}}};
+            const QJsonArray choices{QJsonObject{{"delta", QJsonObject{{"tool_calls", calls}}}, {"finish_reason", "tool_calls"}}};
+            send(socket, QByteArray("data: ") + QJsonDocument(QJsonObject{{"choices", choices}}).toJson(QJsonDocument::Compact) +
+                "\n\ndata: [DONE]\n\n", true);
             return;
         }
-        const auto tool = messages.at(3).toObject();
+        const auto tool = messages.size() > 3 ? messages.at(3).toObject() : QJsonObject{};
         const bool content = tool.value("role") == QStringLiteral("tool") &&
             tool.value("tool_call_id") == QStringLiteral("calc") &&
-            QJsonDocument::fromJson(tool.value("content").toString().toUtf8()).object().value("value").toInt() == 5;
+            (restricted ? tool.value("content").toString().contains("RESTRICTED_SEARCH_SNIPPET")
+                        : QJsonDocument::fromJson(tool.value("content").toString().toUtf8()).object().value("value").toInt() == 5);
         if (server.requests == 2)
             correct_followup = root == system && messages.size() == 4 && content;
-        if (server.requests == 3)
-            surviving_history = messages.size() == 6 && content;
+        if (server.requests == 3) {
+            if (workflow) {
+                isolated_workflow_input = messages.size() == 2 && !server.request.value("tools").toArray().isEmpty() &&
+                    messages.at(1).toObject().value("content").toString() ==
+                    "Workflow instructions:\nUse the configured calculation tool. Keep {{literal}} intact.\n\nInput data:\nRepeat the result.";
+            } else if (restricted) {
+                const auto reply = messages.size() == 4 ? messages.at(2).toObject() : QJsonObject{};
+                surviving_history = messages.size() == 4 && messages.at(1).toObject().value("role") == "user" &&
+                    reply.value("role") == "assistant" && reply.value("content") == "RETAINED_FINAL_ANSWER" &&
+                    !reply.contains("tool_calls") && messages.at(3).toObject().value("role") == "user" &&
+                    !QJsonDocument(messages).toJson(QJsonDocument::Compact).contains("RESTRICTED_");
+            } else {
+                surviving_history = messages.size() == 6 && content;
+            }
+        }
+        if (restricted && server.requests == 2 && terminal != Outcome::Completed) {
+            if (terminal == Outcome::Failed)
+                socket.disconnectFromHost();
+            return;
+        }
+        if (restricted && server.requests == 2) {
+            send(socket, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"RESTRICTED_REASONING\"}}]}\n\n"
+                "data: {\"choices\":[{\"delta\":{\"content\":\"RETAINED_FINAL_ANSWER\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n", true);
+            return;
+        }
         send(socket, "data: {\"choices\":[{\"delta\":{\"content\":\"Five.\"},\"finish_reason\":\"stop\"}]}\n\n"
                      "data: [DONE]\n\n", true);
     };
     const auto run_turn = [&](QString prompt) -> QCoro::Task<void> {
-        co_await chat->submit(id, {{TextContent{std::move(prompt)}}, {}, {}});
+        const auto execution = co_await chat->submit(id, {{TextContent{std::move(prompt)}}, {}, {}});
+        bool cancelled = false;
         QTimer poll;
         poll.setSingleShot(true);
         for (int attempt = 0; attempt < 100; ++attempt) {
+            if (restricted && server.requests == 1) {
+                const auto pending = co_await approvals.pending(execution);
+                if (!pending.empty()) {
+                    if (revoke_before_approval)
+                        co_await chat->setTools(id, safe_chat_tools, WebSearch);
+                    else
+                        co_await approvals.resolve(pending.front().id, ApprovalDecision::Once, ApprovalScope::Specific);
+                }
+            }
+            if (terminal == Outcome::Cancelled && server.requests == 2 && !cancelled) {
+                co_await chat->cancel(execution);
+                cancelled = true;
+            }
             const auto snapshot = co_await chat->get(id);
             if (!snapshot.executions.empty() && snapshot.executions.back().outcome)
                 co_return;
@@ -506,7 +1118,49 @@ QCoro::Task<void> check_agent_chat(QString path)
     };
     co_await run_turn(QStringLiteral("What is 2 + 3?"));
     co_await chat->shutdown();
+    if (revoke_before_approval) {
+        const auto snapshot = co_await chat->get(id);
+        expect(snapshot.executions.back().outcome == Outcome::Cancelled && fixture->calls == 0 &&
+            snapshot.summary.options.enabled_tools == safe_chat_tools && server.requests == 1,
+            "Disabling a tool allowed the pending invocation to dispatch.");
+        co_return;
+    }
     expect(correct_followup && server.requests == 2, "The agent did not complete the first tool round over Chat Completions.");
+    if (workflow)
+        expect(exact_first_workflow_input, "Workflow instructions did not reach the model literally with the current input.");
+    if (restricted) {
+        const auto check_result = [&] (const Conversation &snapshot) {
+            const auto &execution = snapshot.executions.front();
+            const auto &reply = snapshot.messages.at(1).content;
+            const bool completed = terminal == Outcome::Completed;
+            expect(execution.outcome == terminal && execution.tool_rounds.empty() &&
+                execution.retention_markers.size() == (completed ? 1 : 2) &&
+                execution.retention_markers.front().providers == QStringList{"brave"},
+                "Restricted search rounds survived execution or their markers were missing.");
+            if (completed) {
+                const auto *answer = reply.size() == 1 ? std::get_if<TextContent>(&reply.front()) : nullptr;
+                expect(answer && answer->text == "RETAINED_FINAL_ANSWER" && !execution.retention_markers.front().derived_answer,
+                    "The final answer was lost or restricted reasoning was retained.");
+            } else {
+                expect(reply.empty() && execution.retention_markers.back().derived_answer,
+                    "Restricted partial output survived a failed or cancelled execution.");
+            }
+        };
+        check_result(co_await chat->get(id));
+        if (chat_storage == StoragePolicy::Persistent) {
+            chat = make_chat();
+            co_await chat->restore();
+            check_result(co_await chat->get(id));
+            expect(server.requests == 2 && fixture->calls == 1, "Restoring the chat replayed the search.");
+            if (terminal == Outcome::Completed) {
+                co_await run_turn(QStringLiteral("Next turn."));
+                co_await chat->shutdown();
+                expect(surviving_history && fixture->calls == 1, "Restored context lost the answer or included a restricted exchange.");
+            }
+        }
+        expect(private_logs.str().find("RESTRICTED_") == std::string::npos, "Restricted content entered private diagnostics.");
+        co_return;
+    }
     chat = make_chat();
     co_await chat->restore();
     const auto stored = co_await chat->get(id);
@@ -514,6 +1168,23 @@ QCoro::Task<void> check_agent_chat(QString path)
     expect(rounds.size() == 1 && rounds.front().exchanges.front().result.tool == ToolId{"native.math", "calculate"} &&
            rounds.front().exchanges.front().call.callId == "calc", "Tool exchange lost canonical identity on reopen.");
     co_await run_turn(QStringLiteral("Repeat the result."));
+    if (workflow) {
+        const auto runs = co_await chat->get(id);
+        expect(isolated_workflow_input && runs.executions.size() == 2 &&
+            runs.summary.options.workflow_instructions == options.workflow_instructions,
+            "Workflow instructions were expanded, or earlier runs entered the next request.");
+        co_await chat->clearWorkflowHistory(id);
+        co_await chat->shutdown();
+        chat = make_chat();
+        co_await chat->restore();
+        const auto cleared = co_await chat->get(id);
+        expect(cleared.executions.empty() && cleared.messages.empty() &&
+            cleared.summary.options.workflow_instructions == options.workflow_instructions &&
+            cleared.summary.options.model == options.model && cleared.summary.options.enabled_tools == options.enabled_tools,
+            "Clearing saved workflow history deleted settings or failed to persist.");
+        co_await chat->shutdown();
+        co_return;
+    }
     co_await chat->shutdown();
     expect(surviving_history && server.requests == 3, "The complete tool exchange was not available after restart.");
 }
@@ -526,8 +1197,37 @@ int main(int argc, char **argv)
     const QTemporaryDir directory;
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
+        if ((argc == 3 || argc == 4) && QByteArrayView(argv[1]) == "--embedded") {
+            if (QByteArrayView(argv[2]).isEmpty())
+                return 77;
+            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2]),
+                argc == 4 ? QString::fromLocal8Bit(argv[3]) : QString{}));
+            return 0;
+        }
+        if (argc >= 4 && QByteArrayView(argv[1]) == "--embedded-documents") {
+            QStringList parts;
+            for (int i = 3; i < argc; ++i)
+                parts.append(QString::fromLocal8Bit(argv[i]));
+            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2]),
+                {}, std::move(parts)));
+            return 0;
+        }
+        QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
+        QCoro::waitFor(check_composer(directory.filePath(QStringLiteral("composer.sqlite3"))));
         QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));
+        QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("workflow.sqlite3")), false,
+            StoragePolicy::Persistent, Outcome::Completed, false, true));
+        QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("private-workflow.sqlite3")), true,
+            StoragePolicy::MemoryOnly, Outcome::Completed, false, true));
+        check_retention_matrix();
+        QCoro::waitFor(check_restricted_checkpoint(directory.filePath("checkpoint.sqlite3")));
+        for (const auto storage : {StoragePolicy::Persistent, StoragePolicy::Temporary, StoragePolicy::MemoryOnly})
+            QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("restricted-%1.sqlite3").arg(int(storage))), true, storage));
+        QCoro::waitFor(check_agent_chat(directory.filePath("failed.sqlite3"), true, StoragePolicy::Persistent, Outcome::Failed));
+        QCoro::waitFor(check_agent_chat(directory.filePath("cancelled.sqlite3"), true, StoragePolicy::Persistent, Outcome::Cancelled));
+        QCoro::waitFor(check_agent_chat(directory.filePath("revoked.sqlite3"), true, StoragePolicy::Persistent,
+            Outcome::Cancelled, true));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

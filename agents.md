@@ -18,12 +18,22 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 - Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
 - `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
 - Keep both documents consistent when architectural decisions change.
+- Read `specs/local-llama.ai` for embedded llama.cpp, GGUF inspection, model residency or the in-process chat adapter. Start with its feasibility checks.
 - Read `specs/sse.ai` only when implementing, modifying, reviewing or testing SSE parsing or its HTTP streaming integration. Do not load it for unrelated tasks.
 
 - Read `specs/model-profiles.ai` when implementing, modifying, reviewing or testing model discovery, capability classification, output normalization, compatibility overrides or chat-specific inference configuration. Do not load it for unrelated tasks.
 
+- Read `specs/model-capability-discovery.ai` when implementing or reviewing automatic capability refresh, per-chat unsafe-tool enablement, multimodal attachment controls, attachment storage references or media request serialization. Follow it together with model-profiles.ai and chat-input.ai.
+
 - Read `specs/tools.ai` when implementing or reviewing tool contracts, registry, native/network/MCP tools, approvals or agent loop.
+- Read `specs/assistants.ai` when implementing or reviewing assistants, personalities, default bootstrap, chat association, assistant invocation or related UI. Follow its explicit layout and acceptance criteria.
+- Read `specs/context-management.ai` for context selection, compaction, memory tools and workflow isolation.
 - Read `specs/prompts.ai` when implementing or reviewing root prompts, macro expansion, chat prompt settings or context construction.
+
+- Read `specs/network-proxy.ai` for proxy settings, controlled HTTP routing and related tests. Implement this before expanding web tools.
+- Read `specs/web-search.ai` for web search/fetch providers, source discovery, inbound content authorization and document-result interface; do not load for unrelated tasks.
+
+- Read `specs/chat-input.ai` when implementing or reviewing the chat composer, context meter, answer actions, usage popup or Notes.
 
 ## State
 
@@ -31,6 +41,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 
 ## Skill
 Use the qt-qml-desktop skill under `.agents/skills` when changing the desktop UI. Keep QML views declarative and preserve the selected route across compact and expanded navigation.
+
+For pages that manage a collection of items, use the MCP Servers list-detail pattern unless the user asks for a different layout. Put the item list and add action on the left and the selected item's details or editor on the right. Show a short empty-state message in the detail pane when no item is selected. Reuse the shared sidebar components where applicable.
 
 All new or changed UI components must support the app themes, Auto/Light/Dark modes, and UI scale.
 Use inherited semantic Qt palette roles for backgrounds, text, borders, and icons, including

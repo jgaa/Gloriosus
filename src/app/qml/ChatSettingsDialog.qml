@@ -8,16 +8,20 @@ Dialog {
     id: dialog
 
     required property ChatModel chat
+    property AssistantModel assistants
+    signal manageAssistants
     required property real uiScale
 
-    title: qsTr("Chat settings")
+    title: chat.workflow ? qsTr("Workflow settings") : qsTr("Chat settings")
     modal: true
 
     onAboutToShow: {
         const values = chat.chatSettings
         nameField.text = values.name ?? ""
+        assistantPicker.currentValue = values.assistant ?? ""
+        contextPicker.currentValue = values.contextHelper ?? ""
+        translationPicker.currentValue = values.translationHelper ?? ""
         promptMode.currentIndex = values.promptMode ?? 0
-        preview.text = ""
         rootPrompt.text = values.rootPrompt ?? ""
         httpTimeout.text = values.httpTimeout ?? ""
         answerTimeout.text = values.answerTimeout ?? ""
@@ -29,15 +33,22 @@ Dialog {
         saveAttempted = false
     }
 
+    onClosed: previewDialog.close()
+
     property bool saveAttempted: false
+
+    RootPromptPreviewDialog {
+        id: previewDialog
+        objectName: "chatRootPromptPreview"
+        uiScale: dialog.uiScale
+    }
 
     Connections {
         target: dialog.chat
         function onPromptPreviewReady(mode: int, text: string, result: var) {
-            if (dialog.opened && mode === promptMode.currentIndex && text === rootPrompt.text) {
-                preview.text = qsTr("Effective template") + "\n" + result.template + "\n\n"
-                    + qsTr("Expanded prompt") + "\n" + result.text + "\n\n"
-                    + result.context.join("\n") + "\n" + result.warnings.join("\n")
+            if (dialog.opened && mode === promptMode.currentIndex && text === rootPrompt.text &&
+                    result.assistant === String(assistantPicker.currentValue ?? "")) {
+                previewDialog.showPreview(result)
             }
         }
         function onChatSettingsSaved() { dialog.close() }
@@ -60,30 +71,108 @@ Dialog {
             width: scroll.availableWidth
             spacing: 6 * dialog.uiScale
 
-            Label { text: qsTr("Chat name") }
+            Label { text: dialog.chat.workflow ? qsTr("Workflow name") : qsTr("Chat name") }
             TextField {
                 id: nameField
                 objectName: "chatName"
                 Layout.fillWidth: true
-                Accessible.name: qsTr("Chat name")
+                Accessible.name: dialog.chat.workflow ? qsTr("Workflow name") : qsTr("Chat name")
                 selectByMouse: true
             }
 
-            Label { text: qsTr("Root prompt") }
+            Label {
+                visible: !!dialog.assistants
+                text: qsTr("Assistant")
+            }
+            ComboBox {
+                id: assistantPicker
+                objectName: "chatSettingsAssistant"
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                model: dialog.assistants?.assistants ?? []
+                textRole: "label"
+                valueRole: "key"
+                Accessible.name: qsTr("Assistant")
+                enabled: !dialog.chat.commandPending && !dialog.chat.generating
+            }
+            Label {
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: {
+                    const assistant = dialog.assistants?.assistants.find(row => row.key === assistantPicker.currentValue)
+                    const personality = dialog.assistants?.personalities.find(row => row.key === assistant?.personality)
+                    return qsTr("Personality: %1. Changes apply to the next turn.").arg(personality?.name ?? "")
+                }
+            }
+            Button {
+                visible: !!dialog.assistants
+                objectName: "manageChatAssistants"
+                text: qsTr("Manage assistants")
+                onClicked: {
+                    dialog.close()
+                    dialog.manageAssistants()
+                }
+            }
+
+            Label {
+                visible: !!dialog.assistants && !dialog.chat.workflow
+                text: qsTr("Context management assistant")
+            }
+            ComboBox {
+                id: contextPicker
+                visible: !!dialog.assistants && !dialog.chat.workflow
+                Layout.fillWidth: true
+                model: [{key: "", label: qsTr("None")}].concat(dialog.assistants?.assistants ?? [])
+                textRole: "label"
+                valueRole: "key"
+                Accessible.name: qsTr("Context management assistant")
+            }
+            Label {
+                visible: !!dialog.assistants
+                text: qsTr("Translation assistant")
+            }
+            ComboBox {
+                id: translationPicker
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                model: [{key: "", label: qsTr("None")}].concat(dialog.assistants?.assistants ?? [])
+                textRole: "label"
+                valueRole: "key"
+                Accessible.name: qsTr("Translation assistant")
+            }
+            Label {
+                visible: !!dialog.assistants
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("Helpers need a preferred model on the same provider as the conversation.")
+            }
+
+            Label {
+                visible: !dialog.chat.workflow
+                text: qsTr("Root prompt")
+            }
             ComboBox {
                 id: promptMode
                 objectName: "chatPromptMode"
+                visible: !dialog.chat.workflow
                 Layout.fillWidth: true
                 Accessible.name: qsTr("Root prompt mode")
-                model: [qsTr("Inherit profile prompt"), qsTr("Extend profile prompt"), qsTr("Replace profile prompt")]
-                onCurrentIndexChanged: preview.text = ""
+                model: [qsTr("Inherit"), qsTr("Extend"), qsTr("Replace")]
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: !dialog.chat.workflow
+                text: qsTr("Replace discards the inherited assistant and personality instructions.")
+                wrapMode: Text.Wrap
             }
 
             TextArea {
                 id: rootPrompt
                 objectName: "chatRootPrompt"
-                visible: promptMode.currentIndex !== 0
-                onTextChanged: preview.text = ""
+                visible: !dialog.chat.workflow && promptMode.currentIndex !== 0
                 Layout.fillWidth: true
                 Layout.preferredHeight: Math.max(72 * dialog.uiScale, implicitHeight)
                 Accessible.name: qsTr("Root prompt")
@@ -94,23 +183,13 @@ Dialog {
             }
 
             Button {
+                objectName: "previewChatPrompt"
                 text: qsTr("Preview root prompt")
                 enabled: !dialog.chat.commandPending
                 onClicked: {
                     dialog.saveAttempted = true
-                    dialog.chat.previewPrompt(promptMode.currentIndex, rootPrompt.text)
+                    dialog.chat.previewPrompt(promptMode.currentIndex, rootPrompt.text, String(assistantPicker.currentValue ?? ""))
                 }
-            }
-
-            TextArea {
-                id: preview
-                visible: text.length > 0
-                Layout.fillWidth: true
-                readOnly: true
-                selectByMouse: true
-                wrapMode: TextEdit.Wrap
-                textFormat: TextEdit.PlainText
-                Accessible.name: qsTr("Root prompt preview")
             }
 
             Label {
@@ -198,14 +277,21 @@ Dialog {
                 text: qsTr("Save")
                 DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
                 enabled: !dialog.chat.commandPending && !dialog.chat.generating && nameField.text.trim().length > 0
+                    && (!dialog.assistants || assistantPicker.currentIndex >= 0)
                 onClicked: {
                     dialog.saveAttempted = true
-                    dialog.chat.saveChatSettings({
+                    const values = {
                         name: nameField.text, rootPrompt: rootPrompt.text, promptMode: promptMode.currentIndex,
                         httpTimeout: httpTimeout.text, answerTimeout: answerTimeout.text,
                         contextTokens: contextTokens.text, maxOutputTokens: outputTokens.text,
                         temperature: temperature.text, topP: topP.text, topK: topK.text
-                    })
+                    }
+                    if (dialog.assistants) {
+                        values.assistant = String(assistantPicker.currentValue)
+                        values.contextHelper = String(contextPicker.currentValue ?? "")
+                        values.translationHelper = String(translationPicker.currentValue ?? "")
+                    }
+                    dialog.chat.saveChatSettings(values)
                 }
             }
         }

@@ -1,9 +1,13 @@
 #include "database.h"
+#include "../models/catalog_values.h"
 
+#include <gloriosus/assistant.h>
 #include <gloriosus/logging.h>
 
 #include <QCoroFuture>
+#include <QDateTime>
 #include <QFile>
+#include <QUuid>
 #include <QPromise>
 #include <QThreadPool>
 
@@ -156,6 +160,205 @@ constexpr std::array migrations{
             secret TEXT NOT NULL
         ) STRICT;
     )sql",
+    R"sql(
+        CREATE TABLE web_search_statistics (
+            source_id TEXT NOT NULL,
+            timestamp INTEGER NOT NULL,
+            success INTEGER NOT NULL CHECK(success IN (0, 1)),
+            latency_ms INTEGER NOT NULL CHECK(latency_ms >= 0)
+        ) STRICT;
+        CREATE INDEX web_search_statistics_source_time ON web_search_statistics(source_id, timestamp);
+    )sql",
+    R"sql(
+        CREATE TABLE personalities (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+            description TEXT NOT NULL, instructions TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE TABLE assistants (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL CHECK(length(trim(name)) > 0),
+            description TEXT NOT NULL,
+            root_mode INTEGER NOT NULL CHECK(root_mode IN (0,1,2)),
+            root_template TEXT NOT NULL, personality_id TEXT NOT NULL,
+            provider_id TEXT, model_id TEXT, defaults TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+            CHECK((provider_id IS NULL) = (model_id IS NULL))
+        ) STRICT;
+        -- SQLite cannot add a populated NOT NULL REFERENCES column. Validate the
+        -- relationship with triggers while preserving both transcript tables.
+        ALTER TABLE conversations ADD COLUMN assistant_id TEXT NOT NULL DEFAULT '';
+        CREATE INDEX conversation_assistant ON conversations(assistant_id);
+        CREATE INDEX assistant_personality ON assistants(personality_id);
+        CREATE TRIGGER validate_chat_assistant_insert BEFORE INSERT ON conversations
+        WHEN NOT EXISTS (SELECT 1 FROM assistants WHERE id=NEW.assistant_id)
+        BEGIN SELECT RAISE(ABORT, 'Invalid chat assistant'); END;
+        CREATE TRIGGER validate_chat_assistant_update BEFORE UPDATE OF assistant_id ON conversations
+        WHEN NOT EXISTS (SELECT 1 FROM assistants WHERE id=NEW.assistant_id)
+        BEGIN SELECT RAISE(ABORT, 'Invalid chat assistant'); END;
+        CREATE TRIGGER protect_chat_assistant BEFORE DELETE ON assistants
+        WHEN EXISTS (SELECT 1 FROM conversations WHERE assistant_id=OLD.id)
+          OR EXISTS (SELECT 1 FROM config WHERE key='default_assistant_id' AND value=OLD.id)
+        BEGIN SELECT RAISE(ABORT, 'Assistant is referenced'); END;
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN last_provider_id TEXT;
+        ALTER TABLE conversations ADD COLUMN last_model_id TEXT
+            CHECK((last_provider_id IS NULL) = (last_model_id IS NULL));
+        UPDATE conversations SET (last_provider_id, last_model_id) = (
+            SELECT stats.provider_id, stats.model_id
+            FROM conversation_turns AS turn
+            JOIN inference_statistics AS stats ON stats.execution_id=turn.execution_id
+            WHERE turn.conversation_id=conversations.id AND stats.conversation_id=conversations.id
+            ORDER BY turn.position DESC, stats.started_at DESC, stats.id DESC LIMIT 1
+        );
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN enabled_tools INTEGER NOT NULL DEFAULT 63 CHECK(enabled_tools BETWEEN 0 AND 63);
+        ALTER TABLE conversations ADD COLUMN web_subset INTEGER NOT NULL DEFAULT 3 CHECK(web_subset BETWEEN 1 AND 3);
+        ALTER TABLE conversations ADD COLUMN context_helper TEXT;
+        ALTER TABLE conversations ADD COLUMN translation_helper TEXT;
+        ALTER TABLE conversations ADD COLUMN automatic_context INTEGER NOT NULL DEFAULT 0 CHECK(automatic_context IN (0,1));
+        ALTER TABLE conversations ADD COLUMN effort_provider TEXT;
+        ALTER TABLE conversations ADD COLUMN effort_model TEXT CHECK((effort_provider IS NULL) = (effort_model IS NULL));
+        ALTER TABLE conversation_turns ADD COLUMN answer_snapshot TEXT NOT NULL DEFAULT '{}';
+        CREATE TABLE conversation_alternatives (
+            conversation_id TEXT NOT NULL,
+            turn INTEGER NOT NULL,
+            position INTEGER NOT NULL,
+            reply_id TEXT NOT NULL,
+            execution_id TEXT NOT NULL,
+            outcome INTEGER NOT NULL CHECK(outcome IN (0,1,2)),
+            detail TEXT NOT NULL,
+            tool_rounds TEXT NOT NULL,
+            answer_snapshot TEXT NOT NULL,
+            parts TEXT NOT NULL,
+            PRIMARY KEY(conversation_id, turn, position),
+            FOREIGN KEY(conversation_id, turn) REFERENCES conversation_turns ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE notes (
+            id TEXT PRIMARY KEY NOT NULL,
+            title TEXT NOT NULL,
+            markdown TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        ) STRICT;
+        CREATE INDEX idx_inference_stats_conversation ON inference_statistics(conversation_id);
+    )sql",
+    R"sql(
+        ALTER TABLE conversation_turns ADD COLUMN prompt_parts TEXT;
+    )sql",
+    R"sql(
+        ALTER TABLE assistants ADD COLUMN default_context_mode INTEGER NOT NULL DEFAULT 0 CHECK(default_context_mode BETWEEN 0 AND 4);
+        ALTER TABLE conversations ADD COLUMN context_mode INTEGER CHECK(context_mode BETWEEN 0 AND 4);
+        ALTER TABLE conversations ADD COLUMN locked_context_mode INTEGER CHECK(locked_context_mode BETWEEN 0 AND 4);
+        UPDATE conversations SET context_mode=4 WHERE automatic_context=1;
+        UPDATE conversations SET locked_context_mode=CASE automatic_context WHEN 1 THEN 4 ELSE 0 END
+        WHERE EXISTS (SELECT 1 FROM conversation_turns WHERE conversation_id=conversations.id);
+    )sql",
+    R"sql(
+        ALTER TABLE conversations ADD COLUMN workflow_instructions TEXT
+            CHECK(workflow_instructions IS NULL OR length(workflow_instructions) <= 16384);
+    )sql",
+    R"sql(
+        CREATE TABLE provider_config_new (
+            id TEXT PRIMARY KEY NOT NULL,
+            type TEXT NOT NULL,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
+            deployment INTEGER NOT NULL CHECK(deployment IN (0, 1, 2, 3)),
+            endpoint TEXT NOT NULL,
+            discovery_enabled INTEGER NOT NULL CHECK(discovery_enabled IN (0, 1)),
+            options TEXT NOT NULL,
+            defaults TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO provider_config_new SELECT * FROM provider_config;
+        DROP TABLE provider_config;
+        ALTER TABLE provider_config_new RENAME TO provider_config;
+    )sql",
+
+    R"sql(
+        CREATE TABLE local_residency_group (
+            id TEXT PRIMARY KEY NOT NULL,
+            provider_id TEXT NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            capacity INTEGER NOT NULL CHECK(capacity > 0),
+            idle_seconds INTEGER CHECK(idle_seconds > 0),
+            options TEXT NOT NULL DEFAULT '{"version":1,"data":{}}'
+        ) STRICT;
+        CREATE TABLE local_model_directory (
+            path TEXT PRIMARY KEY NOT NULL
+        ) STRICT;
+        CREATE TABLE excluded_local_model (
+            fingerprint TEXT PRIMARY KEY NOT NULL
+        ) STRICT;
+        CREATE TABLE local_model (
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            files TEXT NOT NULL,
+            projector TEXT,
+            origin INTEGER NOT NULL CHECK(origin BETWEEN 0 AND 2),
+            directory TEXT REFERENCES local_model_directory(path),
+            fingerprint TEXT NOT NULL DEFAULT '',
+            file_identity TEXT NOT NULL DEFAULT '',
+            available INTEGER NOT NULL DEFAULT 0 CHECK(available IN (0,1)),
+            residency_group TEXT NOT NULL REFERENCES local_residency_group(id),
+            options TEXT NOT NULL DEFAULT '{"version":1,"data":{}}',
+            PRIMARY KEY(provider_id, model_id),
+            FOREIGN KEY(provider_id, model_id) REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TEMP TABLE old_local AS
+            SELECT id AS old_id, first_value(id) OVER (ORDER BY id) AS provider_id,
+                row_number() OVER (ORDER BY id) AS position, enabled,
+                json_extract(options, '$.data.model_file') AS path
+            FROM provider_config WHERE type = 'local-llama';
+        INSERT INTO local_residency_group(id, provider_id, name, capacity)
+            SELECT provider_id, provider_id, 'Default', 1 FROM old_local WHERE position = 1;
+        INSERT OR IGNORE INTO model_config
+            SELECT old_id, 'model', enabled, 1, '{"version":1,"data":{}}', '{"version":1,"data":{"extensions":{}}}' FROM old_local WHERE length(path) > 0;
+        INSERT INTO model_config
+            SELECT o.provider_id, o.old_id, o.enabled AND m.enabled, 1, m.overrides,
+                json_patch(p.defaults, m.defaults)
+            FROM old_local o JOIN model_config m ON m.provider_id = o.old_id AND m.model_id = 'model'
+            JOIN provider_config p ON p.id = o.old_id
+            WHERE o.position > 1 AND length(o.path) > 0;
+        INSERT INTO model_discovery
+            SELECT o.provider_id, o.old_id, d.descriptor
+            FROM old_local o JOIN model_discovery d ON d.provider_id = o.old_id AND d.model_id = 'model'
+            WHERE o.position > 1 AND length(o.path) > 0;
+        INSERT INTO local_model(provider_id, model_id, files, origin, available, residency_group)
+            SELECT provider_id, CASE position WHEN 1 THEN 'model' ELSE old_id END,
+                json_array(path), 0, 1, provider_id FROM old_local WHERE length(path) > 0;
+        UPDATE model_config SET manual = 1,
+            enabled = enabled AND (SELECT enabled FROM old_local WHERE position = 1)
+            WHERE (provider_id, model_id) IN (SELECT provider_id, model_id FROM local_model WHERE model_id = 'model');
+        UPDATE provider_config SET enabled = (SELECT max(enabled) FROM old_local)
+            WHERE id IN (SELECT provider_id FROM old_local);
+        UPDATE inference_statistics SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = inference_statistics.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE assistants SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = assistants.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (effort_provider, effort_model) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.effort_provider)
+            WHERE effort_model = 'model' AND effort_provider IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (last_provider_id, last_model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.last_provider_id)
+            WHERE last_model_id = 'model' AND last_provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        DELETE FROM model_discovery WHERE provider_id IN (SELECT old_id FROM old_local WHERE position > 1);
+        DELETE FROM model_config WHERE provider_id IN (SELECT old_id FROM old_local WHERE position > 1);
+        DELETE FROM provider_credential WHERE provider_id IN (SELECT old_id FROM old_local);
+        DELETE FROM provider_config WHERE id IN (SELECT old_id FROM old_local WHERE position > 1);
+        UPDATE provider_config SET options = json_remove(options, '$.data.model_file'), discovery_enabled = 1
+            WHERE type = 'local-llama';
+        DROP TABLE old_local;
+        CREATE UNIQUE INDEX builtin_local_provider ON provider_config(type) WHERE type = 'local-llama';
+    )sql",
+
 };
 constexpr int current_version = migrations.size();
 
@@ -239,6 +442,46 @@ bool write_version(sqlite3 *db, int version)
         check("write schema version", sqlite3_step(update.get()), SQLITE_DONE);
 }
 
+bool ensure_default_assistant(sqlite3 *db)
+{
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces).toUtf8();
+    const auto create = prepare(db, R"sql(
+        INSERT INTO assistants(id, name, description, root_mode, root_template, personality_id,
+            provider_id, model_id, defaults, created_at, updated_at)
+        SELECT ?1, 'Zen', '', 0, '', ?4,
+               NULL, NULL, ?2,
+               ?3, ?3
+        WHERE NOT EXISTS (
+            SELECT 1 FROM config JOIN assistants ON assistants.id=config.value
+            WHERE config.key='default_assistant_id')
+    )sql", "prepare default assistant");
+    const auto defaults = catalog::encode(InferenceOptions{}).toUtf8();
+    const auto neutral = assistant::neutral_id.value.toString(QUuid::WithoutBraces).toUtf8();
+    if (!create || !check("bind default assistant", sqlite3_bind_text(create.get(), 1, id.constData(),
+            id.size(), SQLITE_TRANSIENT)) ||
+            !check("bind default assistant options", sqlite3_bind_text(create.get(), 2, defaults.constData(),
+                defaults.size(), SQLITE_TRANSIENT)) ||
+            !check("bind default assistant timestamp", sqlite3_bind_int64(create.get(), 3, QDateTime::currentMSecsSinceEpoch())) ||
+            !check("bind neutral personality", sqlite3_bind_text(create.get(), 4, neutral.constData(),
+                neutral.size(), SQLITE_TRANSIENT)) ||
+            !check("ensure default assistant", sqlite3_step(create.get()), SQLITE_DONE))
+        return false;
+    if (sqlite3_changes(db)) {
+        const auto designate = prepare(db, R"sql(
+            INSERT INTO config(key,value) VALUES ('default_assistant_id',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        )sql", "prepare default assistant designation");
+        if (!designate || !check("bind default assistant designation", sqlite3_bind_text(designate.get(),
+                1, id.constData(), id.size(), SQLITE_TRANSIENT)) ||
+                !check("designate default assistant", sqlite3_step(designate.get()), SQLITE_DONE))
+            return false;
+    }
+    return execute(db, R"sql(
+        UPDATE conversations SET assistant_id=(SELECT value FROM config WHERE key='default_assistant_id')
+        WHERE assistant_id=''
+    )sql", "backfill chat assistants");
+}
+
 bool migrate(const QString &path)
 {
     sqlite3 *raw = nullptr;
@@ -257,7 +500,9 @@ bool migrate(const QString &path)
     if (!check("set busy timeout", sqlite3_busy_timeout(raw, busy_timeout_ms)) ||
         !check("disable trusted schema", sqlite3_db_config(raw, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr)) ||
         !check("enable defensive mode", sqlite3_db_config(raw, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr)) ||
-        !execute(raw, "PRAGMA foreign_keys = ON", "enable foreign keys") ||
+        // The provider table rebuild must preserve dependent rows. Verify every
+        // foreign key before committing the schema transaction.
+        !execute(raw, "PRAGMA foreign_keys = OFF", "prepare table rebuild") ||
         !execute(raw, "BEGIN IMMEDIATE", "begin migration transaction"))
         return false;
 
@@ -278,7 +523,22 @@ bool migrate(const QString &path)
             return false;
         }
     }
-    if (!execute(raw, "COMMIT", "commit migration transaction"))
+    if (!ensure_default_assistant(raw))
+        return false;
+#ifdef GLORIOSUS_LOCAL_LLAMA
+    if (!execute(raw, R"sql(
+        INSERT INTO provider_config(id, type, name, enabled, deployment, endpoint, discovery_enabled, options, defaults)
+        SELECT '81ea970b-a92a-44c6-8168-dabd24853eab', 'local-llama', 'Embedded llama',
+            1, 0, '', 1, '{"version":1,"data":{}}', '{"version":1,"data":{"extensions":{}}}'
+        WHERE NOT EXISTS (SELECT 1 FROM provider_config WHERE type = 'local-llama');
+        INSERT OR IGNORE INTO local_residency_group(id, provider_id, name, capacity)
+            SELECT id, id, 'Default', 1 FROM provider_config WHERE type = 'local-llama';
+    )sql", "provision built-in local provider"))
+        return false;
+#endif
+    const auto foreign_keys = prepare(raw, "PRAGMA foreign_key_check", "verify migration foreign keys");
+    if (!foreign_keys || !check("verify migration foreign keys", sqlite3_step(foreign_keys.get()), SQLITE_DONE) ||
+        !execute(raw, "COMMIT", "commit migration transaction"))
         return false;
     LFLOG_DEBUG << "SQLite schema version " << current_version << " is ready";
     return true;

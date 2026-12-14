@@ -11,6 +11,7 @@ ListView {
     property string settingsLabel: qsTr("Settings")
     property bool settingsEnabled: true
     property bool settingsVisible: true
+    property bool showEntryTooltips: false
     property var approvalChatKeys: []
 
     signal activated(string key)
@@ -45,6 +46,7 @@ ListView {
             uiScale: sidebar.uiScale
             label: row.modelData.label
             selected: row.modelData.key === sidebar.selectedKey
+            showTooltip: sidebar.showEntryTooltips
             settingsLabel: sidebar.settingsLabel
             settingsEnabled: sidebar.settingsEnabled
             settingsVisible: sidebar.settingsVisible

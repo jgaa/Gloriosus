@@ -9,6 +9,7 @@ Item {
 
     required property string label
     required property real uiScale
+    property bool showTooltip: false
     property bool selected
     property string settingsLabel: qsTr("Settings")
     property bool settingsEnabled: true
@@ -71,6 +72,12 @@ Item {
                 color: rowButton.highlighted ? palette.highlightedText : palette.text
             }
         }
+    }
+
+    RoundedToolTip {
+        uiScale: entry.uiScale
+        visible: entry.showTooltip && (rowButton.hovered || rowButton.visualFocus)
+        text: entry.label
     }
 
     MouseArea {

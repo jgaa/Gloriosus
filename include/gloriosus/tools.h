@@ -28,6 +28,7 @@ struct ToolDescriptor {
     QJsonObject input_schema;
     QString revision;
     quint32 effects = static_cast<quint32>(ToolEffect::Unknown);
+    QString user_description = {}; ///< Plain-language help for the built-in tools page.
 };
 
 /** @brief Execution-scoped alias mapping; never resolve by display name. */
@@ -36,6 +37,8 @@ struct AdvertisedTool {
     ToolDefinition definition;
 };
 
+enum class NetworkRoute : quint32 { Direct = 1, Http = 2, Socks5 = 4 };
+
 /** @brief Prepared boundary information, derived by a trusted provider from validated arguments.
  *  Disclosure contains every byte of user data sent across the boundary, excluding scoped secrets.
  *  The provider must dispatch the same request and enforce policy again at its actual boundary.
@@ -43,6 +46,13 @@ struct AdvertisedTool {
 struct ToolTarget {
     QString destination;
     QString payload_disclosure;
+    QString route_description;
+    QString route_binding;
+    std::optional<NetworkRoute> route;
+    QString cost_notice; ///< Trusted provider disclosure. A metered call is always one-shot.
+    bool configured_local_service = false;
+    bool plain_http_fetch = false;
+    QString unavailable; ///< Fixed diagnostic from the trusted provider.
     bool operator==(const ToolTarget &) const = default;
 };
 
@@ -70,6 +80,15 @@ struct ToolExchange {
 struct ToolRound {
     std::vector<Content> assistant; ///< Readable context before calls. Opaque continuation is never stored here.
     std::vector<ToolExchange> exchanges;
+    ContentPolicy policy; ///< Strictest policy of the full correlated round.
 };
+
+inline ContentPolicy roundContentPolicy(const ToolRound &round)
+{
+    auto policy = round.policy;
+    for (const auto &exchange : round.exchanges)
+        policy.restrictWith(exchange.result.result.policy);
+    return policy;
+}
 
 } // namespace gloriosus

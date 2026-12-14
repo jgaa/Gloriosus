@@ -5,6 +5,7 @@
 
 #include <QMap>
 #include <deque>
+#include <map>
 
 #include "../execution/execution_registry.h"
 
@@ -39,10 +40,19 @@ public:
 
     const std::deque<Attempt> &recentVolatile() const { return volatile_; }
     QCoro::Task<CostCoverage> persistentCostCoverage() const;
+    QCoro::Task<AnswerInfo> conversationUsage(ConversationId id, ExecutionId interaction, StoragePolicy policy) const;
+    void forgetConversation(ConversationId id);
+    void forgetInteraction(ExecutionId id);
 
 private:
     QString database_path_;
     std::deque<Attempt> volatile_;
+    struct VolatileInteraction {
+        UsageTotal usage;
+        std::optional<ModelId> model;
+    };
+    std::map<QUuid, UsageTotal> volatile_conversations_;
+    std::map<QUuid, VolatileInteraction> volatile_interactions_;
 };
 
 } // namespace gloriosus::inference

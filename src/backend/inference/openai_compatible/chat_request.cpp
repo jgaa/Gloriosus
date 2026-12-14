@@ -1,4 +1,5 @@
 #include "chat_request.h"
+#include "../../media/attachments.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -57,7 +58,7 @@ void validate_json(const QJsonValue &value, qsizetype &remaining, unsigned depth
 
 class Messages {
 public:
-    explicit Messages(qsizetype remaining) : remaining_{remaining} {}
+    Messages(qsizetype remaining, std::stop_token stop) : remaining_{remaining}, stop_{stop} {}
 
     QJsonObject encode(const Message &message)
     {
@@ -78,13 +79,36 @@ public:
         default: throw std::invalid_argument{"Unsupported inference message role."};
         }
         QString text;
+        QJsonArray typed;
+        const bool media = ExternalAttachments::present(message);
         QString reasoning;
         QJsonArray calls;
         bool seen_reasoning = false;
         for (const auto &part : message.content) {
             if (const auto *content = std::get_if<TextContent>(&part)) {
                 require(calls.isEmpty(), "Text cannot follow tool calls within one Chat Completions message.");
-                append(text, content->text);
+                if (media) {
+                    QString value;
+                    append(value, content->text);
+                    typed.append(QJsonObject{{"type", "text"}, {"text", value}});
+                } else {
+                    append(text, content->text);
+                }
+            } else if (const auto *attachment = std::get_if<AttachmentContent>(&part)) {
+                require(message.role == Message::Role::User && !seen_reasoning && calls.isEmpty(),
+                    "Attachments must be in user messages.");
+                const auto expanded = ((attachment->size() + 2) / 3) * 4 + 128;
+                require(expanded <= remaining_, "Media and text exceed the inference request size limit.");
+                remaining_ -= expanded;
+                const auto data = ExternalAttachments::read(*attachment, stop_).toBase64();
+                if (attachment->type() == Modality::Image) {
+                    typed.append(QJsonObject{{"type", "image_url"}, {"image_url", QJsonObject{
+                        {"url", QStringLiteral("data:%1;base64,%2").arg(attachment->mimeType(), QString::fromLatin1(data))}}}});
+                } else {
+                    const auto type = attachment->type() == Modality::Audio
+                        ? QStringLiteral("input_audio") : QStringLiteral("input_video");
+                    typed.append(QJsonObject{{"type", type}, {type, QJsonObject{{"data", QString::fromLatin1(data)}}}});
+                }
             } else if (const auto *thought = std::get_if<ReasoningContent>(&part)) {
                 require(message.role == Message::Role::Assistant && text.isEmpty() && calls.isEmpty(),
                         "This reasoning part cannot be encoded in Chat Completions.");
@@ -107,7 +131,7 @@ public:
                 throw std::invalid_argument{"The provider cannot encode the requested input content."};
             }
         }
-        QJsonObject encoded{{QStringLiteral("role"), role}, {QStringLiteral("content"), text}};
+        QJsonObject encoded{{QStringLiteral("role"), role}, {QStringLiteral("content"), media ? QJsonValue(typed) : QJsonValue(text)}};
         if (seen_reasoning)
             encoded.insert(QStringLiteral("reasoning_content"), reasoning);
         if (!calls.isEmpty())
@@ -152,6 +176,7 @@ private:
     }
 
     qsizetype remaining_;
+    std::stop_token stop_;
     QSet<QString> seen_ids_;
     QSet<QString> outstanding_;
 };
@@ -183,7 +208,11 @@ void encode_options(QJsonObject &body, const InferenceOptions &options)
     if (options.reasoning) {
         const auto &reasoning = *options.reasoning;
         require(!reasoning.token_budget && !reasoning.enabled, "This provider does not implement these reasoning controls.");
-        if (reasoning.effort) {
+        if (reasoning.provider_effort) {
+            require(!reasoning.effort && valid_id(*reasoning.provider_effort) && reasoning.provider_effort->size() <= 64,
+                "Invalid provider reasoning effort.");
+            body.insert(QStringLiteral("reasoning_effort"), *reasoning.provider_effort);
+        } else if (reasoning.effort) {
             const auto index = static_cast<unsigned>(*reasoning.effort);
             constexpr const char *names[]{"none", "minimal", "low", "medium", "high", "xhigh", "max"};
             require(index < std::size(names), "Invalid reasoning effort.");
@@ -208,14 +237,14 @@ void encode_options(QJsonObject &body, const InferenceOptions &options)
 
 } // namespace
 
-QJsonObject encode_chat(const InferenceRequest &request, qsizetype max_bytes)
+QJsonObject encode_chat(const InferenceRequest &request, qsizetype max_bytes, std::stop_token stop)
 {
     require(request.operation == Operation::Generate && !request.messages.empty() &&
             request.messages.size() <= 1024 && request.continuation.empty() &&
             (request.output.empty() || request.output == std::vector{Modality::Text}),
             "This provider requires a supported Chat Completions request.");
     QJsonArray messages;
-    Messages encoder(max_bytes);
+    Messages encoder(max_bytes, stop);
     for (const auto &message : request.messages)
         messages.append(encoder.encode(message));
     require(encoder.completed(), "Unresolved tool calls in inference history.");

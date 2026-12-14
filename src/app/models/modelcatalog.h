@@ -49,6 +49,12 @@ public:
     Q_INVOKABLE void cancelRefresh();
     Q_INVOKABLE void discardPreview();
     Q_INVOKABLE void refresh();
+    Q_INVOKABLE void chooseLocalFiles(const QString &provider, bool directory, const QString &locate = {});
+    Q_INVOKABLE void removeLocalModel(const QString &provider, const QString &model);
+    Q_INVOKABLE void setLocalModelLoaded(const QString &provider, const QString &model, bool loaded);
+    Q_INVOKABLE QString localModelState(const QString &provider, const QString &model) const;
+    Q_INVOKABLE QVariantList residencyGroups(const QString &provider) const;
+    Q_INVOKABLE void saveResidencyGroup(const QString &provider, QVariantMap settings);
     Q_INVOKABLE void clearError();
 
     void stop();
@@ -72,6 +78,8 @@ private:
     QCoro::Task<void> run(std::optional<QCoro::Task<void>> command = std::nullopt,
                           bool editing = true, bool reload = true);
     QCoro::Task<void> load();
+    QCoro::Task<void> importLocalFiles(ProviderId provider, bool directory, QString locate, std::stop_token stop);
+    QCoro::Task<void> storeResidencyGroup(ProviderId provider, QVariantMap settings);
     QCoro::Task<void> storeModel(QVariantMap settings);
     QCoro::Task<void> storeProvider(QVariantMap settings);
     QCoro::Task<void> fetchPreview(QVariantMap settings, std::stop_token cancellation);
@@ -85,6 +93,7 @@ private:
     std::vector<ProviderType> types_;
     std::vector<ProviderConfig> providers_;
     std::vector<Row> rows_;
+    std::vector<ResidencyGroup> residency_groups_;
     std::optional<QCoro::Task<void>> task_;
     std::optional<std::stop_source> cancellation_;
     std::optional<std::vector<ModelDescriptor>> preview_;

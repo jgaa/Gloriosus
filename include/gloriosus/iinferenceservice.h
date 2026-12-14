@@ -13,6 +13,25 @@ class IInferenceService {
 public:
     virtual ~IInferenceService() = default;
 
+    /** @brief Capture nonsecret preferences once for an execution that can issue multiple requests. */
+    virtual QCoro::Task<std::optional<std::array<InferenceOptions, 3>>> snapshotDefaults(ModelId)
+    {
+        co_return std::nullopt;
+    }
+
+    /** @brief Resolve and count locally without dispatch, charging or reading credentials. */
+    virtual QCoro::Task<ContextUsage> previewContext(InferenceRequest, ExecutionContext)
+    {
+        co_return ContextUsage{};
+    }
+
+    virtual QCoro::Task<AnswerInfo> conversationUsage(ConversationId, ExecutionId, StoragePolicy)
+    {
+        co_return AnswerInfo{};
+    }
+    virtual void forgetConversationUsage(ConversationId) {}
+    virtual void forgetInteractionUsage(ExecutionId) {}
+
     /** @brief Invoke an explicit model once; caller supplies a unique invocation ID.
      *  The backend validates ownership, purpose and storage policy using context.id.
      *  The sink is borrowed for the duration of the call; errors/cancellation
