@@ -1,11 +1,25 @@
 #pragma once
 
-#include "local_transcriber.h"
-
 #include <QObject>
 #include <QThread>
+#include <QUrl>
+
+#include <functional>
+#include <stop_token>
+
+class QFile;
 
 namespace gloriosus {
+
+struct ModelArtifact {
+    QString filename;
+    QUrl url;
+    qint64 size;
+    QByteArray sha256;
+};
+
+bool verifyModelArtifact(QFile &file, const ModelArtifact &artifact, std::stop_token stop,
+    const std::function<void(int)> &progress = {});
 
 class ModelDownloadWorker;
 
@@ -17,7 +31,7 @@ public:
     explicit ModelDownload(QObject *parent = nullptr);
     ~ModelDownload() override;
 
-    bool start(QString directory, WhisperWeights weights);
+    bool start(QString directory, ModelArtifact weights);
     void cancel();
     bool active() const { return active_; }
 

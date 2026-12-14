@@ -1,0 +1,7 @@
+[compression]
+Add an optional speech codec behind recording storage. Evaluate mono Opus at 24–32 kbit/s against PCM for listening quality and Whisper accuracy on quiet speech, accents, names and numbers. Choose by measured results. Lossless encoding is unnecessary.
+Encode on a worker with bounded queues for both disk and RAM stores. Private compression stays entirely in memory including indexes and scratch buffers. Release consumed PCM promptly. Never block capture or silently drop samples. Surface overload or storage failure and retain completed segments.
+Keep sample offsets in the original normalized timeline. Account for codec delay and padding. Preserve seeking, append, recovery, export, old PCM sessions and bounded range decoding. Avoid repeated lossy encoding. Test multi-hour memory growth, segment joins, random seeks, worker slowdown and absence of private disk writes.
+
+[reuse]
+Migrate chat and other short dictation consumers to shared capture after regression testing. Preserve editable drafts, manual pause, cancel and privacy. Replace the five-minute limit with explicit resource budgets and bounded offline recognition. Keep conversation turn detection and TTS outside capture.

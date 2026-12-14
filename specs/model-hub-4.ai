@@ -1,0 +1,37 @@
+# Model Hub 4 — runtime compatibility and memory fit
+Depends on stage 2 for remote packages and stage 1 for the inventory. Read
+modelfit.h and ilocalmodelruntime.h, plus the passive inspection and load
+options sections of local-llama.ai for the first runtime adapter.
+
+- The Hub asks the selected runtime adapter to assess a package. The adapter
+  owns compatibility rules and effective workload options. Build first with
+  embedded llama.cpp and exercise a fake image, video or speech adapter that
+  accepts a different format. Other real runtimes are future integrations.
+- Use total usable machine memory with fixed headroom and the selected GPU's
+  budget. Never use live free memory, current allocations, active leases,
+  residency groups or the set of loaded models. Describe shared-memory device
+  budgets without adding RAM and VRAM as though independent. Recompute when
+  the selected device, workload or known package metadata changes.
+- For llama.cpp, start from actual total quantized weight/tensor data where
+  available, with conservative size estimates from complete file manifests.
+  Include context-dependent KV cache, slots, cache precision, buffers and
+  required ancillary files. Use the existing passive inspector. Keep runtime
+  defaults and user settings consistent with the estimate. Return Unknown
+  when the inputs are insufficient and Unavailable for unsupported placements.
+- Estimate CPU-only and full GPU placement independently. When available,
+  estimate partial GPU placement or CPU expert placement as a coupled RAM
+  and VRAM plan. Total MoE weights still count. Active parameters describe
+  per-token computation. CPU expert placement can reduce VRAM only by moving
+  actual expert tensors into the RAM budget. Use pinned runtime capabilities.
+- For future image/video/TTS estimates, adapters validate workload inputs
+  such as resolution, frames or audio settings and include needed components.
+  Keep all inference library details out of repositories and shared estimates.
+  No model loading, allocations to probe fit, benchmarks or network uploads.
+- Classify comfortable, tight, over budget, unknown and unavailable. A result
+  is clearly out of scope only if all plausible supported placements are known
+  to exceed their budget, or the selected runtime confirms incompatibility.
+
+Acceptance: With the same package and settings, estimates are identical before
+and after another model loads. Cover CPU-only, full GPU, hybrid MoE, unknown
+metadata, disabled runtime and unified memory. Higher context or larger
+workload must affect the appropriate adapter's estimate.

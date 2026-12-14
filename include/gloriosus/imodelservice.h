@@ -1,15 +1,17 @@
 #pragma once
 
 #include "provider.h"
-#include "localmodel.h"
+#include "ilocalmodelservice.h"
 #include <QCoroTask>
 #include <stop_token>
-#include <stdexcept>
 
 namespace gloriosus {
 
-/** @brief Frontend-facing model catalog and provider configuration service. */
-class IModelService {
+/** @brief Frontend-facing inference catalog and provider configuration.
+ *  Local controls are inherited to preserve existing callers. Repository
+ *  browsing, downloads and installed packages belong to IModelHub.
+ */
+class IModelService : public ILocalModelService {
 public:
     virtual ~IModelService() = default;
 
@@ -74,46 +76,6 @@ public:
      *  Preserve history and statistics; resolve active invocations safely.
      */
     virtual QCoro::Task<void> removeModelConfig(ModelId id) = 0;
-
-    /** Register a logical model. Managed downloads use the same path after completion. */
-    virtual QCoro::Task<ModelId> registerLocalModel(ProviderId, LocalModelConfig,
-        std::optional<ModelId> = {}, std::stop_token = {})
-    {
-        throw std::invalid_argument{"Local model registration is unavailable."};
-        co_return ModelId{};
-    }
-
-    /** Register selected GGUF models or one directory by reference. */
-    virtual QCoro::Task<void> importLocalModels(ProviderId, QStringList, bool,
-        std::optional<ModelId> = {}, std::stop_token = {})
-    {
-        throw std::invalid_argument{"Local model registration is unavailable."};
-        co_return;
-    }
-
-    virtual QCoro::Task<std::vector<ResidencyGroup>> residencyGroups(ProviderId)
-    {
-        co_return std::vector<ResidencyGroup>{};
-    }
-
-    /** Save a group or assign a model and its load overrides. */
-    virtual QCoro::Task<void> configureLocalGroup(ResidencyGroup)
-    {
-        throw std::invalid_argument{"Embedded inference is unavailable."};
-        co_return;
-    }
-    virtual QCoro::Task<void> configureLocalModel(ModelId, ResidencyGroupId, QJsonObject)
-    {
-        throw std::invalid_argument{"Embedded inference is unavailable."};
-        co_return;
-    }
-    virtual QCoro::Task<void> setLocalModelLoaded(ModelId, bool, std::stop_token = {})
-    {
-        throw std::invalid_argument{"Embedded inference is unavailable."};
-        co_return;
-    }
-    virtual QCoro::Task<void> shutdownLocalModels() { co_return; }
-    virtual QString localModelState(const ModelId &) const { return {}; }
 
     /** @brief Refresh stale passive metadata for the exact deployment.
      *  Private observations may only be retained in memory.

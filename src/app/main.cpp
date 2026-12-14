@@ -1,6 +1,8 @@
 #include "proxymodel.h"
 #include "searchmodel.h"
 #include "voicemodel.h"
+#include "transcriptmodel.h"
+#include "transcriptcleanupsettings.h"
 #include "translatemodel.h"
 #include "translation/service.h"
 #include "tools/search_sources.h"
@@ -380,7 +382,13 @@ int main(int argc, char **argv)
     const auto translation = gloriosus::translation::make_service(*inference, *model_service, executions, profile_timeouts);
     gloriosus::TranslateModel translate_model{*translation, events, settings};
 
-    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper")};
+    gloriosus::MicrophoneLease microphone;
+    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper"), &microphone};
+    gloriosus::TranscriptCleanup transcript_cleanup{*inference, *model_service, executions, profile_timeouts};
+    gloriosus::TranscriptCleanupSettings cleanup_settings{transcript_cleanup, events, settings,
+        QDir(data).filePath("cleanup-models")};
+    gloriosus::TranscriptModel transcript_model{voice_model, microphone, database_path,
+        QDir(data).filePath("transcripts"), transcript_cleanup, cleanup_settings};
     QQmlApplicationEngine engine;
     engine.setInitialProperties({
         {"factoryRootPrompt", gloriosus::factory_root_prompt},
@@ -392,6 +400,8 @@ int main(int argc, char **argv)
         {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"searchModel", QVariant::fromValue(&search_model)},
         {"voiceModel", QVariant::fromValue(&voice_model)},
+        {"transcriptModel", QVariant::fromValue(&transcript_model)},
+        {"transcriptCleanupSettings", QVariant::fromValue(&cleanup_settings)},
         {"translateModel", QVariant::fromValue(&translate_model)},
         {"chatModel", QVariant::fromValue(&chat_model)},
         {"workflowModel", QVariant::fromValue(&workflow_model)},
@@ -408,6 +418,8 @@ int main(int argc, char **argv)
         LFLOG_DEBUG << "Application window loaded";
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
     QCoro::waitFor(translate_model.shutdown());
+    QCoro::waitFor(transcript_model.shutdown());
+    QCoro::waitFor(cleanup_settings.shutdown());
     QCoro::waitFor(voice_model.shutdown());
     QCoro::waitFor(search_model.shutdown());
     QCoro::waitFor(proxy_model.shutdown());

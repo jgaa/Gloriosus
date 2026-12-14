@@ -1,0 +1,34 @@
+# Model Hub 1 — installed package inventory
+Read agents.md, the model acquisition section of architecture.ai, the public
+package/service headers, and the registration section of local-llama.ai.
+Read this stage only. Start from the existing embedded provider, not a new one.
+
+- Implement a profile-owned package inventory and a backend resolver for
+  installed files. A package is a format, ordered component roles, provenance
+  and availability. Its ID is independent of provider-scoped ModelId. Paths,
+  portal references and the store root remain backend-only.
+- Append an SQLite migration. Backfill existing GGUF imports, directory
+  discoveries and managed registrations, keeping their ModelId, defaults,
+  residency, enabled state, settings selections and history. Preserve original
+  origin and file order. Leave unknown repository provenance absent. Reuse
+  existing identity and relocate logic. Inventory and bindings have one
+  authoritative file record after migration. Keep existing service entry points
+  delegating to the inventory during rollout.
+- Keep the native picker and persistent Flatpak document grants. Imported files
+  are referenced in place. A missing file makes its package unavailable.
+  Relocate updates the existing package and provider binding. Removing a
+  registration preserves external files and any existing removal/exclusion rules.
+- Keep GGUF inspection, ordered shards, projector validation, provider binding
+  and lease logic with the embedded adapter. Separate publishing an installed
+  package from deciding whether a runtime can expose it. The installed package
+  must persist even if a runtime cannot bind it. Keep configured llama-server
+  and cloud catalogs independent of the local store.
+- Give the store an internal publish operation for completed managed installs.
+  An imported package and a managed package use the same inventory regardless
+  of how their files got there. Whisper and cleanup downloads in Voice settings
+  keep their existing behavior in this stage. Skip network search and UI.
+
+Acceptance: Upgrade a profile with active or missing references, split GGUF,
+a projector and an existing cleanup selection. Verify stable IDs, relocation,
+availability and external-file preservation. Verify the store can describe a
+multi-component non-GGUF package with embedded llama omitted from the build.

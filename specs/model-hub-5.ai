@@ -1,0 +1,34 @@
+# Model Hub 5 — desktop Model Hub
+Depends on stages 1–4. Read agents.md, the desktop UI conventions, and
+imodelhub.h. Use existing Qt Quick theme, scaling and navigation patterns.
+
+- Add a Model Hub entry from Models, with Discover, Installed and Downloads.
+  Use the existing list/detail pattern with a responsive layout. Keep QML
+  declarative. C++ view models use the Hub API and backend events. Subscribe
+  before fetching snapshots. Cancel superseded search and detail requests,
+  reject stale completions and keep downloads running when the page closes.
+- Discover opens on a repository and shows search, capability/modality, MoE,
+  uncensored and abliterated filters, and minimum downloads. Show supported
+  sorts with provider meanings, including release or repository creation,
+  updated, trending, downloads and likes. Indicate local or partial coverage.
+  Display publisher, available metrics and evidence where useful.
+- Group quantizations within one entry. Use Small, Balanced and Large labels
+  when variant data supports them. Show one recommended candidate with an
+  expandable list. Prefer full GPU when suitable, then fitting hybrid or CPU
+  options. Allow users to change the runtime/device and workload assumptions,
+  including context for llama.cpp. Show file totals before explicit install.
+- Use distinct RAM and VRAM icons with accessible text for the selected
+  variant. Explain plan, budget, workload and confidence in the details.
+  Render hybrid as its own feasible placement. Hide clearly unsuitable results
+  by default and provide an override. Unknown fit remains visible and marked.
+  Never change badges or recommendations because another model loaded.
+- Display verified installed packages independently of which providers use
+  them. Preserve native import and existing specialist Settings workflows.
+  Show job progress, pause/resume/cancel/retry and remaining size or ETA when
+  known. Installing a model never starts inference or changes the chat selection.
+
+Acceptance: Exercise browse, filtering, details, install, restart and abort
+with fake services. Verify unsupported sort fields and unknown fit states,
+selection across accessibility/scale/theme changes, and unchanged fit with
+resident models. Check that the Hub can browse and display installed packages
+in a build without embedded llama.cpp.

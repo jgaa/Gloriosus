@@ -91,6 +91,11 @@ target_link_libraries(audio_test PRIVATE gloriosus-audio Qt6::Network)
 add_test(NAME audio COMMAND audio_test)
 set_tests_properties(audio PROPERTIES TIMEOUT 20)
 
+qt_add_executable(transcript_test transcript_test.cpp)
+target_link_libraries(transcript_test PRIVATE gloriosus-audio gloriosus-backend QCoro6::Core SQLite::SQLite3)
+add_test(NAME transcript COMMAND transcript_test)
+set_tests_properties(transcript PROPERTIES TIMEOUT 60)
+
 qt_add_executable(assistant_test assistant_test.cpp)
 target_include_directories(assistant_test PRIVATE "${PROJECT_SOURCE_DIR}/src/app")
 target_link_libraries(assistant_test PRIVATE gloriosus-backend gloriosus-ui gloriosus-uiplugin

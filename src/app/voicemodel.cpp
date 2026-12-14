@@ -17,8 +17,8 @@ QVariant languageRow(const QString &code, const QString &name)
 }
 }
 
-VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory)
-    : settings_(settings), directory_(std::move(modelDirectory)), transcriber_(directory_)
+VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease)
+    : settings_(settings), directory_(std::move(modelDirectory)), transcriber_(directory_), lease_(lease)
 {
     for (const auto &[code, name] : whisperLanguages())
         languages_.append(languageRow(code, name));
@@ -99,6 +99,16 @@ bool VoiceModel::modelInstalled() const
     const auto weights = whisperWeights(WhisperModel(selectedModel()));
     const QFileInfo file(QDir(directory_).filePath(weights.filename));
     return file.isFile() && file.size() == weights.size;
+}
+
+bool VoiceModel::verifyModelOnUse() const
+{
+    return settings_.value("voice/verifyModelOnUse", false).toBool();
+}
+
+void VoiceModel::setVerifyModelOnUse(bool value)
+{
+    setPreference("verifyModelOnUse", value);
 }
 
 QVariantList VoiceModel::devices() const
@@ -194,6 +204,8 @@ QString VoiceModel::transcriptionStatus() const
 
 void VoiceModel::setState(State state, QString error)
 {
+    if (lease_ && state != Recording)
+        lease_->release(this);
     state_ = state;
     error_ = std::move(error);
     emit stateChanged();
@@ -260,19 +272,41 @@ void VoiceModel::beginCapture()
         break;
     }
 
-    const auto id = QByteArray::fromHex(inputDevice().toLatin1());
-    QAudioDevice selected = QMediaDevices::defaultAudioInput();
-    if (!id.isEmpty()) {
-        const auto inputs = QMediaDevices::audioInputs();
-        const auto found = std::ranges::find(inputs, id, &QAudioDevice::id);
-        if (found == inputs.end()) {
-            setState(Failed, tr("The selected microphone is unavailable. Choose a device in Settings → Voice."));
-            return;
-        }
-        selected = *found;
+    const auto selected = selectedInput();
+    if (selected.isNull() && !inputDevice().isEmpty()) {
+        setState(Failed, tr("The selected microphone is unavailable. Choose a device in Settings → Voice."));
+        return;
+    }
+    if (lease_ && !lease_->acquire(this)) {
+        setState(Failed, tr("Transcript is using the microphone."));
+        return;
     }
     if (microphone_.start(selected))
         setState(Recording);
+}
+
+QAudioDevice VoiceModel::selectedInput() const
+{
+    const auto id = QByteArray::fromHex(inputDevice().toLatin1());
+    if (id.isEmpty())
+        return QMediaDevices::defaultAudioInput();
+    const auto inputs = QMediaDevices::audioInputs();
+    const auto found = std::ranges::find(inputs, id, &QAudioDevice::id);
+    return found == inputs.end() ? QAudioDevice{} : *found;
+}
+
+TranscriptionOptions VoiceModel::transcriptionOptions(QString language) const
+{
+    TranscriptionOptions options;
+    options.verify_model_on_use = verifyModelOnUse();
+    if (languageCodes().contains(language))
+        options.language = std::move(language);
+    for (const auto &line : knownPhrases().split(u'\n')) {
+        auto phrase = line.trimmed();
+        if (!phrase.isEmpty())
+            options.known_words_and_phrases.append(std::move(phrase));
+    }
+    return options;
 }
 
 void VoiceModel::togglePause()
@@ -286,17 +320,11 @@ void VoiceModel::finish(QString language)
     if (state_ != Recording)
         return;
     auto samples = microphone_.finish();
-    TranscriptionOptions options;
-    if (languageCodes().contains(language))
-        options.language = std::move(language);
-    for (const auto &line : knownPhrases().split(u'\n')) {
-        auto phrase = line.trimmed();
-        if (!phrase.isEmpty())
-            options.known_words_and_phrases.append(std::move(phrase));
-    }
+    auto options = transcriptionOptions(std::move(language));
     inference_stop_ = std::stop_source{};
     inference_active_ = true;
-    transcription_progress_ = {};
+    transcription_progress_ = {options.verify_model_on_use ? TranscriptionProgress::Stage::VerifyingModel
+        : TranscriptionProgress::Stage::LoadingModel, -1};
     emit transcriptionProgressChanged();
     setState(Transcribing);
     recognize(std::move(samples), std::move(options));

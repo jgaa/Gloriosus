@@ -252,6 +252,25 @@ Inference should be asynchronous and streaming-oriented. Typed events accommodat
 
 Design for both request/response inference and eventual bidirectional sessions, without implementing unused interfaces or a real-time session protocol in phase 1. The representation must support both input and output of audio, images and video, even where an adapter only implements a subset.
 
+### Model Hub
+
+The Model Hub owns repository discovery, managed downloads and the installed
+package inventory. The inference catalog still describes runnable models in
+configured providers. A published variant has a source, revision and complete
+file set. Its installed package ID is independent of the provider's model ID.
+
+The embedded llama.cpp adapter exposes compatible imported and installed GGUF
+packages within the existing local provider. A package can also contain image,
+video or audio model components for another runtime. Each runtime supplies its
+own compatibility and memory estimates from stable machine budgets and workload
+settings. Loading another model leaves the Hub's fit results unchanged.
+
+The first stages establish the shared inventory, a Hugging Face adapter,
+managed downloads, runtime fit estimates and the desktop Hub. Existing
+specialist downloads remain available from Settings. Implementation starts
+with the [package inventory](../specs/model-hub-1.ai). See the [stage index](../agents.md#architecture)
+for the remaining stages.
+
 ## 5. Private speech and media
 
 ```mermaid
@@ -266,13 +285,35 @@ graph LR
 
 Whisper runs as a library through a dedicated wrapper, on a worker rather than the UI thread. Pin compatible dependencies and keep GGML details private. Verify that embedded llama.cpp and Whisper coexist without GGML symbol collisions. A module boundary alone provides no crash or security isolation. Do not introduce a general plugin framework solely for Whisper. Support local dictation and file transcription; dictation is editable before submission. No network service is required for transcription.
 
+The download workflow checks the pinned model size and SHA-256 before installation. The local worker checks the size at each load. Settings → Voice offers optional per-use checksum verification and the explicit Verify or repair model action. Per-use checksum verification defaults to off.
+
 Chat dictation uses a reusable Qt Multimedia microphone recorder and bounded in-memory PCM. Settings → Voice controls whether dictation is available, the input device, Whisper model, enabled languages, default language and recognition hints. The recording dialog shows elapsed recording time and input level, supports pause and cancel, and inserts completed text into the editable draft. The local transcription interface returns the detected language and timestamped segments for future reuse in the Transcript screen and file ingestion.
 
+The planned Transcript workspace reuses the Dictation route. Capture writes to session storage independently of inference. Local Whisper processes bounded ranges on demand. Optional cleanup produces a separate editable document. See the relevant stage in `specs/transcript-N.ai`.
+
 The Translate workspace reuses the recording dialog and submits one generation to the private model selected in Settings → Translate. Each request contains the translation instruction and the current source text or media. It has no chat history, assistant settings, tools or provider continuation. The profile stores the model and language preferences. Source text, translations and clipboard images remain in memory. Dropped files and clipboard images both use the existing attachment authorization and transport checks. Clipboard images use a bounded in-memory PNG reference.
+
+### Transcript
+
+Transcript uses the existing Dictation route for long recordings and offline transcription. The profile shares a microphone lease between the workspace and short dictation. The Qt stream issues bounded reads and hands Transcript buffers to a serialized worker. The worker normalizes to 16 kHz mono PCM16, gates speech, and commits retained audio before notifying the optional live sink. An interruption stops capture until the user restarts it. Listening works without Whisper recognition weights. Skip silence uses incremental Silero when `ggml-silero-v5.1.2.bin` is installed in the profile’s Whisper directory. It uses a low-level gate when the Silero weights are unavailable. Users can disable gating.
+
+The default Private setting keeps audio, indexes and all derived text in RAM. The budget is 256 MiB of retained private PCM per open profile. Private Temporary Disk uses an explicitly disclosed, profile-owned temporary directory for PCM and retains its metadata and text in RAM. An exclusive Transcript lock serializes access and startup cleanup. Saved sessions use profile SQLite for the session index, boundary offsets, transcription and formatting checkpoints. PCM lives in app-owned five-minute segments. The writer flushes audio before the database advances its offsets. Startup recovers complete samples written beyond the committed offset. Pause and silence markers use the retained timeline. As with other in-memory data, the application cannot control operating-system swap or crash dumps.
+
+Import audio opens a native local file picker and uses Qt Multimedia’s audio decoder without an extension filter. The decoder owns its event loop and the storage worker normalizes one returned buffer at a time. Imports retain silent PCM and forward gaps in source timestamps. They can create a session or append under an existing session’s storage policy. The app adds an import boundary on success and keeps only its own normalized copy. A saved import records its starting offset and revision in SQLite before writing. Cancellation and restart recovery use that journal to trim the incomplete append before any ordinary recording recovery. Imports to Private remain in RAM unless the user selects temporary disk or saved storage.
+
+The pinned Whisper stream example offers overlapping fixed steps and a VAD-triggered mode. Transcript uses the existing capture gate’s utterance boundaries to avoid decoding speech repeatedly on fixed steps. Continuous speech uses 12-second ranges with a one-second overlap on each available side. Timestamp midpoints assign overlapping segments to one range so repeated phrases can appear at distinct times. The independent worker loads local weights once, processes retained audio from a bounded queue and marks gaps when it falls behind. Pause keeps the preview available. Offline transcription collapses it once an authoritative result is available.
+
+Transcribe releases the input and snapshots the retained range. The shared Whisper worker loads the model once, reads bounded buffers across storage segments, and checkpoints each completed range with the settings and source revision. Cuts prefer recorded pauses. Forced cuts overlap and assign each recognized segment to a range by its global midpoint. Appending can resume a compatible checkpoint. A full rerun replaces the recognized source while keeping the edited document.
+
+Settings → Voice selects the Transcript cleanup model independently of Translate. Format is enabled for available text-generation models from the embedded provider or configured private servers. Voice offers explicit, resumable downloads for S1-mini by Superwhisper Q4_K_M and OpenWhispr Text Edit 2B Q4_K_M. The downloader validates the pinned byte size and SHA-256 before installation. The existing GGUF registration path inspects and registers the managed file in the profile's embedded catalog. The presets use their transcript input formats and disable thinking in the embedded template. General models receive a complete-segment block and a read-only preceding excerpt. Formatting uses the inference service without tools or conversation history. The service validates normalized words and keeps the original block on suspicious output, truncation or policy rejection. Per-block checkpoints follow the session’s storage policy.
+
+Playback seeks through bounded PCM reads. Explicit WAV, RF64, plain-text and Markdown exports write user-chosen copies from any session at new destinations. Archive commits text before removing owned PCM and working files. The raw and edited documents are retained unless the user chooses final text only. Deleting the session and archiving audio leave original imported files and explicit exports in place.
 
 The Workflows workspace shares the chat composer and agent loop. It lists saved and private workflows separately. Each run starts with the expanded assistant prompt, literal reusable instructions and the current input. Tool calls use the chat permission and approval path. Tool exchanges and provider continuation belong to the active run. Earlier inputs, outputs and tool exchanges stay out of subsequent requests.
 
 Saved workflows retain their settings and run history in the profile database. Private workflows keep both in memory. Clearing run history preserves the reusable instructions, assistant, model and tool settings. The chat transcript bounds also apply to workflow history. A workflow can continue after clearing its history.
+
+Send to workflow copies the current edited Transcript text into an existing workflow’s draft after checking the destination and the combined draft against the ordinary composer limits. It appends to existing draft text. Copying private text into a saved workflow requires confirmation that subsequently running the workflow retains the input under the saved policy. Drafts remain in memory. The user reviews the copy and starts the run through the workflow composer.
 
 Model weights live under the active profile’s data directory. Explicit downloads from the Whisper.cpp model repository expose progress, keep partial files for retry, and check the pinned size and SHA-256 before installation. The local worker verifies the model before loading. Recordings and recognition hints stay on the device. A dictated draft follows the chat’s existing storage and inference behavior when the user sends it.
 

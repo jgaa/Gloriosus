@@ -13,6 +13,7 @@ namespace gloriosus {
 
 inline constexpr std::chrono::seconds default_http_timeout{300};
 inline constexpr std::chrono::seconds max_inference_timeout{3600};
+inline constexpr qsizetype max_conversation_prompt_characters = 16 * 1024;
 
 /** Missing values inherit the profile. A zero answer timeout disables the overall deadline. */
 struct InferenceTimeouts {
@@ -40,6 +41,7 @@ struct ComposerState {
     QString attachment_error;
     quint32 enabled_tools = 0;
     quint32 web_subset = web_tools;
+    bool input_checked = false; ///< The measured request still matches the conversation revision.
 };
 
 /** @brief Backend-authorized conversation defaults. */

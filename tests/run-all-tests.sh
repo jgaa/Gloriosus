@@ -7,7 +7,7 @@ if (($#)); then
     shift
 fi
 # CMake validates that all required dependency submodules and Qt modules are available.
-# CTest runs the complete test catalog, including offscreen desktop scenarios.
+# CTest runs the complete catalog, including offscreen desktop and simulated Transcript recovery.
 # Assistant screenshots are written under the selected build directory.
 # Arguments after the build directory configure optional tests and local fixtures.
 # Embedded llama builds by default with offline GGUF and link checks. Its inference tests use

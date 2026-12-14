@@ -589,6 +589,90 @@ void ChatModel::draftInsert(const QString &text)
     }
 }
 
+void ChatModel::insertTranscript(const QString &workflow, QString text, bool privateSource, bool confirmed)
+{
+    const ConversationId id{QUuid{workflow}};
+    if (!workflow_ || shutting_down_ || command_pending_ || !id.isValid()) {
+        emit transcriptHandoffFinished(false, tr("The workflow is unavailable. Try again when it is ready."));
+        return;
+    }
+    command_task_ = run(checkTranscriptHandoff(id, std::move(text), privateSource, confirmed, ++handoff_generation_));
+}
+
+void ChatModel::cancelTranscriptHandoff()
+{
+    ++handoff_generation_;
+    LFLOG_DEBUG << "Cancelled Transcript handoff before draft insertion";
+}
+
+QCoro::Task<void> ChatModel::checkTranscriptHandoff(ConversationId id, QString text, bool private_source,
+    bool confirmed, quint64 generation)
+{
+    QString failure;
+    try {
+        const auto snapshot = co_await conversations_.get(id);
+        const auto &options = snapshot.summary.options;
+        if (generation != handoff_generation_ || shutting_down_)
+            co_return;
+        if (!options.workflow_instructions) {
+            failure = tr("Choose an existing workflow.");
+        } else if (private_source && options.storage == StoragePolicy::Persistent && !confirmed) {
+            failure = tr("Confirm copying private text into a saved workflow.");
+        } else if (text.size() > max_conversation_prompt_characters) {
+            failure = tr("The transcript exceeds the workflow limit of %1 characters.")
+                .arg(max_conversation_prompt_characters);
+        } else if (text.trimmed().isEmpty()) {
+            failure = tr("There is no transcript text to add.");
+        } else {
+            const auto draft = drafts_.value(id.value);
+            const auto separator = draft.isEmpty() ? QString{} : QStringLiteral("\n\n");
+            if (draft.size() > max_conversation_prompt_characters - separator.size() - text.size()) {
+                failure = tr("The combined draft exceeds the workflow limit of %1 characters.")
+                    .arg(max_conversation_prompt_characters);
+            } else {
+                auto combined = draft + separator + text;
+                const auto instructions = instruction_drafts_.value(id.value, *options.workflow_instructions);
+                LFLOG_DEBUG << "Checking Transcript workflow handoff, characters " << text.size()
+                            << ", draft characters " << draft.size() << ", private source " << private_source
+                            << ", destination policy " << int(options.storage) << ", confirmed " << confirmed;
+                const auto checked = co_await conversations_.composer(id, combined, fallbackModel(),
+                    draft_attachments_.value(id.value), true, instructions);
+                if (generation != handoff_generation_ || shutting_down_)
+                    co_return;
+                const auto edited_instructions = instruction_drafts_.constFind(id.value);
+                if (drafts_.value(id.value) != draft ||
+                    (edited_instructions != instruction_drafts_.cend() && *edited_instructions != instructions)) {
+                    failure = tr("The workflow draft changed during the check. Try again.");
+                } else if (!checked.model) {
+                    failure = tr("Choose a compatible text model for this workflow.");
+                } else if (!checked.attachment_error.isEmpty()) {
+                    failure = checked.attachment_error;
+                } else if (!checked.input_checked) {
+                    failure = tr("The workflow changed during the check. Try again.");
+                } else if (checked.usage.overflows()) {
+                    failure = tr("The combined draft and reply reservation exceed the workflow model’s context limit.");
+                } else {
+                    drafts_.insert(id.value, std::move(combined));
+                    if (selected_ == id)
+                        emit draftChanged();
+                    else
+                        setChat(id);
+                    LFLOG_DEBUG << "Staged Transcript text in workflow draft for review";
+                    emit transcriptHandoffFinished(true, {});
+                    co_return;
+                }
+            }
+        }
+    } catch (const std::exception &) {
+        LFLOG_TRACE << "Transcript workflow compatibility check failed in conversation service";
+        failure = tr("The workflow’s storage or provider could not accept this draft.");
+    }
+    if (generation == handoff_generation_ && !shutting_down_) {
+        LFLOG_TRACE << "Transcript handoff rejected before draft insertion";
+        emit transcriptHandoffFinished(false, failure);
+    }
+}
+
 void ChatModel::attachFile(const QString &chat, const QString &model, const QUrl &file, int modality)
 {
     const auto selected_model = model_ids_.constFind(model);
@@ -1067,6 +1151,7 @@ QCoro::Task<void> ChatModel::refresh()
                 if (bool(chat.options.workflow_instructions) != workflow_)
                     continue;
                 chats.append(QVariantMap{{"key", key(chat.id)}, {"label", chat.options.title},
+                    {"private", chat.options.storage != StoragePolicy::Persistent},
                     {"section", workflow_
                         ? (chat.options.storage == StoragePolicy::Persistent ? tr("Saved workflows") : tr("Private workflows"))
                         : (chat.options.storage == StoragePolicy::Persistent ? tr("Saved chats") : tr("Private chats"))}});

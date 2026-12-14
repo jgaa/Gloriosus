@@ -14,6 +14,7 @@ enum class WhisperModel { Small, Medium, Large };
 struct TranscriptionOptions {
     QString language; ///< Empty means auto-detect.
     QStringList known_words_and_phrases;
+    bool verify_model_on_use = false; ///< Recheck the installed model checksum before loading.
 };
 
 inline constexpr int transcription_sample_rate = 16000;

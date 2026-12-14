@@ -50,6 +50,7 @@ struct InferenceRequest {
     bool preserve_context = false; ///< Reject overflow instead of removing old turns.
     bool attribute_helper = false; ///< Include a bounded helper in the parent chat’s usage.
     bool stateless_helper = false; ///< Single tool-free generation charged to the parent execution.
+    bool disable_local_template_thinking = false; ///< Fixed template setting for embedded transcript cleanup.
 };
 
 /** @brief Incremental output for a single invocation.

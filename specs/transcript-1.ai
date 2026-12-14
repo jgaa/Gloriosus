@@ -1,0 +1,24 @@
+[scope]
+Implement long-form recording and offline transcription in the existing Main.qml dictation route. Label it Transcript. Keep chat and Translate dictation behaviour and limits unchanged. No live recognition, file import, compression or workflow UI in this stage.
+
+[capture]
+Extract reusable Qt Multimedia capture from src/audio/microphone_recorder.cpp. Separate source, speech gate, storage and recognition. Backend owns one active microphone across views. Show global recording indicator and return action. No inference dependency for recording.
+Record starts or appends. Manual Pause stops listening and clears pre-roll. Resume starts fresh. Stop flushes retained speech and releases the device. Never resume automatically after interruption. Show device, level, listening/recording/paused, elapsed and retained time, size and free space.
+Use mono 16 kHz signed PCM16, 64-bit sample offsets, bounded worker queues and short callbacks. Prefer incremental Silero VAD via pinned whisper.cpp if feasible. Allow VAD off. Start tuning with 300 ms pre-roll, 800 ms silence threshold and 300 ms retained tail. Preserve short utterances. Record removed silence durations, pauses and stops at retained offsets for boundary selection.
+Feed retained buffers and discontinuities to a nonblocking null live sink. Future slow consumers cannot stall the writer. On writer failure, overflow or device loss stop visibly and preserve committed audio.
+
+[sessions]
+Reuse chat naming and private/saved grouping. Memory-only audio and derivatives stay in RAM. Warn before budget exhaustion, never spill. Explicit temporary disk mode must disclose disk use and clean up on close and next startup. Saved sessions survive restart. Apply profile and storage policies throughout.
+Use a seekable appendable recording abstraction. Store saved PCM in app-owned segments (~5 min), index and checkpoint in SQLite. No session duration cap. Periodically flush data before committing offsets. Recover complete samples after interruption. Support playback, seeking and explicit WAV export with large-file handling.
+Confirm archive with space estimate and warn about untranscribed audio. Remove owned audio and working files after text is safe. Keep raw and edited documents unless explicitly choosing final text only. Delete session separately. Never touch exported copies.
+
+[transcribe]
+On Transcribe finalize capture and process a stable snapshot. Reuse Voice settings, verification and local Whisper worker in src/audio/local_transcriber.cpp. Keep the existing short ITranscriber API. Load once per run, read bounded float buffers independently of file segments. Target 180 s, prefer pauses within 120–240 s. Let whisper_full handle its internal windows. For forced cuts use short overlap and assign segments once by global midpoint. Test for lost and duplicate words.
+Keep original text, language and timestamped segments. Checkpoint completed ranges with source revision and settings. Report progress, cancel and retry. Process only new audio on append with compatible settings. Offer full rerun on model/language changes. Protect user edits on regeneration.
+
+[document]
+Show raw output when no cleanup is available. Otherwise collapse raw and expand editable final text. Support copy and text/Markdown export. Optional private cleanup via inference service after Whisper, no tools or history. Treat speech as data. Use complete segments near pauses, ~1–2k tokens within context and output budgets, read-only preceding context, checkpoint each block.
+Formatting default allows punctuation, case and paragraph breaks. Validate normalized words. Optional cleanup may remove obvious fillers and accidental repetitions. Preserve voice, facts, names, numbers, technical terms and negations. Never summarize or invent. Flag suspicious edits or truncation and fall back to raw. Keep the original independently.
+
+[verify]
+Test simulated 24 h disk capture with bounded working RAM, real microphone soak, quiet speech, long silence, forced cuts, pause/stop/append, restart recovery, disk full, cancellation, private storage isolation, export/archive and failed cleanup. Regress existing dictation.

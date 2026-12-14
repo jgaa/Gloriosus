@@ -8,6 +8,7 @@
 #include "inference/accounting.h"
 #include "inference/inference_service.h"
 #include "models/model_service.h"
+#include "media/transcript_cleanup.h"
 #include "storage/database.h"
 #include "translation/service.h"
 
@@ -147,6 +148,51 @@ QCoro::Task<bool> rejected(IInferenceService &service, ExecutionContext context,
         co_return true;
     }
     co_return false;
+}
+
+QCoro::Task<void> check_transcript_formatting(QString path)
+{
+    expect(co_await storage::initialize_database(path), "Cannot initialize transcript formatting fixture database.");
+    Fixture server;
+    IEventSource source;
+    auto models = make_model_service(path, source);
+    ProviderConfig draft;
+    draft.type = QStringLiteral("openai-compatible");
+    draft.deployment = ProviderConfig::Deployment::LocalServer;
+    draft.name = QStringLiteral("Cleanup fixture");
+    draft.endpoint = server.endpoint();
+    ModelConfig config;
+    config.manual = true;
+    config.id.model = QStringLiteral("cleanup-fixture");
+    config.id.provider = co_await models->addProviderWithModel(draft, {}, config);
+
+    execution::Registry registry;
+    inference::Accounting accounting(path);
+    std::ostringstream diagnostics;
+    logfault::StreamHandler trace{diagnostics, logfault::LogLevel::TRACE};
+    const inference::SessionLog log{&trace, [] { return true; }, &trace, [] { return true; }};
+    auto inference = inference::make_service(path, registry, accounting, log);
+    TranscriptCleanup cleanup{*inference, *models, registry, [] { return InferenceTimeouts{}; }};
+    server.on_request = [&](QTcpSocket &socket) {
+        send(socket, R"({"choices":[{"index":0,"message":{"role":"assistant","content":"Sensitive fixture phrase."},"finish_reason":"stop"}]})", false);
+    };
+    bool checkpointed = false;
+    const auto checkpoint = [&](qsizetype index, QString text, bool rejected) -> QCoro::Task<void> {
+        expect(index == 0 && text == "Sensitive fixture phrase." && !rejected,
+            "Transcript cleanup did not checkpoint validated text.");
+        checkpointed = true;
+        co_return;
+    };
+    QStringList blocks{QStringLiteral("sensitive fixture phrase")};
+    const auto output = co_await cleanup.format(config.id, TranscriptCleanupPrompt::General,
+        std::move(blocks), {}, false, {}, StoragePolicy::Persistent, checkpoint, {});
+    expect(output.text == "Sensitive fixture phrase." && output.warning.isEmpty() && checkpointed && server.requests == 1,
+        "Transcript cleanup did not dispatch as a standalone helper.");
+    const auto messages = server.request.value("messages").toArray();
+    expect(messages.size() == 2 && messages.first().toObject().value("role") == "system" &&
+        messages.last().toObject().value("role") == "user" && !server.request.contains("tools"),
+        "Transcript cleanup request included history or tools.");
+    expect(diagnostics.str().empty(), "Transcript cleanup leaked speech or output to opted-in content diagnostics.");
 }
 
 QCoro::Task<void> check_translation(QString path)
@@ -1213,6 +1259,7 @@ int main(int argc, char **argv)
             return 0;
         }
         QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));
+        QCoro::waitFor(check_transcript_formatting(directory.filePath(QStringLiteral("cleanup.sqlite3"))));
         QCoro::waitFor(check_inference(directory.filePath(QStringLiteral("test.sqlite3"))));
         QCoro::waitFor(check_composer(directory.filePath(QStringLiteral("composer.sqlite3"))));
         QCoro::waitFor(check_agent_chat(directory.filePath(QStringLiteral("agent.sqlite3"))));

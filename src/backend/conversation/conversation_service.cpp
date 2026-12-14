@@ -40,7 +40,7 @@ using namespace std::chrono_literals;
 
 constexpr std::size_t max_chats = 16;
 constexpr std::size_t max_turns = 64;
-constexpr qsizetype max_prompt = 16 * 1024;
+constexpr auto max_prompt = max_conversation_prompt_characters;
 constexpr qsizetype max_transcript = 1024 * 1024;
 
 QString status(const char *source)
@@ -689,6 +689,7 @@ private:
             const auto context = co_await context_manager_.preview(std::move(input), ExecutionContext{scope, {}, {}});
             if (find(id)->revision == original_revision) {
                 state.usage = context.usage;
+                state.input_checked = true;
                 if (latest.isValid()) {
                     const auto source = std::ranges::find(conversation.executions, latest, &ConversationExecution::reply);
                     if (source != conversation.executions.end()) {

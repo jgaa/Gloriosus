@@ -1,0 +1,11 @@
+[import]
+Add Import audio to Transcript using the native file chooser. Accept any local audio source the installed Qt Multimedia backend can decode. Avoid extension allowlists. Stream decoded buffers through normalization into session storage with bounded memory. Preserve source pauses by default. Allow creation or append, with a source boundary. Support progress and cancellation. Roll back incomplete imports without damaging earlier audio. Preserve the original file on every operation including archive and delete. Private imports keep decoded data in RAM. Report unsupported codecs clearly.
+Test phone recordings including AAC/M4A where supported, stereo resampling, long files, corrupt input, cancellation, unavailable originals after import and private mode.
+
+[live]
+Implement optional provisional local recognition behind the existing retained-buffer sink. Compare pinned whisper.cpp stream example with VAD utterance batching. Handle continuous speech, discontinuities and queue overflow explicitly. Allow lag or visible gaps in preview without slowing recording. Keep preview readable while paused. Collapse when offline output arrives. Always derive authoritative text from audio.
+Test slow recognition, preview failure, pause/resume and repeated phrases across boundaries.
+
+[workflows]
+Send to workflow selects an existing workflow and places a snapshot of the current edited final text in its composer for review. Preserve existing drafts. No automatic execution, audio, hidden context, new prompt engine or changes to workflow instructions. Use the existing run path and approvals. Check storage and provider compatibility before inserting text. Never implicitly persist private input. Report size limits without truncation. Keep results in workflow history under its policy.
+Test edited text, occupied composer, private-to-saved boundary, oversized chapters and cancellation.

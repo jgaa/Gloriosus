@@ -15,6 +15,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 
 ## Architecture
 
+- For the Model Hub, read only the requested stage in `specs/model-hub-N.ai` (1 inventory, 2 repositories, 3 downloads, 4 fit, 5 desktop). Default to 1. Inspect earlier implementation and shared headers as needed.
+- For the Transcript workspace read only the requested stage in `specs/transcript-N.ai` (1 recording and offline transcription, 2 import, live preview and workflow handoff, 3 compression and capture reuse). Default to 1.
 - Read `specs/architecture.ai` before making architectural changes or implementing backend, inference, media or service-boundary functionality.
 - `doc/Architecture.md` provides the corresponding human-readable architecture and rationale.
 - Keep both documents consistent when architectural decisions change.

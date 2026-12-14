@@ -59,11 +59,13 @@ add_library(gloriosus-audio STATIC
     local_transcriber.cpp
     microphone_recorder.cpp
     model_download.cpp
+    transcript_capture.cpp
+    transcript_store.cpp
 )
 target_include_directories(gloriosus-audio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-audio
     PUBLIC gloriosus-api Qt6::Multimedia
-    PRIVATE Qt6::Concurrent Qt6::Network QCoro6::Core QCoro6::Network whisper logfault::logfault
+    PRIVATE SQLite::SQLite3 Qt6::Concurrent Qt6::Network QCoro6::Core QCoro6::Network whisper logfault::logfault
 )
 
 if(GLORIOSUS_LOCAL_LLAMA)

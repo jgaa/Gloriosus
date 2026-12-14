@@ -387,6 +387,8 @@ public:
 
     QCoro::Task<ContextUsage> previewContext(InferenceRequest request, ExecutionContext context) override
     {
+        LFLOG_TRACE << "Measuring model context for execution " << context.id.value.toString(QUuid::WithoutBraces).toStdString()
+                    << ", local measurement=" << context.local_measurement << ", messages=" << request.messages.size();
         auto lease = registry_.acquire(context.id, request.model);
         auto target = co_await load_inference_target(database_path_, request.model, false);
         if (!context.local_measurement && models_ && lease.policy().storage != StoragePolicy::Persistent &&
@@ -397,7 +399,13 @@ public:
                 target.model = catalog::resolve_model(std::move(target.model.config), observed);
         }
         const bool output_configured = constrain_request(request, target, lease);
-        co_return measure_context(request, target, lease.policy().chat_context_tokens, output_configured);
+        auto usage = measure_context(request, target, lease.policy().chat_context_tokens, output_configured);
+        LFLOG_TRACE << "Model context measurement, input tokens=" << usage.occupied.value_or(0)
+                    << ", input limit=" << usage.input_limit.value_or(0)
+                    << ", capacity=" << usage.capacity.value_or(0)
+                    << ", reserved output tokens=" << usage.reserved
+                    << ", estimated=" << usage.estimated << ", overflows=" << usage.overflows();
+        co_return usage;
     }
 
     QCoro::Task<AnswerInfo> conversationUsage(ConversationId id, ExecutionId interaction, StoragePolicy storage) override
@@ -412,6 +420,12 @@ public:
         IInferenceEventSink &events, ExecutionContext context) override
     {
         const auto log_id = id.value.toString(QUuid::WithoutBraces).toStdString();
+        LFLOG_DEBUG << "Preparing inference " << log_id
+                    << ", execution=" << context.id.value.toString(QUuid::WithoutBraces).toStdString()
+                    << ", provider=" << request.model.provider.value.toString(QUuid::WithoutBraces).toStdString()
+                    << ", model=" << request.model.model.toStdString()
+                    << ", stateless helper=" << request.stateless_helper
+                    << ", messages=" << request.messages.size();
         const auto start = Clock::now();
         try {
             auto result = co_await invoke(id, std::move(request), events, context, log_id);
@@ -476,6 +490,13 @@ private:
             target.model = catalog::resolve_model(std::move(target.model.config), observed);
         if (stopped())
             throw std::runtime_error{"Inference was interrupted before dispatch."};
+        LFLOG_TRACE << "Inference " << log_id << " resolved model, provider type=" << target.provider.type.toStdString()
+                    << ", deployment=" << int(target.provider.deployment)
+                    << ", load state=" << int(target.model.effective.loadState)
+                    << ", refreshed capabilities=" << observed.has_value();
+        if (request.disable_local_template_thinking &&
+            (!request.stateless_helper || target.provider.deployment != ProviderConfig::Deployment::LocalLibrary))
+            throw std::invalid_argument{"The template override requires an embedded stateless helper."};
         const bool media = ExternalAttachments::present(request.messages);
         const auto asks_effort = [](const InferenceOptions &options) {
             return options.reasoning && (options.reasoning->effort || options.reasoning->provider_effort);
@@ -491,6 +512,8 @@ private:
                     for (const auto &part : message.content)
                         if (const auto *attachment = std::get_if<AttachmentContent>(&part))
                             ExternalAttachments::validateDestination(*attachment, target.provider);
+                LFLOG_DEBUG << "Inference " << log_id << " waiting for provider model capabilities, load state="
+                            << int(prior_state);
                 if (prior_state == State::Unloaded)
                     co_await openai::load_for_inference(target.provider, target.secret, model, linked.get_token());
                 const auto load_deadline = Clock::now() + std::chrono::seconds{12};
@@ -542,6 +565,10 @@ private:
         };
         if (request.preserve_context) {
             const auto context_usage = measure_context(request, target, policy.chat_context_tokens, output_configured);
+            LFLOG_TRACE << "Inference " << log_id << " preserved-context check, input tokens="
+                        << context_usage.occupied.value_or(0) << ", input limit=" << context_usage.input_limit.value_or(0)
+                        << ", reserved output tokens=" << context_usage.reserved
+                        << ", overflows=" << context_usage.overflows();
             if (context_usage.overflows())
                 throw std::invalid_argument{"The estimated input and reply reservation exceed this model’s context. Shorten the draft, change models, or manage context."};
             request.options.max_output_tokens = context_usage.reserved;
@@ -550,18 +577,13 @@ private:
              (target.model.discovered && has_context_limit(*target.model.discovered))))
             apply_chat_context(request, target, policy.chat_context_tokens.value_or(1'000'000), explicit_output);
         const auto streaming = request.options.streaming.value_or(false);
-        LFLOG_TRACE << "Inference " << log_id
-                    << " resolved provider type=" << target.provider.type.toStdString()
-                    << ", private deployment=" << (target.provider.deployment == ProviderConfig::Deployment::LocalServer)
-                    << ", streaming=" << request.options.streaming.value_or(false);
-
         auto output_policy = request.input_policy;
         output_policy.restrictWith(context.input_policy);
         for (const auto &message : request.messages)
             for (const auto &part : message.content)
                 if (const auto *result = std::get_if<ToolResultContent>(&part))
                     output_policy.restrictWith(result->policy);
-        const bool content_logging = !policy.context_maintenance &&
+        const bool content_logging = !policy.context_maintenance && !policy.suppress_content_logging &&
             output_policy.retention == ContentRetention::PersistentAllowed &&
             target.provider.deployment != ProviderConfig::Deployment::LocalLibrary;
         const bool log_request = content_logging && !media;
@@ -570,12 +592,17 @@ private:
             request.stateless_helper ? execution::Purpose::Helper : policy.purpose,
             request.stateless_helper && !request.attribute_helper ? std::nullopt : policy.conversation, 0};
         const auto output_tokens = *request.options.max_output_tokens;
+        LFLOG_TRACE << "Inference " << log_id << " request constrained, output tokens=" << output_tokens
+                    << ", streaming=" << streaming << ", content diagnostics allowed=" << content_logging
+                    << ", request byte limit=" << policy.budget.request_bytes
+                    << ", response byte limit=" << policy.budget.response_bytes;
         AccountingSink sink(events, attempt, output_tokens, deadline, content_logging ? session_log_ : no_content_log, streaming, log_id);
         openai::Dispatch dispatch{policy.external_endpoints, policy.budget.request_bytes, policy.budget.response_bytes,
             policy.budget.inactivity,
             [&](const QByteArray &body) {
                 if (stopped())
                     throw std::runtime_error{"Inference was interrupted before dispatch."};
+                LFLOG_TRACE << "Inference " << log_id << " authorizing dispatch, encoded bytes=" << body.size();
                 lease.charge(id, output_tokens);
                 sink.start();
                 LFLOG_INFO << "Dispatching inference " << log_id << " to model " << model.model.toStdString()

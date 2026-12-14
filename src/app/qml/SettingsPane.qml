@@ -22,6 +22,7 @@ Pane {
     property SearchModel searchModel
     property TranslateModel translator
     property VoiceModel voice
+    property TranscriptCleanupSettings cleanupSettings
     property string proxySearchInstance: ""
     property bool permissionsReset: false
     property string builtInToolsMarkdown
@@ -421,6 +422,7 @@ Pane {
 
         VoicePane {
             voice: pane.voice
+            cleanupSettings: pane.cleanupSettings
             uiScale: pane.uiScale
         }
     }

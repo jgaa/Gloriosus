@@ -61,7 +61,10 @@ only gateway for chats and helpers.
 - Register referenced files, directory discoveries and completed managed files
   through one backend registration contract. Record origin, ordered file references,
   optional projector, availability and load options. Removal detaches external
-  references without deleting files. Defer download and repository browsing.
+  references without deleting files. Voice settings can download the two pinned
+  Transcript cleanup models after explicit action. Use the common Model Hub
+  inventory and managed installs as those stages land. Keep GGUF inspection and
+  provider binding here. See the Model Hub stages listed in agents.md.
 - Use native selection through a C++ adapter and XDG Desktop Portal on Flatpak.
   Retain portal paths and persistent document grants. Pass the ordered shards to
   the upstream loader explicitly when grants place them in different directories.
@@ -127,4 +130,5 @@ only gateway for chats and helpers.
   responses including reasoning and partial tool arguments. Run existing regressions.
 - Wire tests into tests/run-all-tests.sh per agents.md. Keep ordinary tests offline.
   Document opt-in real GGUF tests and explicitly report skipped platforms or fixtures.
-  Defer model downloads, automatic VRAM scheduling and execution-wide leases.
+  Follow the Model Hub stages for general downloads. Defer automatic VRAM
+  scheduling and execution-wide leases.
