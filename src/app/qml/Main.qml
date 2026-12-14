@@ -496,10 +496,12 @@ ApplicationWindow {
                 id: transcriptPane
                 objectName: "pane-dictation"
                 transcript: window.transcriptModel
+                workflows: window.workflowModel
                 voice: window.voiceModel
                 uiScale: window.uiScale
                 onOpenVoiceRequested: window.navigate("settings", () => settingsPane.openSection("voice"))
                 onOpenCleanupRequested: window.navigate("settings", () => settingsPane.openSection("voice"))
+                onOpenWorkflowRequested: window.navigate("workflows", null)
             }
 
             NotesPane {

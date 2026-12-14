@@ -1,4 +1,5 @@
 #include "local_transcriber.h"
+#include "transcript_capture.h"
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
 #include "llama_runtime.h"
@@ -11,12 +12,20 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QtConcurrentRun>
+#include <QtEndian>
 
 #include <whisper.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <span>
+#include <thread>
 
 namespace gloriosus {
 namespace {
@@ -113,7 +122,7 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
 }
 
 TranscriptionResult decode(whisper_context *context, const std::vector<float> &samples,
-    const TranscriptionOptions &options, ProgressReporter &reporter, bool independent = false)
+    const TranscriptionOptions &options, ProgressReporter &reporter, bool independent = false, int thread_limit = 8)
 {
     auto stop = reporter.stop;
     const auto language = options.language.isEmpty() ? QByteArray("auto") : options.language.toUtf8();
@@ -123,7 +132,7 @@ TranscriptionResult decode(whisper_context *context, const std::vector<float> &s
     reporter.update(Stage::Transcribing, -1);
     auto parameters = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     parameters.language = language.constData();
-    parameters.n_threads = std::clamp(QThread::idealThreadCount(), 1, 8);
+    parameters.n_threads = std::clamp(QThread::idealThreadCount(), 1, thread_limit);
     parameters.print_progress = false;
     parameters.print_realtime = false;
     parameters.print_special = false;
@@ -312,6 +321,226 @@ QCoro::Task<QString> LocalTranscriber::transcribeLong(WhisperModel model, LongTr
         return QString{};
     });
     co_return co_await qCoro(task).takeResult();
+}
+
+struct TranscriptPreview::State {
+    static constexpr qsizetype queue_limit = 16;
+    static constexpr qint64 second = transcription_sample_rate;
+    static constexpr qint64 forced_window = 12 * second;
+    static constexpr qint64 overlap = second;
+    static constexpr qsizetype text_limit = 12000;
+
+    struct Event {
+        quint64 sequence;
+        qint64 offset;
+        QByteArray pcm; // Empty for a discontinuity.
+    };
+
+    State(QString directory, WhisperModel model, TranscriptionOptions options)
+        : worker([this, directory = std::move(directory), model, options = std::move(options)](std::stop_token stop) {
+            try {
+                recognizePreview(directory, model, options, stop);
+            } catch (const std::exception &) {
+                LFLOG_TRACE << "Live preview worker failed while buffering or recognizing retained audio";
+                setStatus(QObject::tr("Live preview failed. The recording is still available."));
+            }
+            accepting.store(false, std::memory_order_relaxed);
+        })
+    {}
+
+    void submit(qint64 offset, QByteArrayView pcm) noexcept
+    {
+        if (!accepting.load(std::memory_order_relaxed))
+            return;
+        const auto sequence = ++submitted;
+        try {
+            const std::unique_lock lock(queue_mutex, std::try_to_lock);
+            if (lock.owns_lock() && std::ssize(queue) < queue_limit) {
+                queue.push_back({sequence, offset, QByteArray(pcm.data(), pcm.size())});
+                wake.notify_one();
+                return;
+            }
+        } catch (const std::exception &) {
+            // Preview allocations and backpressure cannot fail the recording writer.
+        }
+        lost.store(sequence, std::memory_order_relaxed);
+        wake.notify_one();
+    }
+
+    void setStatus(QString status)
+    {
+        const std::lock_guard lock(output_mutex);
+        output.status = std::move(status);
+    }
+
+    void publish(QString text, bool missing)
+    {
+        const std::lock_guard lock(output_mutex);
+        output.gap |= missing;
+        if (text.isEmpty())
+            return;
+        if (!output.text.isEmpty())
+            output.text += u'\n';
+        output.text += text;
+        if (output.text.size() > text_limit) {
+            const auto trim = output.text.size() - text_limit;
+            const auto line = output.text.indexOf(u'\n', trim);
+            output.text.remove(0, line >= 0 ? line + 1 : trim);
+        }
+    }
+
+    void recognizePreview(const QString &directory, WhisperModel model, const TranscriptionOptions &options,
+        std::stop_token stop)
+    {
+        const auto weights = whisperWeights(model);
+        const auto path = QDir(directory).filePath(weights.filename);
+        WhisperContext context(nullptr, whisper_free);
+        ProgressReporter reporter{{}, stop, {}};
+        std::vector<float> pending;
+        qint64 input_begin = 0;
+        qint64 owned_begin = 0;
+        quint64 expected = 1;
+        const auto end = [&] { return input_begin + qint64(pending.size()); };
+
+        const auto recognize = [&](qint64 cut, qint64 input_end) {
+            if (cut <= owned_begin || stop.stop_requested())
+                return true;
+            const auto samples = std::span(pending).first(input_end - input_begin);
+            // With capture gating off, skip quiet batches before loading or invoking Whisper.
+            if (std::ranges::none_of(samples, [](float sample) { return std::abs(sample) >= 0.0025f; }))
+                return true;
+            if (!context) {
+                setStatus(QObject::tr("Loading local preview model…"));
+                auto [loaded, error] = load(path, weights, options.verify_model_on_use, reporter);
+                if (!loaded) {
+                    if (!stop.stop_requested())
+                        setStatus(std::move(error));
+                    return false;
+                }
+                context = std::move(loaded);
+            }
+            setStatus(QObject::tr("Recognizing preview locally…"));
+            LFLOG_TRACE << "Live preview owns samples " << owned_begin << " to " << cut
+                        << ", input range " << input_begin << " to " << input_end;
+            std::vector<float> audio(samples.begin(), samples.end());
+            audio.resize(std::max(audio.size(), size_t(min_samples)), 0.0f);
+            const auto result = decode(context.get(), audio, options, reporter, true, 2);
+            if (!result.error.isEmpty()) {
+                setStatus(result.error);
+                return false;
+            }
+            if (stop.stop_requested())
+                return true;
+            QString text;
+            const TranscriptionRange range{owned_begin, cut, input_begin, input_end};
+            for (const auto &segment : result.transcript.segments) {
+                auto time = segment.time;
+                if (ownsTranscriptSegment(range, input_end, time) &&
+                    (input_begin == owned_begin ||
+                        (time.start.count() + time.end.count()) * 8 >= owned_begin))
+                    text += segment.text;
+            }
+            publish(text.trimmed(), false);
+            setStatus({});
+            return true;
+        };
+
+        const auto flush = [&](bool missing) {
+            if (!recognize(end(), end()))
+                return false;
+            pending.clear();
+            if (missing)
+                publish(QObject::tr("[Preview gap]"), true);
+            return true;
+        };
+
+        LFLOG_DEBUG << "Live Transcript preview started with VAD boundaries and "
+                    << forced_window / second << " second windows for continuous speech";
+        while (!stop.stop_requested()) {
+            std::optional<Event> event;
+            quint64 dropped = 0;
+            {
+                std::unique_lock lock(queue_mutex);
+                // A failed try_lock can report a drop while we hold queue_mutex.
+                // Periodic polling also notices a final drop if its notification raced the wait.
+                const bool ready = wake.wait_for(lock, stop, std::chrono::milliseconds(250), [&] {
+                    return !queue.empty() || lost.load(std::memory_order_relaxed) >= expected;
+                });
+                if (stop.stop_requested())
+                    break;
+                if (!ready)
+                    continue;
+                if (!queue.empty()) {
+                    event = std::move(queue.front());
+                    queue.pop_front();
+                } else {
+                    dropped = lost.load(std::memory_order_relaxed);
+                }
+            }
+            if (!event) {
+                LFLOG_DEBUG << "Live preview missed retained events " << expected << " through " << dropped;
+                if (!flush(true))
+                    return;
+                expected = dropped + 1;
+                continue;
+            }
+            const bool missing = event->sequence != expected || (!pending.empty() && event->offset != end());
+            if (missing) {
+                LFLOG_DEBUG << "Discontinuous live preview at sample " << event->offset
+                            << ", expected event " << expected << ", received " << event->sequence;
+                if (!flush(true))
+                    return;
+            }
+            expected = event->sequence + 1;
+            if (event->pcm.isEmpty()) {
+                LFLOG_TRACE << "Live preview boundary at sample " << event->offset;
+                if (!flush(false))
+                    return;
+                continue;
+            }
+            if (pending.empty())
+                input_begin = owned_begin = event->offset;
+            for (qsizetype offset = 0; offset < event->pcm.size(); offset += 2)
+                pending.push_back(qFromLittleEndian<qint16>(event->pcm.constData() + offset) / 32768.0f);
+
+            if (end() >= owned_begin + forced_window + overlap) {
+                const auto cut = owned_begin + forced_window;
+                if (!recognize(cut, cut + overlap))
+                    return;
+                pending.erase(pending.begin(), pending.begin() + (cut - overlap - input_begin));
+                input_begin = cut - overlap;
+                owned_begin = cut;
+            }
+        }
+        LFLOG_DEBUG << "Live Transcript preview worker stopped";
+    }
+
+    std::mutex queue_mutex;
+    std::condition_variable_any wake;
+    std::deque<Event> queue;
+    std::atomic<bool> accepting{true};
+    quint64 submitted = 0; // Single producer, the serialized capture worker.
+    std::atomic<quint64> lost{0};
+    mutable std::mutex output_mutex;
+    TranscriptPreviewState output{{}, QObject::tr("Waiting for retained speech…"), false};
+    std::jthread worker;
+};
+
+TranscriptPreview::TranscriptPreview(QString directory, WhisperModel model, TranscriptionOptions options)
+    : state_(std::make_unique<State>(std::move(directory), model, std::move(options)))
+{}
+
+TranscriptPreview::~TranscriptPreview() = default;
+
+void TranscriptPreview::tryAudio(qint64 offset, QByteArrayView pcm) noexcept { state_->submit(offset, pcm); }
+void TranscriptPreview::tryBoundary(TranscriptBoundary boundary) noexcept { state_->submit(boundary.offset, {}); }
+void TranscriptPreview::cancel() { state_->worker.request_stop(); }
+bool TranscriptPreview::running() const { return state_->accepting.load(std::memory_order_relaxed); }
+
+TranscriptPreviewState TranscriptPreview::snapshot() const
+{
+    const std::lock_guard lock(state_->output_mutex);
+    return state_->output;
 }
 
 } // namespace gloriosus

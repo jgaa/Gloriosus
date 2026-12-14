@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -12,9 +13,9 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
-#include <QSaveFile>
 #include <QScopeGuard>
 #include <QStorageInfo>
+#include <QTemporaryFile>
 #include <QUuid>
 
 #include <sqlite3.h>
@@ -129,6 +130,13 @@ QString displayText(const TranscriptSession &session)
 } // namespace
 
 struct TranscriptStore::State {
+    struct Import {
+        QString id;
+        qint64 samples = 0;
+        qint64 elapsed = 0;
+        qint64 revision = 0;
+        bool created = false;
+    };
     struct Entry {
         TranscriptSession data;
         QList<QByteArray> blocks;
@@ -180,6 +188,44 @@ struct TranscriptStore::State {
         }
     }
 
+    void journalImport(const Import &import)
+    {
+        Sql(db, "INSERT INTO transcript_import VALUES(?,?,?,?,?)").arg(import.id).arg(import.samples)
+            .arg(import.elapsed).arg(import.revision).arg(import.created).row();
+    }
+
+    void trimImport(const Import &import)
+    {
+        auto &entry = get(import.id);
+        const auto segment = import.samples / transcript_segment_samples;
+        const auto tail = import.samples % transcript_segment_samples;
+        if (entry.data.policy == StoragePolicy::MemoryOnly) {
+            entry.blocks.resize(segment + (tail != 0));
+            if (tail)
+                entry.blocks.last().truncate(tail * sample_bytes);
+            return;
+        }
+        // Also remove any unindexed segment left by an interrupted write.
+        const QDir directory(path(entry));
+        QDirIterator files(directory.absolutePath(), {QStringLiteral("*.pcm")}, QDir::Files | QDir::NoSymLinks);
+        while (files.hasNext()) {
+            QFile file(files.next());
+            bool numeric = false;
+            const auto index = files.fileInfo().completeBaseName().toLongLong(&numeric);
+            if (!numeric || index < segment)
+                continue;
+            if (index == segment && tail) {
+                if (!file.open(QIODevice::ReadWrite) || file.size() < tail * sample_bytes ||
+                    !file.resize(tail * sample_bytes))
+                    storageFailure("trim incomplete import at original segment offset", int(file.error()));
+                syncFile(file);
+            } else if (!file.remove()) {
+                storageFailure("remove incomplete import PCM segment", int(file.error()));
+            }
+        }
+        syncDirectory(directory.absolutePath());
+    }
+
     void validateExport(const QString &destination) const
     {
         const QFileInfo target(destination);
@@ -189,7 +235,9 @@ struct TranscriptStore::State {
         if (target.absoluteFilePath() == database_file.absoluteFilePath() ||
             destination.isEmpty() || canonical.isEmpty() || target.isSymLink() || root_path.isEmpty() ||
             canonical == root_path || canonical.startsWith(root_path + u'/'))
-            throw std::runtime_error("Choose an export destination outside the transcript storage directory.");
+            throw std::invalid_argument("Choose an export destination outside the transcript storage directory.");
+        if (target.exists())
+            throw std::invalid_argument("Choose a new filename for the exported copy.");
     }
 
     QString database;
@@ -197,6 +245,7 @@ struct TranscriptStore::State {
     std::unique_ptr<QLockFile> lock;
     sqlite3 *db = nullptr;
     QHash<QString, Entry> entries;
+    std::optional<Import> importing;
 };
 
 TranscriptStore::TranscriptStore(QString database, QString directory)
@@ -245,6 +294,18 @@ void TranscriptStore::open()
         data.has_edit = list.number(8) != 0;
         data.archived = list.number(9) != 0;
         s.entries.insert(data.id, entry);
+    }
+    // Discard incomplete imports before ordinary microphone recovery can pick up their PCM.
+    for (;;) {
+        {
+            Sql interrupted(s.db, "SELECT session,samples,elapsed,revision,created FROM transcript_import LIMIT 1");
+            if (!interrupted.row())
+                break;
+            s.importing = State::Import{interrupted.text(0), interrupted.number(1), interrupted.number(2),
+                interrupted.number(3), interrupted.number(4) != 0};
+        }
+        LFLOG_DEBUG << "Rolling back interrupted saved audio import at sample " << s.importing->samples;
+        rollbackImport();
     }
     for (auto &entry : s.entries) {
         auto &data = entry.data;
@@ -330,6 +391,11 @@ TranscriptSession TranscriptStore::session(const QString &id, bool document) con
 
 QString TranscriptStore::create(QString title, StoragePolicy policy)
 {
+    return createSession(std::move(title), policy, false);
+}
+
+QString TranscriptStore::createSession(QString title, StoragePolicy policy, bool importing)
+{
     auto &s = *state_;
     State::Entry entry;
     auto &data = entry.data;
@@ -341,12 +407,102 @@ QString TranscriptStore::create(QString title, StoragePolicy policy)
     if (policy == StoragePolicy::Persistent) {
         syncDirectory(QFileInfo(s.path(entry)).absolutePath());
         syncDirectory(s.root.absolutePath());
-        Sql(s.db, "INSERT INTO transcript_session(id,title) VALUES(?,?)").arg(data.id).arg(data.title).row();
+        s.transaction([&] {
+            Sql(s.db, "INSERT INTO transcript_session(id,title) VALUES(?,?)").arg(data.id).arg(data.title).row();
+            if (importing)
+                s.journalImport({data.id, 0, 0, 0, true});
+        });
     }
     const auto id = data.id;
     s.entries.insert(id, std::move(entry));
     LFLOG_DEBUG << "Created transcript with storage policy " << int(policy);
     return id;
+}
+
+QString TranscriptStore::beginImport(const QString &id, QString title, StoragePolicy policy, const QString &source)
+{
+    auto &s = *state_;
+    if (s.importing)
+        throw std::runtime_error("An earlier audio import still needs to be rolled back.");
+    const QFileInfo original(source);
+    const auto canonical = original.canonicalFilePath();
+    const auto root = s.root.canonicalPath();
+    if (!original.isFile() || canonical.isEmpty() || canonical.startsWith(root + u'/'))
+        throw std::invalid_argument("Choose a readable local audio file outside the Transcript storage directory.");
+    if (id.isEmpty()) {
+        s.importing = State::Import{createSession(std::move(title), policy, true), 0, 0, 0, true};
+    } else {
+        const auto &data = s.get(id).data;
+        if (data.archived)
+            throw std::runtime_error("Cannot append to an archived transcript.");
+        State::Import import{id, data.samples, data.elapsed, data.revision, false};
+        if (data.policy == StoragePolicy::Persistent)
+            s.journalImport(import);
+        s.importing = std::move(import);
+    }
+    LFLOG_DEBUG << "Started audio import at sample " << s.importing->samples
+                << ", storage policy " << int(s.get(s.importing->id).data.policy);
+    return s.importing->id;
+}
+
+void TranscriptStore::commitImport()
+{
+    auto &s = *state_;
+    const auto &import = s.importing.value();
+    auto &entry = s.get(import.id);
+    if (entry.data.samples == import.samples)
+        throw std::runtime_error("The source contains no usable audio.");
+    if (entry.data.policy == StoragePolicy::Persistent) {
+        s.transaction([&] {
+            Sql(s.db, "INSERT OR IGNORE INTO transcript_boundary VALUES(?,?,?,0)")
+                .arg(import.id).arg(import.samples).arg(int(AudioBoundary::Source)).row();
+            Sql(s.db, "DELETE FROM transcript_import WHERE session=?").arg(import.id).row();
+        });
+    } else {
+        const auto at = std::ranges::lower_bound(entry.boundaries, import.samples, {}, &TranscriptBoundary::offset);
+        entry.boundaries.insert(at, TranscriptBoundary{import.samples, 0, AudioBoundary::Source});
+    }
+    LFLOG_DEBUG << "Committed imported audio, samples " << entry.data.samples - import.samples
+                << ", source boundary " << import.samples;
+    s.importing.reset();
+}
+
+void TranscriptStore::rollbackImport()
+{
+    auto &s = *state_;
+    if (!s.importing)
+        return;
+    const auto &import = *s.importing;
+    auto &entry = s.get(import.id);
+    if (import.samples > entry.data.samples || import.elapsed > entry.data.elapsed ||
+        import.revision > entry.data.revision)
+        storageFailure("validate audio import rollback offsets against the committed index", SQLITE_CORRUPT);
+    if (import.created) {
+        // The index remains recoverable until removal of staged media succeeds.
+        if (entry.data.policy != StoragePolicy::MemoryOnly && !QDir(s.path(entry)).removeRecursively())
+            storageFailure("remove incomplete audio import directory", 0);
+        remove(import.id);
+    } else {
+        s.trimImport(import);
+        if (entry.data.policy == StoragePolicy::Persistent) {
+            const auto segment = import.samples / transcript_segment_samples;
+            const auto tail = import.samples % transcript_segment_samples;
+            s.transaction([&] {
+                Sql(s.db, "DELETE FROM transcript_pcm WHERE session=? AND segment>=?")
+                    .arg(import.id).arg(segment + (tail != 0)).row();
+                if (tail)
+                    s.updatePcm(entry, segment, tail);
+                Sql(s.db, "UPDATE transcript_session SET samples=?,elapsed=?,revision=? WHERE id=?")
+                    .arg(import.samples).arg(import.elapsed).arg(import.revision).arg(import.id).row();
+                Sql(s.db, "DELETE FROM transcript_import WHERE session=?").arg(import.id).row();
+            });
+        }
+        entry.data.samples = import.samples;
+        entry.data.elapsed = import.elapsed;
+        entry.data.revision = import.revision;
+    }
+    LFLOG_DEBUG << "Rolled back audio import, earlier sample count " << import.samples;
+    s.importing.reset();
 }
 
 void TranscriptStore::rename(const QString &id, QString title)
@@ -688,8 +844,8 @@ void TranscriptStore::exportAudio(const QString &id, const QString &path, std::s
     const auto data = session(id, false);
     if (data.archived || data.samples == 0)
         throw std::runtime_error("No audio to export.");
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly))
+    QTemporaryFile file(QFileInfo(path).dir().filePath(QStringLiteral(".transcript-export-XXXXXX")));
+    if (!file.open())
         storageFailure("open WAV export", int(file.error()));
     QDataStream out(&file);
     out.setByteOrder(QDataStream::LittleEndian);
@@ -718,8 +874,12 @@ void TranscriptStore::exportAudio(const QString &id, const QString &path, std::s
     }
     if (stop.stop_requested())
         return;
-    if (!file.commit())
-        storageFailure("commit WAV export", int(file.error()));
+    syncFile(file);
+    if (stop.stop_requested())
+        return;
+    if (!file.rename(path))
+        storageFailure("publish WAV export without replacing an existing file", int(file.error()));
+    file.setAutoRemove(false);
     LFLOG_DEBUG << "Exported " << (rf64 ? "RF64" : "WAV") << " bytes " << bytes;
 }
 
@@ -733,10 +893,14 @@ void TranscriptStore::exportText(const QString &id, const QString &path, bool ma
         heading.replace(u'\\', QStringLiteral("\\\\")).replace(u'#', QStringLiteral("\\#"));
         text.prepend(QStringLiteral("# ") + heading + QStringLiteral("\n\n"));
     }
-    QSaveFile file(path);
+    QTemporaryFile file(QFileInfo(path).dir().filePath(QStringLiteral(".transcript-export-XXXXXX")));
     const auto bytes = text.toUtf8();
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit())
+    if (!file.open() || file.write(bytes) != bytes.size())
         storageFailure("write transcript text export", int(file.error()));
+    syncFile(file);
+    if (!file.rename(path))
+        storageFailure("publish transcript text export without replacing an existing file", int(file.error()));
+    file.setAutoRemove(false);
     LFLOG_DEBUG << "Exported transcript text, Markdown " << markdown;
 }
 
@@ -746,6 +910,7 @@ void TranscriptStore::close()
     if (s.lock && !QDir(s.root.filePath(QStringLiteral("temporary"))).removeRecursively())
         LFLOG_WARN << "Could not remove temporary recordings, will retry on next profile startup";
     s.entries.clear();
+    s.importing.reset();
     if (s.db) {
         sqlite3_close(s.db);
         s.db = nullptr;

@@ -4,6 +4,7 @@
 #include "voicemodel.h"
 
 #include <QElapsedTimer>
+#include <QFuture>
 #include <QPointer>
 #include <QThreadPool>
 #include <QTimer>
@@ -44,6 +45,7 @@ class TranscriptModel final : public QObject {
     Q_PROPERTY(bool canCleanup READ canCleanup NOTIFY changed)
     Q_PROPERTY(bool playing READ playing NOTIFY changed)
     Q_PROPERTY(bool memoryOnly READ memoryOnly NOTIFY changed)
+    Q_PROPERTY(bool privateSession READ privateSession NOTIFY changed)
     Q_PROPERTY(bool untranscribed READ untranscribed NOTIFY changed)
     Q_PROPERTY(double retainedSeconds READ retainedSeconds NOTIFY changed)
     Q_PROPERTY(double elapsedSeconds READ elapsedSeconds NOTIFY changed)
@@ -52,6 +54,11 @@ class TranscriptModel final : public QObject {
     Q_PROPERTY(double freeBytes READ freeBytes NOTIFY changed)
     Q_PROPERTY(float level READ level NOTIFY changed)
     Q_PROPERTY(int progress READ progress NOTIFY changed)
+    Q_PROPERTY(bool previewVisible READ previewVisible NOTIFY changed)
+    Q_PROPERTY(bool previewCollapsed READ previewCollapsed NOTIFY previewCollapsedChanged)
+    Q_PROPERTY(QString previewText READ previewText NOTIFY changed)
+    Q_PROPERTY(QString previewStatus READ previewStatus NOTIFY changed)
+    Q_PROPERTY(bool previewGap READ previewGap NOTIFY changed)
 
 public:
     TranscriptModel(VoiceModel &voice, MicrophoneLease &lease, QString database, QString directory,
@@ -79,6 +86,7 @@ public:
     bool canCleanup() const;
     bool playing() const { return bool(player_); }
     bool memoryOnly() const { return current_.policy == StoragePolicy::MemoryOnly; }
+    bool privateSession() const { return current_.policy != StoragePolicy::Persistent; }
     bool untranscribed() const { return current_.completed < committed_; }
     double retainedSeconds() const { return double(committed_ + pending_) / transcription_sample_rate; }
     double elapsedSeconds() const { return double(elapsed_) / transcription_sample_rate; }
@@ -87,11 +95,17 @@ public:
     double freeBytes() const { return double(free_bytes_); }
     float level() const { return level_; }
     int progress() const { return progress_; }
+    bool previewVisible() const { return preview_visible_; }
+    bool previewCollapsed() const { return preview_collapsed_; }
+    QString previewText() const { return preview_state_.text; }
+    QString previewStatus() const { return preview_state_.status; }
+    bool previewGap() const { return preview_state_.gap; }
 
     Q_INVOKABLE void create(QString name, int policy);
+    Q_INVOKABLE void importAudio(QUrl source, bool append, QString name, int policy);
     Q_INVOKABLE void select(QString id);
     Q_INVOKABLE void rename(QString name);
-    Q_INVOKABLE void record(bool gate);
+    Q_INVOKABLE void record(bool gate, bool preview = false, QString language = {});
     Q_INVOKABLE void pause();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void transcribe(QString language, bool rerun);
@@ -108,6 +122,8 @@ public:
 
 signals:
     void changed();
+    void previewCollapsedChanged();
+    void importCancelled();
 
 private:
     struct Snapshot {
@@ -118,9 +134,10 @@ private:
 
     using Command = std::function<QString()>;
     QCoro::Task<void> command(Command action, bool cancellable = false);
-    QCoro::Task<void> startCapture(QAudioDevice device, bool gate);
+    QCoro::Task<void> startCapture(QAudioDevice device, bool gate, bool preview, QString language);
     QCoro::Task<void> finishCapture(AudioBoundary kind);
     QCoro::Task<void> recognize(QString language, bool rerun);
+    QCoro::Task<void> importFile(QUrl source, QString id, QString title, StoragePolicy policy);
     QCoro::Task<void> formatDocument(TranscriptCleanupSelection selection, bool remove_fillers);
     QCoro::Task<void> feedPlayback();
     Snapshot snapshot(const QString &id) const;
@@ -130,6 +147,7 @@ private:
     bool idle() const { return ready_ && !closing_ && !busy_ && !listening_ && !paused_; }
     void setBusy(bool busy, QString status = {});
     void finishPlayback(QString error = {});
+    void retirePreview(bool clear);
 
     VoiceModel &voice_;
     MicrophoneLease &lease_;
@@ -167,6 +185,13 @@ private:
     qint64 free_bytes_ = -1;
     float level_ = 0;
     int progress_ = -1;
+    std::shared_ptr<TranscriptPreview> preview_;
+    QFuture<void> preview_retired_;
+    QTimer preview_timer_;
+    TranscriptPreviewState preview_state_;
+    QString preview_key_;
+    bool preview_visible_ = false;
+    bool preview_collapsed_ = false;
 
     std::unique_ptr<QAudioSink> player_;
     QPointer<QIODevice> playback_device_;

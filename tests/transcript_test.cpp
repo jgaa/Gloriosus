@@ -177,6 +177,86 @@ void longRecording(const QString &database, const QString &directory)
     }
     store.remove(id);
 }
+
+void audioImport(const QString &database, const QString &directory, const QString &original)
+{
+    const QByteArray source_bytes("independent source data");
+    {
+        QFile source(original);
+        check(source.open(QIODevice::NewOnly | QIODevice::WriteOnly) && source.write(source_bytes) == source_bytes.size(),
+            "create independent import source");
+    }
+
+    TranscriptStore store(database, directory);
+    store.open();
+    const auto saved = store.create(QStringLiteral("Existing recording"), StoragePolicy::Persistent);
+    const auto end = transcript_segment_samples - 1;
+    store.append(saved, tone(end, 180));
+    store.boundary(saved, second, AudioBoundary::Pause);
+    const auto previous = store.session(saved);
+    store.beginImport(saved, {}, StoragePolicy::Persistent, original);
+    store.append(saved, tone(4, -100));
+    store.rollbackImport();
+    check(store.session(saved).samples == previous.samples && store.session(saved).elapsed == previous.elapsed &&
+        store.session(saved).revision == previous.revision && store.read(saved, end - 1, end) == tone(1, 180),
+        "cancelled append rolls back PCM and index across a segment boundary");
+    check(store.boundaries(saved, end, end).size() == 1, "rollback preserves pre-existing boundaries");
+
+    store.beginImport(saved, {}, StoragePolicy::Persistent, original);
+    store.append(saved, tone(4, -100));
+    store.close();
+    store.open();
+    check(store.session(saved).samples == end && store.read(saved, end - 1, end) == tone(1, 180),
+        "startup rolls back interrupted imports before recovering recorded samples");
+
+    const auto interrupted = store.beginImport({}, QStringLiteral("Interrupted"), StoragePolicy::Persistent, original);
+    store.append(interrupted, tone(3, -120));
+    store.close();
+    store.open();
+    check(store.sessions().size() == 1, "startup removes interrupted new imports");
+
+    store.beginImport(saved, {}, StoragePolicy::Persistent, original);
+    store.append(saved, tone(4, -100));
+    store.commitImport();
+    store.close();
+    store.open();
+    check(store.read(saved, end - 1, end + 4) == tone(1, 180) + tone(4, -100),
+        "completed import survives restart and retains the earlier audio");
+    const auto boundaries = store.boundaries(saved, end, end);
+    check(boundaries.size() == 2 && boundaries.last().kind == AudioBoundary::Source,
+        "successful append records a source boundary");
+    try {
+        store.exportAudio(saved, original, {});
+        throw std::logic_error("export accepted an existing source filename");
+    } catch (const std::invalid_argument &) {
+    }
+    store.archive(saved, false);
+    store.remove(saved);
+    {
+        QFile source(original);
+        check(source.open(QIODevice::ReadOnly) && source.readAll() == source_bytes,
+            "export, archive and delete preserve the original file");
+    }
+
+    const auto memory = store.beginImport({}, QStringLiteral("Private"), StoragePolicy::MemoryOnly, original);
+    QAudioFormat input;
+    input.setSampleRate(48000);
+    input.setChannelCount(2);
+    input.setSampleFormat(QAudioFormat::Int16);
+    TranscriptCapture normalizer(store, memory, input, false, {});
+    normalizer.append(tone(48000 * 2, 300));
+    normalizer.append(tone(48000 * 2, 0));
+    normalizer.finish(std::nullopt);
+    store.commitImport();
+    check(store.session(memory).samples == 2 * second &&
+        store.read(memory, 0, 2 * second) == tone(second, 300) + tone(second, 0),
+        "private normalization downmixes and resamples without removing source pauses");
+    check(!QDir(directory).exists(QStringLiteral("saved/") + memory) &&
+        !QDir(directory).exists(QStringLiteral("temporary/") + memory),
+        "private import creates no owned PCM files");
+    check(QFile::rename(original, original + QStringLiteral(".moved")) &&
+        store.read(memory, 0, second) == tone(second, 300), "import playback remains independent of the source file");
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -192,6 +272,7 @@ int main(int argc, char **argv)
         ranges();
         formatting();
         storeAndCapture(database, recordings, directory.filePath(QStringLiteral("explicit.wav")));
+        audioImport(database, recordings, directory.filePath(QStringLiteral("phone-recording.audio")));
         longRecording(database, recordings);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

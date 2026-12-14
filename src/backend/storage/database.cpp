@@ -389,6 +389,16 @@ constexpr std::array migrations{
         ) STRICT;
     )sql",
 
+    R"sql(
+        CREATE TABLE transcript_import (
+            session TEXT PRIMARY KEY REFERENCES transcript_session(id) ON DELETE CASCADE,
+            samples INTEGER NOT NULL CHECK(samples >= 0),
+            elapsed INTEGER NOT NULL CHECK(elapsed >= samples),
+            revision INTEGER NOT NULL CHECK(revision >= 0),
+            created INTEGER NOT NULL CHECK(created IN (0, 1)),
+            CHECK(created = 0 OR (samples = 0 AND elapsed = 0 AND revision = 0))
+        ) STRICT;
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

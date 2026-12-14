@@ -22,10 +22,6 @@ constexpr int silence_threshold = 800 * bytes_per_ms;
 constexpr int tail = 300 * bytes_per_ms;
 constexpr int checkpoint_bytes = transcription_sample_rate * 2;
 
-class NullLiveSink final : public TranscriptLiveSink {
-    void tryAudio(qint64, QByteArrayView) noexcept override {}
-    void tryBoundary(TranscriptBoundary) noexcept override {}
-};
 }
 
 struct TranscriptCapture::Vad {
@@ -62,10 +58,10 @@ struct TranscriptCapture::Vad {
 };
 
 TranscriptCapture::TranscriptCapture(TranscriptStore &store, QString session, QAudioFormat input,
-    bool gate_enabled, const QString &vad_path)
+    bool gate_enabled, const QString &vad_path, std::shared_ptr<TranscriptLiveSink> live)
     : store_(store), session_(std::move(session)), pcm_(input, std::numeric_limits<size_t>::max()),
       vad_(gate_enabled ? std::make_unique<Vad>(vad_path) : nullptr),
-      live_(std::make_unique<NullLiveSink>()), offset_(store_.session(session_, false).samples), enabled_(gate_enabled)
+      live_(std::move(live)), offset_(store_.session(session_, false).samples), enabled_(gate_enabled)
 {
     LFLOG_DEBUG << "Transcript gate started with " << (!vad_ ? "VAD off" : vad_->context ? "Silero" : "level threshold");
 }
@@ -123,6 +119,9 @@ void TranscriptCapture::frame(std::span<const float> samples)
         if (silence_.size() < silence_threshold)
             return;
         retain(QByteArrayView(silence_).first(tail));
+        flush();
+        if (live_)
+            live_->tryBoundary({offset_, 0, AudioBoundary::Silence});
         bytes = silence_.sliced(tail);
         silence_.clear();
         speech_ = false;
@@ -148,7 +147,8 @@ void TranscriptCapture::flush()
     if (ready_.isEmpty())
         return;
     store_.append(session_, ready_);
-    live_->tryAudio(offset_, ready_);
+    if (live_)
+        live_->tryAudio(offset_, ready_);
     offset_ += ready_.size() / 2;
     ready_.clear();
 }
@@ -157,10 +157,11 @@ void TranscriptCapture::boundary(qint64 removed, AudioBoundary kind)
 {
     flush();
     store_.boundary(session_, removed, kind);
-    live_->tryBoundary({offset_, removed, kind});
+    if (live_)
+        live_->tryBoundary({offset_, removed, kind});
 }
 
-void TranscriptCapture::finish(AudioBoundary kind)
+void TranscriptCapture::finish(std::optional<AudioBoundary> kind)
 {
     if (!frames_.empty())
         frame(frames_);
@@ -169,7 +170,10 @@ void TranscriptCapture::finish(AudioBoundary kind)
     dropped_ += (speech_ ? std::max<qsizetype>(0, silence_.size() - tail) : pre_roll_.size()) / 2;
     if (dropped_ > 0)
         boundary(dropped_, AudioBoundary::Silence);
-    boundary(0, kind);
+    if (kind)
+        boundary(0, *kind);
+    else
+        flush();
     LFLOG_DEBUG << "Finished transcript capture at sample " << offset_;
 }
 

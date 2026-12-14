@@ -86,6 +86,8 @@ public:
     Q_INVOKABLE void stop();
     Q_INVOKABLE void refreshComposer();
     Q_INVOKABLE void draftInsert(const QString &text);
+    Q_INVOKABLE void insertTranscript(const QString &workflow, QString text, bool privateSource, bool confirmed);
+    Q_INVOKABLE void cancelTranscriptHandoff();
     Q_INVOKABLE void attachFile(const QString &chat, const QString &model, const QUrl &file, int modality);
     Q_INVOKABLE void removeAttachment(int index);
     Q_INVOKABLE void insertTextFile(const QString &chat, const QUrl &file);
@@ -103,6 +105,7 @@ public:
     Q_INVOKABLE void deleteNote(const QString &id);
 
 signals:
+    void transcriptHandoffFinished(bool inserted, const QString &error);
     void composerChanged();
     void draftAttachmentsChanged();
     void notesChanged();
@@ -129,6 +132,8 @@ signals:
     void errorChanged();
 
 private:
+    QCoro::Task<void> checkTranscriptHandoff(ConversationId id, QString text, bool private_source,
+        bool confirmed, quint64 generation);
     struct Row {
         MessageId id;
         bool user;
@@ -200,6 +205,7 @@ private:
     QVariantMap composer_;
     QVariantList notes_;
     quint64 composer_revision_ = 0;
+    quint64 handoff_generation_ = 0;
     QTimer composer_debounce_;
     std::optional<QCoro::Task<void>> composer_task_;
     std::stop_source translation_stop_;

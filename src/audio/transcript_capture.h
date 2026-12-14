@@ -5,7 +5,7 @@
 
 namespace gloriosus {
 
-/** Recording is the authoritative sink. Future live observers must use a nonblocking handoff. */
+/** Recording is authoritative. Live observers receive committed PCM through a nonblocking handoff. */
 class TranscriptLiveSink {
 public:
     virtual ~TranscriptLiveSink() = default;
@@ -13,14 +13,37 @@ public:
     virtual void tryBoundary(TranscriptBoundary boundary) noexcept = 0;
 };
 
+struct TranscriptPreviewState {
+    QString text;
+    QString status;
+    bool gap = false;
+    bool operator==(const TranscriptPreviewState &) const = default;
+};
+
+/** Bounded, local recognition independent of the recorder and its storage worker. */
+class TranscriptPreview final : public TranscriptLiveSink {
+public:
+    TranscriptPreview(QString directory, WhisperModel model, TranscriptionOptions options);
+    ~TranscriptPreview() override;
+    void tryAudio(qint64 offset, QByteArrayView pcm) noexcept override;
+    void tryBoundary(TranscriptBoundary boundary) noexcept override;
+    void cancel();
+    bool running() const;
+    TranscriptPreviewState snapshot() const;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
 /** Normalizes PCM, gates speech and checkpoints audio on the serialized storage worker. */
 class TranscriptCapture {
 public:
     TranscriptCapture(TranscriptStore &store, QString session, QAudioFormat input,
-        bool gate_enabled, const QString &vad_path);
+        bool gate_enabled, const QString &vad_path, std::shared_ptr<TranscriptLiveSink> live = {});
     ~TranscriptCapture();
     bool append(QByteArrayView bytes);
-    void finish(AudioBoundary kind);
+    void finish(std::optional<AudioBoundary> kind);
     float level() const { return level_; }
     qint64 elapsed() const { return elapsed_; }
     qint64 pending() const;
@@ -37,7 +60,7 @@ private:
     QString session_;
     MicrophonePcm pcm_;
     std::unique_ptr<Vad> vad_;
-    std::unique_ptr<TranscriptLiveSink> live_;
+    std::shared_ptr<TranscriptLiveSink> live_;
     std::vector<float> frames_;
     QByteArray pre_roll_;
     QByteArray silence_;

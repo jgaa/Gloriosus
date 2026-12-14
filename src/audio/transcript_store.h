@@ -11,7 +11,7 @@
 
 namespace gloriosus {
 
-enum class AudioBoundary { Silence, Pause, Stop };
+enum class AudioBoundary { Silence, Pause, Stop, Source };
 inline constexpr qint64 transcript_segment_samples = 5 * 60 * qint64(transcription_sample_rate);
 inline constexpr qint64 transcript_memory_budget = 256 * 1024 * 1024;
 
@@ -53,6 +53,10 @@ public:
     QList<TranscriptSession> sessions() const;
     TranscriptSession session(const QString &id, bool document = true) const;
     QString create(QString title, StoragePolicy policy);
+    /// Begin an isolated import. An empty id creates a session under the chosen policy.
+    QString beginImport(const QString &id, QString title, StoragePolicy policy, const QString &source);
+    void commitImport();
+    void rollbackImport();
     void rename(const QString &id, QString title);
     void append(const QString &id, QByteArrayView pcm);
     void boundary(const QString &id, qint64 removed, AudioBoundary kind);
@@ -72,6 +76,7 @@ public:
     void close();
 
 private:
+    QString createSession(QString title, StoragePolicy policy, bool importing);
     struct State;
     std::unique_ptr<State> state_;
 };

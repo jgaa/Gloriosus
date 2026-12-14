@@ -4,9 +4,12 @@
 
 #include <gloriosus/logging.h>
 
+#include <QAudioBuffer>
+#include <QAudioDecoder>
 #include <QAudioSink>
 #include <QClipboard>
 #include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIODevice>
 #include <QJsonArray>
@@ -14,6 +17,7 @@
 #include <QPermissions>
 #include <QScopeGuard>
 #include <QSysInfo>
+#include <QThread>
 #include <QCoroFuture>
 #include <QtConcurrentRun>
 #include <QtEndian>
@@ -22,7 +26,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace gloriosus {
 namespace {
@@ -117,6 +123,14 @@ TranscriptModel::TranscriptModel(VoiceModel &voice, MicrophoneLease &lease, QStr
     });
     playback_timer_.setInterval(25);
     connect(&playback_timer_, &QTimer::timeout, this, [this] { feedPlayback(); });
+    preview_timer_.setInterval(250);
+    connect(&preview_timer_, &QTimer::timeout, this, [this] {
+        const auto updated = preview_->snapshot();
+        if (updated != preview_state_) {
+            preview_state_ = updated;
+            emit changed();
+        }
+    });
     command([this] {
         store_.open();
         return QString{};
@@ -131,11 +145,15 @@ QCoro::Task<void> TranscriptModel::shutdown()
     ++generation_;
     requesting_ = false;
     stop_.request_stop();
+    emit importCancelled();
     stopPlayback();
     while (busy_ || playback_reading_)
         co_await qCoro(this, &TranscriptModel::changed);
     if (listening_ || paused_)
         co_await finishCapture(AudioBoundary::Stop);
+    retirePreview(true);
+    if (preview_retired_.isStarted())
+        co_await qCoro(preview_retired_).waitForFinished();
     auto future = QtConcurrent::run(&worker_, [this] { store_.close(); });
     co_await qCoro(future).waitForFinished();
 }
@@ -166,6 +184,8 @@ TranscriptModel::Snapshot TranscriptModel::snapshot(const QString &id) const
 
 void TranscriptModel::apply(Snapshot snapshot)
 {
+    if (snapshot.current.id != current_.id)
+        retirePreview(true);
     QVariantList rows;
     for (const auto &entry : snapshot.sessions) {
         rows.append(QVariantMap{{"key", entry.id}, {"title", entry.title},
@@ -191,6 +211,9 @@ QCoro::Task<void> TranscriptModel::command(Command action, bool cancellable)
         auto future = QtConcurrent::run(&worker_, [this, action = std::move(action)] { return snapshot(action()); });
         apply(co_await qCoro(future).takeResult());
         ready_ = true;
+    } catch (const std::invalid_argument &error) {
+        LFLOG_TRACE << "Transcript command rejected: " << error.what();
+        error_ = QString::fromUtf8(error.what());
     } catch (const std::exception &error) {
         LFLOG_DEBUG << "Transcript command failed: " << error.what();
         error_ = tr("The Transcript operation failed. See the log for details.");
@@ -219,6 +242,247 @@ void TranscriptModel::create(QString name, int policy)
     command([this, name = label(std::move(name)), policy] { return store_.create(name, StoragePolicy(policy)); });
 }
 
+void TranscriptModel::importAudio(QUrl source, bool append, QString name, int policy)
+{
+    if (!idle() || requesting_ || !source.isLocalFile() || policy < 0 || policy > 2 ||
+        (append && (selected().isEmpty() || archived())))
+        return;
+    stopPlayback();
+    playback_cursor_ = 0;
+    if (name.trimmed().isEmpty())
+        name = QFileInfo(source.toLocalFile()).completeBaseName();
+    importFile(std::move(source), append ? selected() : QString{}, label(std::move(name)), StoragePolicy(policy));
+}
+
+QCoro::Task<void> TranscriptModel::importFile(QUrl source, QString id, QString title, StoragePolicy policy)
+{
+    stop_ = std::stop_source{};
+    const auto token = stop_.get_token();
+    cancellable_ = true;
+    setBusy(true, tr("Importing audio…"));
+    QTimer wake;
+    wake.setSingleShot(true);
+    connect(this, &TranscriptModel::importCancelled, &wake, [&] { wake.start(0); });
+    QThread decoder_thread;
+    decoder_thread.setObjectName(QStringLiteral("Transcript audio decoder"));
+    bool decoder_started = false;
+    bool decoder_stopped = false;
+    bool unsupported = false;
+    bool available = false;
+    bool finished = false;
+    auto decode_error = QAudioDecoder::NoError;
+    std::optional<QAudioBuffer> decoded;
+    qint64 duration_ms = -1;
+    qint64 position_ms = -1;
+    // Both the decoder and its owning pointer are accessed only on this thread.
+    QAudioDecoder *decoder = nullptr;
+    QObject *decoder_context = nullptr;
+
+    QString target;
+    QString failure;
+    std::unique_ptr<TranscriptCapture> normalizer;
+    QAudioFormat input;
+    qint64 expected_us = -1;
+    qint64 gap_samples = 0;
+    qint64 decoded_us = 0;
+    qint64 displayed_seconds = 0;
+    int buffers = 0;
+    bool committed = false;
+    try {
+        auto begin = QtConcurrent::run(&worker_, [this, &id, &title, policy, path = source.toLocalFile()] {
+            return store_.beginImport(id, title, policy, path);
+        });
+        target = co_await qCoro(begin).takeResult();
+        if (!token.stop_requested()) {
+            auto *context = new QObject;
+            decoder_context = context;
+            context->moveToThread(&decoder_thread);
+            connect(&decoder_thread, &QThread::finished, context, &QObject::deleteLater);
+            connect(&decoder_thread, &QThread::finished, &wake, [&] {
+                decoder_stopped = true;
+                wake.start(0);
+            }, Qt::QueuedConnection);
+            decoder_started = true;
+            decoder_thread.start();
+            QMetaObject::invokeMethod(context, [&, context] {
+                decoder = new QAudioDecoder(context);
+                if (!decoder->isSupported()) {
+                    QMetaObject::invokeMethod(&wake, [&] {
+                        unsupported = true;
+                        wake.start(0);
+                    }, Qt::QueuedConnection);
+                    return;
+                }
+                connect(decoder, &QAudioDecoder::bufferReady, &wake, [&] {
+                    available = true;
+                    wake.start(0);
+                }, Qt::QueuedConnection);
+                connect(decoder, &QAudioDecoder::finished, &wake, [&] {
+                    finished = true;
+                    wake.start(0);
+                }, Qt::QueuedConnection);
+                connect(decoder, qOverload<QAudioDecoder::Error>(&QAudioDecoder::error), &wake,
+                    [&](QAudioDecoder::Error error) {
+                        if (error != QAudioDecoder::NoError)
+                            decode_error = error;
+                        wake.start(0);
+                    }, Qt::QueuedConnection);
+                decoder->setSource(source);
+                decoder->start(); // Some backends probe the container during start().
+            }, Qt::QueuedConnection);
+        }
+        const auto read = [&] {
+            return QMetaObject::invokeMethod(decoder_context, [&] {
+                const auto block = decoder->read();
+                const auto duration = decoder->duration();
+                const auto position = decoder->position();
+                QMetaObject::invokeMethod(&wake, [&, block, duration, position] {
+                    decoded = block;
+                    duration_ms = duration;
+                    position_ms = position;
+                    wake.start(0);
+                }, Qt::QueuedConnection);
+            }, Qt::QueuedConnection);
+        };
+        while (!token.stop_requested() && !unsupported && decode_error == QAudioDecoder::NoError) {
+            if (!available) {
+                if (finished)
+                    break;
+                co_await qCoro(&wake, &QTimer::timeout);
+                continue;
+            }
+            available = false;
+            decoded.reset();
+            if (!read())
+                throw std::runtime_error("queue audio decoder read");
+            while (!decoded && !token.stop_requested())
+                co_await qCoro(&wake, &QTimer::timeout);
+            if (token.stop_requested() || decode_error != QAudioDecoder::NoError)
+                break;
+            const auto buffer = std::move(*decoded);
+            const auto format = buffer.format();
+            if (!buffer.isValid() || !format.isValid() || format.bytesPerFrame() <= 0 ||
+                buffer.byteCount() <= 0 || buffer.byteCount() > 8 * 1024 * 1024 ||
+                buffer.byteCount() % format.bytesPerFrame() != 0) {
+                LFLOG_TRACE << "Audio import rejected decoded PCM, bytes " << buffer.byteCount()
+                            << ", rate " << format.sampleRate() << ", channels " << format.channelCount();
+                failure = tr("The decoder returned an invalid or oversized audio buffer.");
+                break;
+            }
+            // Pull another buffer only after the storage worker finishes this one.
+            auto write = QtConcurrent::run(&worker_, [&, buffer] {
+                const auto format = buffer.format();
+                if (!normalizer || input != format) {
+                    if (normalizer)
+                        normalizer->finish(std::nullopt);
+                    input = format;
+                    normalizer = std::make_unique<TranscriptCapture>(store_, target, input, false, QString{});
+                    LFLOG_DEBUG << "Normalizing imported audio, rate " << input.sampleRate()
+                                << ", channels " << input.channelCount() << ", sample format " << int(input.sampleFormat());
+                }
+                const auto start = buffer.startTime();
+                if (expected_us >= 0 && start > expected_us && start - expected_us > 20000) {
+                    normalizer->finish(std::nullopt);
+                    auto remaining = (start - expected_us) / 1000 * 16;
+                    gap_samples += remaining;
+                    LFLOG_TRACE << "Preserving an import timestamp gap of " << remaining << " samples";
+                    const QByteArray silence(2 * transcription_sample_rate, '\0');
+                    while (remaining > 0 && !token.stop_requested()) {
+                        const auto samples = std::min(remaining, qint64(transcription_sample_rate));
+                        store_.append(target, QByteArrayView(silence).first(samples * 2));
+                        remaining -= samples;
+                    }
+                    normalizer = std::make_unique<TranscriptCapture>(store_, target, input, false, QString{});
+                }
+                const auto duration = buffer.duration();
+                expected_us = start < 0 || duration < 0 || start > std::numeric_limits<qint64>::max() - duration
+                    ? -1 : start + duration;
+                if (duration > 0 && decoded_us <= std::numeric_limits<qint64>::max() - duration)
+                    decoded_us += duration;
+                const QByteArrayView pcm(buffer.constData<char>(), buffer.byteCount());
+                const auto frames = std::max(1, std::min(input.sampleRate() / 2, (64 * 1024) / input.bytesPerFrame()));
+                const auto step = qsizetype(frames) * input.bytesPerFrame();
+                for (qsizetype at = 0; at < pcm.size() && !token.stop_requested(); at += step)
+                    normalizer->append(pcm.sliced(at, std::min(step, pcm.size() - at)));
+            });
+            co_await qCoro(write).result();
+            ++buffers;
+            const auto percent = duration_ms > 0 && position_ms >= 0
+                ? int(std::clamp(100.0 * position_ms / duration_ms, 0.0, 99.0)) : -1;
+            const auto decoded_seconds = decoded_us / 1000000;
+            if (percent != progress_ || (percent < 0 && decoded_seconds > displayed_seconds)) {
+                if (percent < 0)
+                    status_ = tr("Importing audio… %1 seconds decoded").arg(decoded_seconds);
+                progress_ = percent;
+                displayed_seconds = decoded_seconds;
+                emit changed();
+            }
+        }
+        if (unsupported) {
+            failure = tr("Audio import is unavailable in this Qt Multimedia backend.");
+        } else if (!token.stop_requested() && decode_error != QAudioDecoder::NoError) {
+            LFLOG_TRACE << "Audio import stopped with Qt decoder error " << int(decode_error)
+                        << " after " << buffers << " buffers";
+            switch (decode_error) {
+            case QAudioDecoder::FormatError:
+            case QAudioDecoder::NotSupportedError:
+                failure = tr("The audio codec or container is unsupported by this Qt Multimedia backend, or the file is corrupt.");
+                break;
+            default:
+                failure = tr("The audio file could not be opened or read.");
+                break;
+            }
+        }
+        if (!token.stop_requested() && failure.isEmpty()) {
+            if (!normalizer) {
+                failure = tr("The file contains no decodable audio.");
+            } else {
+                auto finish = QtConcurrent::run(&worker_, [&] {
+                    normalizer->finish(std::nullopt);
+                    if (token.stop_requested())
+                        return false;
+                    store_.commitImport();
+                    return true;
+                });
+                committed = co_await qCoro(finish).takeResult();
+            }
+        }
+    } catch (const std::invalid_argument &error) {
+        LFLOG_TRACE << "Audio import rejected source: " << error.what();
+        failure = QString::fromUtf8(error.what());
+    } catch (const std::exception &error) {
+        LFLOG_TRACE << "Audio import processing or storage failed at " << error.what();
+        failure = tr("Audio could not be stored. Check available disk space or the private audio budget.");
+    }
+
+    if (decoder_started) {
+        decoder_thread.quit();
+        while (!decoder_stopped)
+            co_await qCoro(&wake, &QTimer::timeout);
+    }
+
+    LFLOG_DEBUG << "Audio import finished, buffers " << buffers << ", timestamp gap samples " << gap_samples
+                << ", committed " << committed << ", cancelled " << token.stop_requested();
+    if (!target.isEmpty()) {
+        auto refresh = QtConcurrent::run(&worker_, [this, target, previous = selected(), committed] {
+            if (!committed)
+                store_.rollbackImport();
+            return snapshot(committed ? target : previous);
+        });
+        try {
+            apply(co_await qCoro(refresh).takeResult());
+        } catch (const std::exception &error) {
+            LFLOG_WARN << "Audio import could not restore or reload the session index: " << error.what();
+            // Startup retries the saved journal before allowing any more writes.
+            ready_ = false;
+            failure = tr("Could not reload audio storage. Reopen the profile to recover the session.");
+        }
+    }
+    error_ = std::move(failure);
+    setBusy(false, committed ? tr("Audio imported.") :
+        token.stop_requested() && error_.isEmpty() ? tr("Import cancelled.") : QString{});
+}
+
 void TranscriptModel::select(QString id)
 {
     if (!idle() || requesting_ || id == current_.id)
@@ -238,7 +502,7 @@ void TranscriptModel::rename(QString name)
     });
 }
 
-void TranscriptModel::record(bool gate)
+void TranscriptModel::record(bool gate, bool preview, QString language)
 {
     if (closing_ || !ready_ || selected().isEmpty() || archived() || busy_ || listening_ || requesting_)
         return;
@@ -248,13 +512,13 @@ void TranscriptModel::record(bool gate)
         requesting_ = true;
         status_ = tr("Waiting for microphone permission…");
         emit changed();
-        qApp->requestPermission(permission, this, [this, gate, generation = generation_](const QPermission &result) {
+        qApp->requestPermission(permission, this, [this, gate, preview, language, generation = generation_](const QPermission &result) {
             if (closing_ || generation != generation_)
                 return;
             requesting_ = false;
             status_.clear();
             if (result.status() == Qt::PermissionStatus::Granted)
-                record(gate);
+                record(gate, preview, language);
             else {
                 error_ = tr("Microphone permission was denied.");
                 emit changed();
@@ -281,10 +545,29 @@ void TranscriptModel::record(bool gate)
         return;
     }
     stopPlayback();
-    startCapture(device, gate);
+    startCapture(device, gate, preview, std::move(language));
 }
 
-QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate)
+void TranscriptModel::retirePreview(bool clear)
+{
+    preview_timer_.stop();
+    if (preview_) {
+        preview_state_ = preview_->snapshot();
+        preview_->cancel();
+        preview_retired_ = QtConcurrent::run([old = std::move(preview_)]() mutable { old.reset(); });
+    }
+    preview_key_.clear();
+    if (clear) {
+        preview_state_ = {};
+        preview_visible_ = false;
+        if (std::exchange(preview_collapsed_, false))
+            emit previewCollapsedChanged();
+    } else {
+        preview_state_.status.clear();
+    }
+}
+
+QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate, bool preview, QString language)
 {
     setBusy(true, tr("Opening microphone…"));
     if (!source_.prepare(device, true)) {
@@ -297,15 +580,42 @@ QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate)
     const auto duration = paused_ && pause_time_.isValid() ? pause_time_.elapsed() * 16 : 0;
     const auto path = QDir(voice_.modelDirectory()).filePath(QStringLiteral("ggml-silero-v5.1.2.bin"));
     ++generation_;
+    if (!paused_) {
+        const auto model = WhisperModel(voice_.selectedModel());
+        const auto options = voice_.transcriptionOptions(std::move(language));
+        const auto key = settingsKey(model, options) + (options.verify_model_on_use ? u'1' : u'0');
+        const bool available = preview && voice_.enabled() && voice_.modelInstalled();
+        if (!available || !preview_ || !preview_->running() || preview_key_ != key) {
+            retirePreview(true);
+            if (preview) {
+                preview_visible_ = true;
+                if (!available) {
+                    preview_state_.status = tr("An installed Whisper model is needed for live preview.");
+                } else if (preview_retired_.isStarted() && !preview_retired_.isFinished()) {
+                    preview_state_.status = tr("The previous live preview is still stopping.");
+                } else {
+                    try {
+                        preview_ = std::make_shared<TranscriptPreview>(voice_.modelDirectory(), model, options);
+                        preview_key_ = key;
+                        preview_state_ = preview_->snapshot();
+                        preview_timer_.start();
+                    } catch (const std::exception &) {
+                        LFLOG_TRACE << "Live preview initialization failed before microphone capture";
+                        preview_state_.status = tr("Live preview could not start.");
+                    }
+                }
+            }
+        }
+    }
     try {
-        auto future = QtConcurrent::run(&worker_, [this, id, duration, path, input = source_.format(), gate] {
+        auto future = QtConcurrent::run(&worker_, [this, id, duration, path, input = source_.format(), gate, live = preview_] {
             if (duration > 0)
                 store_.boundary(id, duration, AudioBoundary::Pause);
             capture_base_elapsed_ = store_.session(id, false).elapsed;
             free_cache_ = store_.freeBytes(id);
             if (free_cache_ == 0)
                 throw std::runtime_error("No recording space available.");
-            capture_ = std::make_unique<TranscriptCapture>(store_, id, input, gate, path);
+            capture_ = std::make_unique<TranscriptCapture>(store_, id, input, gate, path, live);
             capture_failed_ = false;
             meter_time_.start();
         });
@@ -331,6 +641,8 @@ QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate)
         lease_.release(this);
         auto reset = QtConcurrent::run(&worker_, [this] { capture_.reset(); });
         co_await qCoro(reset).result();
+        if (!paused_)
+            retirePreview(true);
         status_ = paused_ ? tr("Paused") : QString{};
     }
     busy_ = false;
@@ -491,6 +803,9 @@ QCoro::Task<void> TranscriptModel::recognize(QString language, bool rerun)
         setBusy(false, tr("All retained audio has been transcribed."));
         co_return;
     }
+    const auto previously_completed = current_.completed;
+    const auto previous_raw = current_.raw;
+    retirePreview(false);
     stop_ = std::stop_source{};
     cancellable_ = true;
     setBusy(true, options.verify_model_on_use ? tr("Verifying Whisper model…") : tr("Loading Whisper model…"));
@@ -551,6 +866,12 @@ QCoro::Task<void> TranscriptModel::recognize(QString language, bool rerun)
     auto job = QtConcurrent::run(&worker_, [this, id] { return snapshot(id); });
     try {
         apply(co_await qCoro(job).takeResult());
+        if (current_.completed > previously_completed || current_.raw != previous_raw ||
+            (!token.stop_requested() && error_.isEmpty() && current_.completed == committed_)) {
+            preview_visible_ = !preview_state_.text.isEmpty();
+            if (preview_visible_ && !std::exchange(preview_collapsed_, true))
+                emit previewCollapsedChanged();
+        }
     } catch (const std::exception &) {
         error_ = tr("Could not reload the transcript checkpoint.");
     }
@@ -567,6 +888,7 @@ void TranscriptModel::cancelWork()
         emit changed();
     }
     stop_.request_stop();
+    emit importCancelled();
 }
 
 void TranscriptModel::saveEdit(QString text)
@@ -604,6 +926,7 @@ void TranscriptModel::archive(bool final_only)
     if (!idle() || selected().isEmpty())
         return;
     stopPlayback();
+    retirePreview(true);
     command([this, id = selected(), final_only] {
         store_.archive(id, final_only);
         return id;

@@ -8,10 +8,12 @@ import QtQuick.Layouts
 Pane {
     id: pane
     required property TranscriptModel transcript
+    required property ChatModel workflows
     required property VoiceModel voice
     required property real uiScale
     signal openVoiceRequested
     signal openCleanupRequested
+    signal openWorkflowRequested
 
     padding: 12 * uiScale
 
@@ -69,6 +71,7 @@ Pane {
     Connections {
         target: pane.transcript
         function onChanged() { pane.updateDocument() }
+        function onPreviewCollapsedChanged() { previewToggle.checked = !pane.transcript.previewCollapsed }
     }
 
     Dialog {
@@ -91,35 +94,59 @@ Pane {
 
     Dialog {
         id: createDialog
+        property url audioSource: ""
+        readonly property bool importing: audioSource.toString().length > 0
         parent: Overlay.overlay
         anchors.centerIn: parent
         modal: true
         width: Math.min(parent.width - 24 * pane.uiScale, 460 * pane.uiScale)
-        title: qsTr("New transcript")
+        title: importing ? qsTr("Import audio") : qsTr("New transcript")
         standardButtons: Dialog.Ok | Dialog.Cancel
         onOpened: {
             newName.text = ""
             storage.currentIndex = 0
-            newName.forceActiveFocus()
+            appendImport.checked = false
+            if (importing && appendImport.visible)
+                appendImport.forceActiveFocus()
+            else
+                newName.forceActiveFocus()
         }
         onAccepted: {
             pane.details = true
-            pane.transcript.create(newName.text, storage.currentValue)
+            if (importing)
+                pane.transcript.importAudio(audioSource, appendImport.checked, newName.text, storage.currentValue)
+            else
+                pane.transcript.create(newName.text, storage.currentValue)
         }
 
         ColumnLayout {
             anchors.fill: parent
             spacing: 8 * pane.uiScale
+            CheckBox {
+                id: appendImport
+                Layout.fillWidth: true
+                visible: createDialog.importing && pane.selected && !pane.transcript.archived
+                text: qsTr("Append to selected transcript")
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: appendImport.visible && appendImport.checked
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: qsTr("The audio will use the storage setting of %1.").arg(pane.transcript.title)
+            }
             TextField {
                 id: newName
+                visible: !appendImport.checked
                 Layout.fillWidth: true
-                placeholderText: qsTr("New transcript")
+                placeholderText: createDialog.importing ? qsTr("Use audio filename") : qsTr("New transcript")
                 Accessible.name: qsTr("Transcript name")
                 maximumLength: 160
                 onAccepted: createDialog.accept()
             }
             ComboBox {
                 id: storage
+                visible: !appendImport.checked
                 Layout.fillWidth: true
                 Accessible.name: qsTr("Storage")
                 textRole: "name"
@@ -132,12 +159,146 @@ Pane {
             }
             Label {
                 Layout.fillWidth: true
+                visible: !appendImport.checked
                 wrapMode: Text.Wrap
                 text: storage.currentValue === 1
                       ? qsTr("Unencrypted audio is written to this profile’s disk. The app removes its files on close and checks for leftovers at next startup. Text stays in memory.")
                       : storage.currentValue === 0
                         ? qsTr("Audio and text are stored in this profile and can be reopened after restart.")
                         : qsTr("Audio and text stay in memory until the app closes. Export explicitly to keep a copy.")
+            }
+        }
+    }
+
+    FileDialog {
+        id: audioInput
+        title: qsTr("Import audio")
+        fileMode: FileDialog.OpenFile
+        onAccepted: {
+            createDialog.audioSource = selectedFile
+            createDialog.open()
+        }
+    }
+
+    Dialog {
+        id: handoff
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(parent.width - 24 * pane.uiScale, 460 * pane.uiScale)
+        title: qsTr("Send to workflow")
+        property string snapshot: ""
+        property bool privateSource: false
+        property bool checking: false
+        property string error: ""
+
+        function prepare(): void {
+            snapshot = editor.text
+            privateSource = pane.transcript.privateSession
+            destination.currentIndex = destination.count > 0 ? 0 : -1
+            error = ""
+            open()
+        }
+
+        function stage(id: string, confirmed: bool): void {
+            checking = true
+            error = ""
+            pane.workflows.insertTranscript(id, snapshot, privateSource, confirmed)
+        }
+
+        onAboutToHide: {
+            if (checking)
+                pane.workflows.cancelTranscriptHandoff()
+            checking = false
+            snapshot = ""
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: 8 * pane.uiScale
+            ComboBox {
+                id: destination
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Workflow")
+                enabled: !handoff.checking
+                model: pane.workflows.chats.map(row => ({
+                    key: row.key,
+                    saved: !row.private,
+                    name: row.private ? qsTr("%1 · Private").arg(row.label) : qsTr("%1 · Saved").arg(row.label)
+                }))
+                textRole: "name"
+                valueRole: "key"
+            }
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: destination.count > 0
+                    ? qsTr("The transcript is appended to the workflow draft for review. Run it from Workflows when ready.")
+                    : qsTr("Create a workflow before sending transcript text.")
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: handoff.error
+            }
+            ProgressBar {
+                Layout.fillWidth: true
+                visible: handoff.checking
+                indeterminate: true
+                Accessible.name: qsTr("Checking workflow compatibility")
+            }
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: qsTr("Cancel")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                onClicked: handoff.close()
+            }
+            Button {
+                text: qsTr("Add to draft")
+                DialogButtonBox.buttonRole: DialogButtonBox.ActionRole
+                enabled: destination.currentIndex >= 0 && !handoff.checking && !pane.workflows.commandPending
+                onClicked: {
+                    if (handoff.privateSource && destination.model[destination.currentIndex].saved) {
+                        privateTransfer.workflowId = destination.currentValue
+                        privateTransfer.open()
+                    } else {
+                        handoff.stage(destination.currentValue, false)
+                    }
+                }
+            }
+        }
+    }
+
+    Dialog {
+        id: privateTransfer
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        modal: true
+        width: Math.min(parent.width - 24 * pane.uiScale, 460 * pane.uiScale)
+        title: qsTr("Copy private text to a saved workflow?")
+        property string workflowId: ""
+        standardButtons: Dialog.Ok | Dialog.Cancel
+        onAccepted: handoff.stage(workflowId, true)
+        Label {
+            wrapMode: Text.Wrap
+            text: qsTr("If you run this workflow, the copied text and its results are retained in the saved workflow’s history.")
+        }
+    }
+
+    Connections {
+        target: pane.workflows
+        function onTranscriptHandoffFinished(inserted: bool, error: string) {
+            if (!handoff.checking)
+                return
+            handoff.checking = false
+            if (inserted) {
+                handoff.close()
+                pane.openWorkflowRequested()
+            } else {
+                handoff.error = error
             }
         }
     }
@@ -242,6 +403,7 @@ Pane {
         id: output
         property int format: 0
         fileMode: FileDialog.SaveFile
+        options: FileDialog.DontConfirmOverwrite
         title: format === 0 ? qsTr("Export audio") : qsTr("Export transcript text")
         nameFilters: format === 0 ? [qsTr("WAV audio (*.wav)")] :
                     format === 1 ? [qsTr("Plain text (*.txt)")] : [qsTr("Markdown (*.md)")]
@@ -265,7 +427,17 @@ Pane {
                 text: qsTr("New transcript")
                 icon.source: "icons/new-chat.svg"
                 enabled: pane.idle
-                onClicked: pane.leaveEdit(() => createDialog.open())
+                onClicked: pane.leaveEdit(() => {
+                    createDialog.audioSource = ""
+                    createDialog.open()
+                })
+            }
+
+            Button {
+                Layout.fillWidth: true
+                text: qsTr("Import audio…")
+                enabled: pane.idle
+                onClicked: pane.leaveEdit(() => audioInput.open())
             }
 
             ScrollView {
@@ -315,14 +487,30 @@ Pane {
             }
         }
 
-        Label {
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
             visible: !pane.selected && (!pane.narrow || pane.details)
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
-            text: pane.transcript?.error || qsTr("Select a transcript or create one to start recording.")
-            wrapMode: Text.Wrap
+            Item { Layout.fillHeight: true }
+            Label {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: pane.transcript?.error || pane.transcript?.status || qsTr("Select a transcript or create one to start recording.")
+                wrapMode: Text.Wrap
+            }
+            ProgressBar {
+                Layout.alignment: Qt.AlignHCenter
+                visible: pane.transcript?.cancellable ?? false
+                indeterminate: (pane.transcript?.progress ?? -1) < 0
+                value: Math.max(0, pane.transcript?.progress ?? -1) / 100
+            }
+            Button {
+                Layout.alignment: Qt.AlignHCenter
+                visible: pane.transcript?.cancellable ?? false
+                text: qsTr("Cancel")
+                onClicked: pane.transcript.cancelWork()
+            }
+            Item { Layout.fillHeight: true }
         }
 
         ScrollView {
@@ -375,7 +563,7 @@ Pane {
                         icon.source: "icons/voice.svg"
                         enabled: pane.selected && !pane.transcript.archived && !pane.transcript.listening &&
                                  !pane.transcript.busy && !pane.transcript.requesting && !pane.dirty
-                        onClicked: pane.transcript.record(speechGate.checked)
+                        onClicked: pane.transcript.record(speechGate.checked, livePreview.checked, language.currentValue ?? "")
                     }
                     Button {
                         text: qsTr("Pause")
@@ -393,6 +581,11 @@ Pane {
                         id: speechGate
                         text: qsTr("Skip silence")
                         checked: true
+                        enabled: !pane.capturing && !(pane.transcript?.busy ?? true)
+                    }
+                    CheckBox {
+                        id: livePreview
+                        text: qsTr("Live preview")
                         enabled: !pane.capturing && !(pane.transcript?.busy ?? true)
                     }
                     Button {
@@ -516,6 +709,39 @@ Pane {
                 }
 
                 ToolButton {
+                    id: previewToggle
+                    visible: pane.transcript?.previewVisible ?? false
+                    checkable: true
+                    checked: true
+                    text: checked ? qsTr("Hide provisional preview") : qsTr("Show provisional preview")
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: previewToggle.visible && previewToggle.checked && text.length > 0
+                    wrapMode: Text.Wrap
+                    text: pane.transcript?.previewStatus || (pane.transcript?.previewGap
+                        ? qsTr("Some speech is missing from the preview.") : "")
+                }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: Math.min(previewArea.implicitHeight, 180 * pane.uiScale)
+                    visible: previewToggle.visible && previewToggle.checked && previewArea.text.length > 0
+                    contentWidth: availableWidth
+                    clip: true
+                    TextArea {
+                        id: previewArea
+                        textFormat: TextEdit.PlainText
+                        readOnly: true
+                        selectByMouse: true
+                        wrapMode: TextEdit.Wrap
+                        text: pane.transcript?.previewText ?? ""
+                        Accessible.name: qsTr("Provisional transcript")
+                    }
+                }
+
+                ToolButton {
                     id: rawToggle
                     visible: (pane.transcript?.raw.length ?? 0) > 0 && (pane.transcript?.hasEdit ?? false)
                     checkable: true
@@ -559,6 +785,12 @@ Pane {
                         visible: editor.visible
                         enabled: editor.text.length > 0
                         onClicked: pane.transcript.copy(editor.text)
+                    }
+                    Button {
+                        text: qsTr("Send to workflow…")
+                        visible: editor.visible
+                        enabled: pane.idle && editor.text.length > 0
+                        onClicked: handoff.prepare()
                     }
                     Button {
                         text: qsTr("Format…")

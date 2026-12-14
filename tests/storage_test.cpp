@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 19;
+    constexpr int latest_version = 20;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -78,12 +78,21 @@ int main(int argc, char **argv)
 #endif
 
     const auto remove_transcript_schema = R"sql(
+        DROP TABLE transcript_import;
         DROP TABLE transcript_format;
         DROP TABLE transcript_range;
         DROP TABLE transcript_boundary;
         DROP TABLE transcript_pcm;
         DROP TABLE transcript_session;
     )sql";
+    if (!run_sql(path, R"sql(
+        DROP TABLE transcript_import;
+        UPDATE config SET value=19 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, "SELECT session, samples, revision, created FROM transcript_import")) {
+        std::cerr << "Version 19 did not upgrade to the audio import journal\n";
+        return 1;
+    }
     if (!run_sql(path, remove_transcript_schema) || !run_sql(path, R"sql(
         UPDATE config SET value=18 WHERE key='schema_version';
     )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
