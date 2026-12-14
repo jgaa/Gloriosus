@@ -23,6 +23,8 @@ ApplicationWindow {
     required property SearchModel searchModel
     required property TranslateModel translateModel
     property VoiceModel voiceModel
+    property TranscriptModel transcriptModel
+    property TranscriptCleanupSettings transcriptCleanupSettings
     required property string defaultInternalLevel
     required property string builtInToolsMarkdown
     property bool luauAvailable: false
@@ -54,17 +56,20 @@ ApplicationWindow {
         } else if (route === "notes" && notesPane.dirty) {
             close.accepted = false
             notesPane.leave(() => Qt.callLater(window.close))
+        } else if (transcriptPane.dirty) {
+            close.accepted = false
+            transcriptPane.leaveEdit(() => Qt.callLater(window.close))
         }
     }
     readonly property var featureDestinations: [
-        { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") },
-        { route: "dictation", icon: "voice", label: qsTr("Dictation"), description: qsTr("Turn speech into text. This feature is being developed.") }
+        { route: "image", label: qsTr("Image"), description: qsTr("Generate images from prompts. This feature is being developed.") }
     ]
     readonly property var primaryDestinations: [
         { route: "chat", label: qsTr("Chat") },
         { route: "workflows", icon: "skills", label: qsTr("Workflows") },
         { route: "translate", label: qsTr("Translate") }
     ].concat(featureDestinations, [
+        { route: "dictation", icon: "voice", label: qsTr("Transcript") },
         { route: "notes", label: qsTr("Notes") }
     ])
     readonly property var destinations: primaryDestinations.concat([{ route: "settings" }])
@@ -241,6 +246,14 @@ ApplicationWindow {
                         window.navigate(workflow ? "workflows" : "chat", () => session.selectChat(next))
                     }
                 }
+            }
+            ToolButton {
+                objectName: "transcript-recording-indicator"
+                visible: (window.transcriptModel?.listening ?? false) || (window.transcriptModel?.paused ?? false)
+                text: window.transcriptModel?.status ?? qsTr("Recording")
+                icon.source: "icons/voice.svg"
+                Accessible.name: qsTr("Return to Transcript recording controls")
+                onClicked: window.navigate("dictation", null)
             }
             Item { Layout.fillWidth: true }
             ToolButton {
@@ -479,6 +492,16 @@ ApplicationWindow {
                 }
             }
 
+            TranscriptPane {
+                id: transcriptPane
+                objectName: "pane-dictation"
+                transcript: window.transcriptModel
+                voice: window.voiceModel
+                uiScale: window.uiScale
+                onOpenVoiceRequested: window.navigate("settings", () => settingsPane.openSection("voice"))
+                onOpenCleanupRequested: window.navigate("settings", () => settingsPane.openSection("voice"))
+            }
+
             NotesPane {
                 id: notesPane
                 objectName: "pane-notes"
@@ -492,6 +515,7 @@ ApplicationWindow {
                 searchModel: window.searchModel
                 translator: window.translateModel
                 voice: window.voiceModel
+                cleanupSettings: window.transcriptCleanupSettings
                 approvals: window.approvalModel
                 factoryRootPrompt: window.factoryRootPrompt
                 builtInToolsMarkdown: window.builtInToolsMarkdown

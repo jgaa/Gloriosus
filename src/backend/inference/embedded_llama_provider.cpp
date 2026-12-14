@@ -5,6 +5,8 @@
 #include "openai_compatible/chat_response.h"
 #include "local_chat.h"
 
+#include <gloriosus/logging.h>
+
 #include <QJsonDocument>
 
 #include <stdexcept>
@@ -34,6 +36,11 @@ QCoro::Task<InferenceResult> EmbeddedLlamaProvider::infer(InferenceRequest reque
 
     auto payload = openai::encode_chat(request, dispatch_.max_request_bytes, context.cancellation);
     payload.insert("cache_prompt", false);
+    if (request.disable_local_template_thinking) {
+        if (!request.stateless_helper)
+            throw std::invalid_argument{"The embedded template override requires a stateless helper."};
+        payload.insert("chat_template_kwargs", QJsonObject{{"enable_thinking", false}});
+    }
     auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     if (body.size() > dispatch_.max_request_bytes)
         throw std::invalid_argument{"The encoded inference request exceeds its size limit."};
@@ -43,7 +50,12 @@ QCoro::Task<InferenceResult> EmbeddedLlamaProvider::infer(InferenceRequest reque
     };
     const auto options = local_llama::resolve_load_options(target_.provider.options,
         target_.residency_group->load_defaults, target_.local->load_overrides);
+    LFLOG_DEBUG << "Acquiring embedded model " << request.model.model.toStdString()
+                << ", execution=" << context.id.value.toString(QUuid::WithoutBraces).toStdString();
     auto lease = co_await manager_.acquire(*target_.local, *target_.residency_group, options, context);
+    LFLOG_TRACE << "Embedded model lease acquired for execution "
+                << context.id.value.toString(QUuid::WithoutBraces).toStdString()
+                << ", template thinking disabled=" << request.disable_local_template_thinking;
     const auto current = co_await load_inference_target(database_path_, request.model, false, true);
     if (!current.local || !current.residency_group || current.local->files != target_.local->files ||
         current.local->projector != target_.local->projector ||

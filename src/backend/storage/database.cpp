@@ -359,6 +359,36 @@ constexpr std::array migrations{
         CREATE UNIQUE INDEX builtin_local_provider ON provider_config(type) WHERE type = 'local-llama';
     )sql",
 
+    R"sql(
+        CREATE TABLE transcript_session (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, samples INTEGER NOT NULL DEFAULT 0,
+            elapsed INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0, settings TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '', edited TEXT, archived INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE transcript_pcm (
+            session TEXT NOT NULL REFERENCES transcript_session(id) ON DELETE CASCADE,
+            segment INTEGER NOT NULL, samples INTEGER NOT NULL,
+            PRIMARY KEY(session, segment)
+        ) STRICT;
+        CREATE TABLE transcript_boundary (
+            session TEXT NOT NULL REFERENCES transcript_session(id) ON DELETE CASCADE,
+            offset INTEGER NOT NULL, kind INTEGER NOT NULL, removed INTEGER NOT NULL,
+            PRIMARY KEY(session, offset, kind)
+        ) STRICT;
+        CREATE TABLE transcript_range (
+            session TEXT NOT NULL REFERENCES transcript_session(id) ON DELETE CASCADE,
+            end_sample INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+            language TEXT NOT NULL, segments TEXT NOT NULL,
+            PRIMARY KEY(session, end_sample)
+        ) STRICT;
+        CREATE TABLE transcript_format (
+            session TEXT NOT NULL REFERENCES transcript_session(id) ON DELETE CASCADE,
+            settings TEXT NOT NULL, block INTEGER NOT NULL, text TEXT NOT NULL, rejected INTEGER NOT NULL,
+            PRIMARY KEY(session, block)
+        ) STRICT;
+    )sql",
+
 };
 constexpr int current_version = migrations.size();
 

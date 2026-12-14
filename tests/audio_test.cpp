@@ -48,15 +48,15 @@ void check_verification_progress()
     const QByteArray weights(4 * 1024 * 1024, 'x');
     expect(file.open() && file.write(weights) == weights.size() && file.flush(),
         "Cannot create model verification fixture.");
-    const WhisperWeights asset{{}, {}, weights.size(), QCryptographicHash::hash(weights, QCryptographicHash::Sha256)};
+    const ModelArtifact asset{{}, {}, weights.size(), QCryptographicHash::hash(weights, QCryptographicHash::Sha256)};
     std::vector<int> progress;
-    expect(verifyWhisperWeights(file, asset, {}, [&](int percent) { progress.push_back(percent); }),
+    expect(verifyModelArtifact(file, asset, {}, [&](int percent) { progress.push_back(percent); }),
         "Verification fixture did not pass.");
     expect(progress == std::vector<int>({0, 25, 50, 75, 100}),
         "Model verification did not report progress by bytes checked.");
     progress.clear();
     std::stop_source stop;
-    const bool verified = verifyWhisperWeights(file, asset, stop.get_token(), [&](int percent) {
+    const bool verified = verifyModelArtifact(file, asset, stop.get_token(), [&](int percent) {
         progress.push_back(percent);
         if (percent == 25)
             stop.request_stop();
@@ -75,7 +75,7 @@ void check_download()
     ModelDownload download;
     const QByteArray weights("sample model data");
     const auto hash = QCryptographicHash::hash(weights, QCryptographicHash::Sha256);
-    const WhisperWeights asset{QStringLiteral("fixture.bin"),
+    const ModelArtifact asset{QStringLiteral("fixture.bin"),
         QUrl(QStringLiteral("http://127.0.0.1:%1/weights").arg(server.serverPort())), weights.size(), hash};
 
     QByteArray request;
@@ -137,7 +137,7 @@ void check_download()
     expect(installed && QFile::exists(final_path) && !QFile::exists(part_path),
         "Valid range did not resume and install the model.");
     QFile verified(final_path);
-    expect(verifyWhisperWeights(verified, asset, {}) && verified.pos() == 0,
+    expect(verifyModelArtifact(verified, asset, {}) && verified.pos() == 0,
         "The verified installed model is not ready to load.");
     verified.close();
     expect(QFile::remove(final_path), "Cannot remove verified model fixture.");

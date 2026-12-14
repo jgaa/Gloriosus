@@ -16,6 +16,7 @@ class VoiceModel final : public QObject {
     Q_PROPERTY(QVariantList models READ models CONSTANT)
     Q_PROPERTY(int selectedModel READ selectedModel WRITE setSelectedModel NOTIFY preferencesChanged)
     Q_PROPERTY(bool modelInstalled READ modelInstalled NOTIFY downloadChanged)
+    Q_PROPERTY(bool verifyModelOnUse READ verifyModelOnUse WRITE setVerifyModelOnUse NOTIFY preferencesChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY downloadChanged)
     Q_PROPERTY(double downloadProgress READ downloadProgress NOTIFY downloadChanged)
     Q_PROPERTY(QString downloadError READ downloadError NOTIFY downloadChanged)
@@ -40,7 +41,11 @@ public:
     enum State { Idle, NeedsModel, WaitingForModel, RequestingPermission, Recording, Transcribing, Failed };
     Q_ENUM(State)
 
-    VoiceModel(QSettings &settings, QString modelDirectory);
+    VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease = nullptr);
+    QAudioDevice selectedInput() const;
+    TranscriptionOptions transcriptionOptions(QString language) const;
+    LocalTranscriber &localTranscriber() { return transcriber_; }
+    QString modelDirectory() const { return directory_; }
     QCoro::Task<void> shutdown();
 
     bool enabled() const;
@@ -49,6 +54,8 @@ public:
     int selectedModel() const;
     void setSelectedModel(int index);
     bool modelInstalled() const;
+    bool verifyModelOnUse() const;
+    void setVerifyModelOnUse(bool value);
     bool downloading() const { return download_.active(); }
     double downloadProgress() const { return progress_; }
     QString downloadError() const { return download_error_; }
@@ -102,6 +109,7 @@ private:
     ModelDownload download_;
     QMediaDevices media_;
     MicrophoneRecorder microphone_;
+    MicrophoneLease *lease_;
     QVariantList languages_;
     State state_ = Idle;
     TranscriptionProgress transcription_progress_;

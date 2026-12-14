@@ -3,7 +3,9 @@
 #include <gloriosus/logging.h>
 
 #include <QCoroNetworkReply>
+#include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QElapsedTimer>
 #include <QLockFile>
 #include <QNetworkAccessManager>
@@ -16,10 +18,38 @@ namespace {
 constexpr qint64 chunk_size = 256 * 1024;
 }
 
+bool verifyModelArtifact(QFile &file, const ModelArtifact &weights, std::stop_token stop,
+    const std::function<void(int)> &progress)
+{
+    if ((!file.isOpen() && !file.open(QIODevice::ReadOnly)) || file.size() != weights.size || !file.seek(0))
+        return false;
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    QByteArray block(1024 * 1024, Qt::Uninitialized);
+    qint64 remaining = weights.size;
+    int last_percent = 0;
+    if (progress && !stop.stop_requested())
+        progress(last_percent);
+    while (remaining > 0 && !stop.stop_requested()) {
+        const auto size = file.read(block.data(), std::min<qint64>(remaining, block.size()));
+        if (size <= 0)
+            return false;
+        hash.addData(QByteArrayView(block.data(), size));
+        remaining -= size;
+        if (progress && !stop.stop_requested()) {
+            const int percent = int(100 * (weights.size - remaining) / weights.size);
+            if (percent > last_percent) {
+                last_percent = percent;
+                progress(percent);
+            }
+        }
+    }
+    return !stop.stop_requested() && hash.result() == weights.sha256 && file.seek(0);
+}
+
 class ModelDownloadWorker final : public QObject {
     Q_OBJECT
 public:
-    QCoro::Task<void> run(QString directory, WhisperWeights weights, std::stop_token stop)
+    QCoro::Task<void> run(QString directory, ModelArtifact weights, std::stop_token stop)
     {
         running_ = true;
         const auto error = co_await download(std::move(directory), std::move(weights), stop);
@@ -50,10 +80,10 @@ signals:
     void finished(bool installed, QString error);
 
 private:
-    QCoro::Task<QString> download(QString directory, WhisperWeights weights, std::stop_token stop)
+    QCoro::Task<QString> download(QString directory, ModelArtifact weights, std::stop_token stop)
     {
         if (!QDir().mkpath(directory))
-            co_return tr("Cannot create the Whisper model folder.");
+            co_return tr("Cannot create the model folder.");
         const auto destination = QDir(directory).filePath(weights.filename);
         QLockFile lock(destination + QStringLiteral(".lock"));
         lock.setStaleLockTime(0);
@@ -63,13 +93,13 @@ private:
         QFile installed(destination);
         if (installed.exists()) {
             emit progress(0, 0);
-            if (verifyWhisperWeights(installed, weights, stop))
+            if (verifyModelArtifact(installed, weights, stop))
                 co_return QString();
             installed.close();
             if (stop.stop_requested())
                 co_return QString();
             if (!installed.remove())
-                co_return tr("Cannot replace the damaged Whisper model.");
+                co_return tr("Cannot replace the damaged model.");
         }
 
         QFile partial(destination + QStringLiteral(".part"));
@@ -88,24 +118,24 @@ private:
         if (stop.stop_requested())
             co_return QString();
         if (!partial.flush())
-            co_return tr("Cannot write the Whisper model to disk.");
+            co_return tr("Cannot write the model to disk.");
 
         emit progress(0, 0);
-        if (!verifyWhisperWeights(partial, weights, stop)) {
+        if (!verifyModelArtifact(partial, weights, stop)) {
             if (stop.stop_requested())
                 co_return QString();
             partial.remove();
-            LFLOG_ERROR << "Downloaded Whisper model failed SHA-256 verification";
+            LFLOG_ERROR << "Downloaded model failed SHA-256 verification";
             co_return tr("The downloaded model did not match its checksum. Please retry.");
         }
         partial.close();
         if (!partial.rename(destination))
-            co_return tr("Cannot install the verified Whisper model.");
-        LFLOG_DEBUG << "Installed verified Whisper model " << weights.filename.toStdString();
+            co_return tr("Cannot install the verified model.");
+        LFLOG_DEBUG << "Installed verified model " << weights.filename.toStdString();
         co_return QString();
     }
 
-    QCoro::Task<QString> transfer(QFile &partial, const WhisperWeights &weights, qint64 offset,
+    QCoro::Task<QString> transfer(QFile &partial, const ModelArtifact &weights, qint64 offset,
         std::stop_token stop)
     {
         if (!network_)
@@ -120,7 +150,7 @@ private:
         if (offset > 0)
             request.setRawHeader("Range", "bytes=" + QByteArray::number(offset) + '-');
 
-        LFLOG_DEBUG << "Downloading Whisper model from byte " << offset;
+        LFLOG_DEBUG << "Downloading model from byte " << offset;
         emit progress(offset, weights.size);
         auto *reply = reply_ = network_->get(request);
         const std::unique_ptr<QNetworkReply, void (*)(QNetworkReply *)> cleanup(reply,
@@ -188,7 +218,7 @@ private:
             co_return error;
         if (reply->error() != QNetworkReply::NoError || !accepted) {
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-            LFLOG_ERROR << "Whisper download failed: HTTP " << status << ", Qt Network " << int(reply->error());
+            LFLOG_ERROR << "Model download failed: HTTP " << status << ", Qt Network " << int(reply->error());
             if (status >= 400)
                 co_return tr("The model server returned HTTP %1. Retry to resume.").arg(status);
             co_return tr("Model download interrupted (network error %1). Retry to resume.").arg(int(reply->error()));
@@ -223,7 +253,7 @@ ModelDownload::~ModelDownload()
     thread_.wait();
 }
 
-bool ModelDownload::start(QString directory, WhisperWeights weights)
+bool ModelDownload::start(QString directory, ModelArtifact weights)
 {
     if (active_)
         return false;

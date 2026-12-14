@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 18;
+    constexpr int latest_version = 19;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -77,6 +77,21 @@ int main(int argc, char **argv)
     }
 #endif
 
+    const auto remove_transcript_schema = R"sql(
+        DROP TABLE transcript_format;
+        DROP TABLE transcript_range;
+        DROP TABLE transcript_boundary;
+        DROP TABLE transcript_pcm;
+        DROP TABLE transcript_session;
+    )sql";
+    if (!run_sql(path, remove_transcript_schema) || !run_sql(path, R"sql(
+        UPDATE config SET value=18 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, "SELECT id, samples, revision FROM transcript_session")) {
+        std::cerr << "Version 18 did not upgrade to the Transcript schema\n";
+        return 1;
+    }
+
     const auto remove_local_schema = R"sql(
         DROP INDEX builtin_local_provider;
         DROP TABLE local_model;
@@ -85,7 +100,7 @@ int main(int argc, char **argv)
         DROP TABLE excluded_local_model;
         DELETE FROM provider_config WHERE type = 'local-llama';
     )sql";
-    if (!run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
+    if (!run_sql(path, remove_transcript_schema) || !run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
         INSERT INTO provider_config VALUES ('fixture', 'openai-compatible', 'Fixture', 1, 1, 'http://localhost', 1, '{}', '{}');
         INSERT INTO provider_credential VALUES ('fixture', 'fixture-key');
         INSERT INTO model_config VALUES ('fixture', 'fixture-model', 1, 1, '{}', '{}');
@@ -106,7 +121,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (!run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
+    if (!run_sql(path, remove_transcript_schema) || !run_sql(path, remove_local_schema) || !run_sql(path, R"sql(
         INSERT INTO provider_config VALUES
             ('13cdf252-6665-11ee-8c99-0242ac120002', 'local-llama', 'Old local', 1, 0, '', 1,
                 '{"version":1,"data":{"model_file":"/old/One.gguf"}}', '{}'),
@@ -186,21 +201,21 @@ int main(int argc, char **argv)
         ALTER TABLE conversations DROP COLUMN web_subset;
         ALTER TABLE conversations DROP COLUMN enabled_tools;
     )sql";
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
         !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE model_discovery; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=2 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT descriptor FROM model_discovery")) {
         std::cerr << "Version 2 did not upgrade to the discovery schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
         !run_sql(retry_path, "DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id'; DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations; DROP TABLE inference_statistics; DROP TABLE mcp_credentials; DROP TABLE mcp_servers; DROP TABLE tool_grants; DELETE FROM config WHERE key IN ('tool_grant_epoch', 'tool_grant_salt'); UPDATE config SET value=3 WHERE key='schema_version'") ||
         !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||
         !run_sql(retry_path, "SELECT outcome, cost_amount FROM inference_statistics")) {
         std::cerr << "Version 3 did not upgrade to the inference statistics schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
         !run_sql(retry_path, R"sql(
         DROP TABLE assistants; DROP TABLE personalities; DELETE FROM config WHERE key='default_assistant_id';
         DROP TABLE web_search_statistics; DROP TABLE conversation_reply_parts; DROP TABLE conversation_turns; DROP TABLE conversations;
@@ -211,7 +226,7 @@ int main(int argc, char **argv)
         std::cerr << "Version 4 did not upgrade to the conversation history schema\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
         !run_sql(retry_path, R"sql(
         DROP TRIGGER validate_chat_assistant_insert;
         DROP TRIGGER validate_chat_assistant_update;
@@ -237,7 +252,7 @@ int main(int argc, char **argv)
         std::cerr << "Version 5 did not preserve custom and empty prompts as replacements\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, remove_chat_input_schema) ||
         !run_sql(retry_path, R"sql(
         ALTER TABLE conversations DROP COLUMN last_model_id;
         ALTER TABLE conversations DROP COLUMN last_provider_id;
@@ -264,7 +279,7 @@ int main(int argc, char **argv)
         std::cerr << "Version 11 did not restore the actual model separately from the explicit choice\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
         ALTER TABLE conversations DROP COLUMN context_mode;
         ALTER TABLE conversations DROP COLUMN locked_context_mode;
         ALTER TABLE assistants DROP COLUMN default_context_mode;
@@ -281,7 +296,7 @@ int main(int argc, char **argv)
         std::cerr << "Version 14 did not migrate the Smart preference and freeze the existing chat\n";
         return 1;
     }
-    if (!run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
+    if (!run_sql(retry_path, remove_transcript_schema) || !run_sql(retry_path, remove_local_schema) || !run_sql(retry_path, R"sql(
         ALTER TABLE conversations DROP COLUMN workflow_instructions;
         UPDATE config SET value=15 WHERE key='schema_version';
     )sql") || !QCoro::waitFor(initialize_database(retry_path)) || !has_version(retry_path, latest_version) ||

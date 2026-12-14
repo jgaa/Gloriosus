@@ -25,6 +25,8 @@ MUST resolve active work before removal. Configuration deletion may cascade to d
 
 [embedded_library]
 MUST schema v18 preserve one built-in provider per supporting profile and store local model registrations, registered directory references and residency groups independently of remote discovery snapshots.
+MUST schema v19 index saved Transcript sessions, PCM segments, discontinuities, completed Whisper ranges and formatting blocks. Keep memory-only and temporary Transcript sessions out of these tables.
+
 MUST keep external and managed origins distinct. Persist the ordered granted file references, optional projector, availability and load options. A document portal host-path attribute may contribute to an alias comparison hash. Use the actual granted path for inspection and inference.
 MUST retain model registrations when their files or directory become inaccessible. Preserve user overrides and accounting when a model is located or rescanned. Persist exclusions so removing a directory-discovered model does not add it again on rescan.
 MUST migrate legacy provider-level file references. Preserve the primary provider and model ID and map additional legacy registrations to distinct model IDs. Remap their saved model references and associated accounting keys transactionally during this migration.

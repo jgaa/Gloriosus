@@ -54,6 +54,7 @@ struct Policy {
     QTimeZone tool_clock; ///< Invalid unless exact clock/time-zone information is allowed.
     bool context_maintenance = false; ///< Scoped event tools and private diagnostics.
     std::optional<ExecutionId> interaction; ///< Account an auxiliary execution under its originating interaction.
+    bool suppress_content_logging = false; ///< Disable payload diagnostics regardless of profile log preferences.
 };
 
 /** @brief Backend-owned authority, used on its owning event-loop thread.

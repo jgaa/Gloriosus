@@ -10,7 +10,7 @@
 
 namespace gloriosus {
 
-MicrophonePcm::MicrophonePcm(QAudioFormat format) : format_(format)
+MicrophonePcm::MicrophonePcm(QAudioFormat format, size_t limit) : format_(format), limit_(limit)
 {
 }
 
@@ -26,7 +26,7 @@ float MicrophonePcm::append(QByteArrayView bytes)
     const auto frames = remainder_.size() / frame_size;
     const char *data = remainder_.constData();
     float peak = 0.0f;
-    for (qsizetype frame = 0; frame < frames && samples_.size() < max_dictation_samples; ++frame) {
+    for (qsizetype frame = 0; frame < frames && samples_.size() < limit_; ++frame) {
         float mono = 0.0f;
         for (int channel = 0; channel < channels; ++channel) {
             const float sample = format_.normalizedSampleValue(data + channel * sample_size);
@@ -40,7 +40,7 @@ float MicrophonePcm::append(QByteArrayView bytes)
         mono /= channels;
         // Integrate each input frame over the overlapping output sample windows.
         int remaining = transcription_sample_rate;
-        while (remaining > 0 && samples_.size() < max_dictation_samples) {
+        while (remaining > 0 && samples_.size() < limit_) {
             const int width = std::min(input_rate - phase_, remaining);
             sum_ += mono * width;
             phase_ += width;
@@ -56,6 +56,104 @@ float MicrophonePcm::append(QByteArrayView bytes)
     return peak;
 }
 
+MicrophoneSource::MicrophoneSource(QObject *parent) : QObject(parent) {}
+MicrophoneSource::~MicrophoneSource() { close(); }
+
+bool MicrophoneSource::prepare(const QAudioDevice &device, bool stop_on_interruption)
+{
+    close();
+    if (device.isNull()) {
+        emit failed(tr("No microphone is available."));
+        return false;
+    }
+    format_.setSampleRate(transcription_sample_rate);
+    format_.setChannelCount(1);
+    format_.setSampleFormat(QAudioFormat::Int16);
+    if (!device.isFormatSupported(format_))
+        format_ = device.preferredFormat();
+    if (!format_.isValid() || format_.bytesPerFrame() <= 0) {
+        emit failed(tr("The microphone does not provide a supported PCM format."));
+        return false;
+    }
+
+    source_ = std::make_unique<QAudioSource>(device, format_);
+    source_->setBufferSize(format_.bytesForDuration(100000));
+#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
+    using AudioState = QtAudio::State;
+#else
+    using AudioState = QAudio::State;
+#endif
+    const QPointer<QAudioSource> source(source_.get());
+    connect(source_.get(), &QAudioSource::stateChanged, this, [this, source, stop_on_interruption](AudioState state) {
+        const auto interrupted = state == QtAudio::StoppedState ||
+            (stop_on_interruption && state == QtAudio::SuspendedState);
+        if (!interrupted || !stream_ || (!stop_on_interruption && source_->error() == QtAudio::NoError))
+            return;
+        const auto generation = generation_;
+        const auto error = int(source_->error());
+        QMetaObject::invokeMethod(this, [this, source, generation, error] {
+            if (!stream_ || !source || source_.get() != source.data() || generation != generation_)
+                return;
+            LFLOG_WARN << "Microphone stream interrupted, Qt audio error " << error;
+            close();
+            emit failed(tr("The microphone stopped unexpectedly."));
+        }, Qt::QueuedConnection);
+    });
+    return true;
+}
+
+bool MicrophoneSource::start()
+{
+    if (!source_)
+        return false;
+    stream_ = source_->start();
+    if (!stream_ || source_->error() != QtAudio::NoError) {
+        LFLOG_TRACE << "Starting microphone failed, Qt audio error " << int(source_->error());
+        close();
+        emit failed(tr("Cannot start the microphone."));
+        return false;
+    }
+    connect(stream_, &QIODevice::readyRead, this, [this] { drain(); });
+    LFLOG_DEBUG << "Microphone opened, rate " << format_.sampleRate()
+                << ", channels " << format_.channelCount();
+    return true;
+}
+
+void MicrophoneSource::drain(int max_blocks)
+{
+    const auto generation = generation_;
+    for (int i = 0; i < max_blocks && stream_ && stream_->bytesAvailable() > 0; ++i) {
+        const auto block = stream_->read(16384);
+        if (block.isEmpty() || !receiver_(block) || generation != generation_)
+            return;
+    }
+    if (stream_ && stream_->bytesAvailable() > 0)
+        QMetaObject::invokeMethod(this, [this, generation] {
+            if (generation == generation_)
+                drain();
+        }, Qt::QueuedConnection);
+}
+
+void MicrophoneSource::pause(bool suspend)
+{
+    ++generation_;
+    if (stream_)
+        disconnect(stream_, nullptr, this, nullptr);
+    stream_ = nullptr;
+    if (source_) {
+        if (suspend)
+            source_->suspend();
+        else
+            source_->stop();
+    }
+}
+
+void MicrophoneSource::close()
+{
+    pause();
+    source_.reset();
+}
+
 MicrophoneRecorder::MicrophoneRecorder(QObject *parent) : QObject(parent)
 {
     meter_.setInterval(50);
@@ -63,100 +161,50 @@ MicrophoneRecorder::MicrophoneRecorder(QObject *parent) : QObject(parent)
         emit updated();
         level_ *= 0.65f;
     });
+    connect(&source_, &MicrophoneSource::failed, this, [this](const QString &error) {
+        cancel();
+        emit failed(error);
+    });
+    source_.setReceiver([this](QByteArrayView bytes) {
+        if (!pcm_ || paused_)
+            return false;
+        level_ = std::max(level_, pcm_->append(bytes));
+        if (!atLimit())
+            return true;
+        source_.pause(true);
+        paused_ = true;
+        level_ = 0;
+        emit updated();
+        return false;
+    });
 }
 
-MicrophoneRecorder::~MicrophoneRecorder()
-{
-    cancel();
-}
+MicrophoneRecorder::~MicrophoneRecorder() { cancel(); }
 
 bool MicrophoneRecorder::start(const QAudioDevice &device)
 {
     cancel();
-    if (device.isNull()) {
-        emit failed(tr("No microphone is available."));
+    if (!source_.prepare(device))
         return false;
-    }
-
-    QAudioFormat format;
-    format.setSampleRate(transcription_sample_rate);
-    format.setChannelCount(1);
-    format.setSampleFormat(QAudioFormat::Int16);
-    if (!device.isFormatSupported(format))
-        format = device.preferredFormat();
-    if (!format.isValid() || format.bytesPerFrame() <= 0) {
-        emit failed(tr("The microphone does not provide a supported PCM format."));
-        return false;
-    }
-
-    pcm_ = std::make_unique<MicrophonePcm>(format);
-    source_ = std::make_unique<QAudioSource>(device, format);
-    source_->setBufferSize(format.bytesForDuration(100000));
-    if (!openStream())
-        return false;
-    const auto *source = source_.get();
-#if QT_VERSION >= QT_VERSION_CHECK(6, 10, 0)
-    using AudioState = QtAudio::State;
-#else
-    using AudioState = QAudio::State;
-#endif
-    connect(source_.get(), &QAudioSource::stateChanged, this, [this, source](AudioState state) {
-        if (source_.get() != source || !source_ || source_->state() != state
-                || state != QtAudio::StoppedState || source_->error() == QtAudio::NoError)
-            return;
-        LFLOG_ERROR << "Microphone capture stopped with error " << int(source_->error());
-        cancel();
-        emit failed(tr("The microphone stopped unexpectedly."));
-    }, Qt::QueuedConnection);
-    meter_.start();
-    LFLOG_DEBUG << "Microphone capture started at " << format.sampleRate() << " Hz";
-    return true;
-}
-
-bool MicrophoneRecorder::openStream()
-{
-    stream_ = source_->start();
-    if (!stream_ || source_->error() != QtAudio::NoError) {
-        cancel();
-        emit failed(tr("Cannot start the microphone."));
-        return false;
-    }
-    connect(stream_, &QIODevice::readyRead, this, &MicrophoneRecorder::collect);
-    return true;
-}
-
-void MicrophoneRecorder::collect()
-{
-    if (!stream_ || paused_ || atLimit())
-        return;
-    while (stream_->bytesAvailable() > 0 && !atLimit()) {
-        const auto block = stream_->read(32768);
-        if (block.isEmpty())
-            break;
-        level_ = std::max(level_, pcm_->append(block));
-    }
-    if (atLimit()) {
-        source_->suspend();
-        paused_ = true;
-        level_ = 0.0f;
-        emit updated();
-    }
+    pcm_ = std::make_unique<MicrophonePcm>(source_.format());
+    active_ = source_.start();
+    if (active_)
+        meter_.start();
+    return active_;
 }
 
 void MicrophoneRecorder::togglePause()
 {
-    if (!source_ || atLimit())
+    if (!active_ || atLimit())
         return;
     if (paused_) {
         paused_ = false;
-        if (!openStream())
+        if (!source_.start())
             return;
     } else {
-        collect();
+        source_.drain();
         paused_ = true;
-        // Release the microphone during a pause and keep the PCM already recorded.
-        stream_ = nullptr;
-        source_->stop();
+        source_.pause();
         level_ = 0.0f;
     }
     emit updated();
@@ -164,7 +212,7 @@ void MicrophoneRecorder::togglePause()
 
 std::vector<float> MicrophoneRecorder::finish()
 {
-    collect();
+    source_.drain();
     auto samples = pcm_ ? pcm_->take() : std::vector<float>{};
     cancel();
     return samples;
@@ -173,9 +221,9 @@ std::vector<float> MicrophoneRecorder::finish()
 void MicrophoneRecorder::cancel()
 {
     meter_.stop();
-    stream_ = nullptr;
-    source_.reset();
+    source_.close();
     pcm_.reset();
+    active_ = false;
     paused_ = false;
     level_ = 0.0f;
 }

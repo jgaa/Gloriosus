@@ -8,6 +8,7 @@ Item {
     id: pane
 
     required property VoiceModel voice
+    property TranscriptCleanupSettings cleanupSettings
     required property real uiScale
 
     implicitHeight: fields.implicitHeight
@@ -80,6 +81,74 @@ Item {
         WhisperDownload {
             Layout.fillWidth: true
             voice: pane.voice
+        }
+
+        CheckBox {
+            objectName: "voiceVerifyModelOnUse"
+            text: qsTr("Verify Whisper model before each transcription")
+            enabled: pane.voice.enabled
+            checked: pane.voice.verifyModelOnUse
+            onToggled: pane.voice.verifyModelOnUse = checked
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: !!pane.cleanupSettings
+            spacing: 6 * pane.uiScale
+
+            Label {
+                text: qsTr("Cleanup transcript model")
+            }
+
+            ComboBox {
+                objectName: "cleanupTranscriptModel"
+                Layout.fillWidth: true
+                Accessible.name: qsTr("Cleanup transcript model")
+                model: pane.cleanupSettings?.models ?? []
+                textRole: "name"
+                valueRole: "key"
+                currentIndex: indexOfValue(pane.cleanupSettings?.selected ?? "")
+                enabled: !(pane.cleanupSettings?.downloading ?? false) && !(pane.cleanupSettings?.registering ?? false)
+                onActivated: pane.cleanupSettings.selected = String(currentValue)
+                onVisibleChanged: if (visible) pane.cleanupSettings?.refreshModels()
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: pane.cleanupSettings?.status ?? ""
+                wrapMode: Text.Wrap
+            }
+
+            Button {
+                objectName: "cleanupTranscriptDownload"
+                Layout.alignment: Qt.AlignLeft
+                visible: pane.cleanupSettings?.presetSelected ?? false
+                enabled: (pane.cleanupSettings?.downloadAvailable ?? false) ||
+                         (pane.cleanupSettings?.downloading ?? false)
+                text: pane.cleanupSettings?.downloading ? qsTr("Cancel download") : qsTr("Download")
+                onClicked: {
+                    if (pane.cleanupSettings.downloading)
+                        pane.cleanupSettings.cancelDownload()
+                    else
+                        pane.cleanupSettings.downloadSelected()
+                }
+            }
+
+            ProgressBar {
+                Layout.fillWidth: true
+                visible: (pane.cleanupSettings?.downloading ?? false) || (pane.cleanupSettings?.registering ?? false)
+                indeterminate: (pane.cleanupSettings?.downloadProgress ?? -1) < 0 ||
+                               (pane.cleanupSettings?.registering ?? false)
+                value: Math.max(0, pane.cleanupSettings?.downloadProgress ?? 0)
+                Accessible.name: pane.cleanupSettings?.status ?? ""
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: pane.cleanupSettings?.error ?? ""
+                wrapMode: Text.Wrap
+            }
         }
 
         Label {

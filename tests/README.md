@@ -37,3 +37,17 @@ The Linux Vulkan build passed the same inference and coexistence checks. The emb
 ### Local library verification
 
 The Linux CPU build ran the full CTest catalog and the QML lint target. Native Linux file selection was exercised through the GTK XDG portal in a virtual desktop. The KDE Flatpak 6.10 SDK built the inference probe, which ran in an installed test sandbox without host filesystem access. The same read-only grants worked on two launches. Three individually exported shards were memory-mapped and used for inference, and importing an overlapping directory grant reused the existing model ID.
+
+
+## Transcript verification
+
+Build `transcript_test` in Qt Creator with `BUILD_TESTING=ON`. Its deterministic cases cover quiet short utterances, long silence, pause and append, segment joins, restart and torn-sample recovery, explicit private WAV export, archival, deletion, a writer failure and cancelled export. The 24-hour case uses sparse PCM segments to exercise recovery and 64-bit seeks without allocating 24 hours of working PCM. The forced-cut case checks midpoint ownership with synthetic endpoints. It does not measure Whisper word recognition.
+
+For hardware and model verification, use a disposable profile.
+
+- Record from a real microphone for an extended session with quiet phrases, long silence and a device disconnect. Check the indicator from another route, return to Transcript, then manually restart capture. Check Pause, Resume, Stop, seek, playback and append. Repeat with Skip silence disabled. Try microphone capture from Chat and Translate while Transcript is listening, then verify both dictation paths independently.
+- Record an identifiable phrase across a forced cut and a longer pause. Transcribe with the installed Voice model and compare words directly around both cuts for omissions and duplicates. Cancel partway through and retry. Append more audio, change the language or model, and verify continuation, full rerun and preservation of edits.
+- Record to a small disposable filesystem until it fills. Verify the error and the ability to play or export committed audio. For a sustained throughput check, use a 24-hour PCM source and monitor the process working set and recording index.
+- Check that a Memory Only session creates no profile audio or text files and that temporary PCM disappears after normal exit and recovery from abnormal exit. Export the private audio explicitly. Archive a saved copy with incomplete transcription and check the warning and space estimate, then verify that exports survive archive and delete.
+- In Settings → Voice, select None, an installed private text model, and each cleanup preset. Check that Format requires an available selection. Verify download progress and cancellation, checksum failure, embedded registration, and the saved selection after restart. Disable the selected provider and confirm that Format becomes unavailable.
+- Format with a configured private model using speech containing instructions, similar technical terms, repeated words, decimal numbers and negations. Simulate a truncated or failed reply and verify the affected block uses original text. Interrupt formatting and retry to verify completed blocks resume without changing the original.
