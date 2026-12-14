@@ -252,6 +252,25 @@ Inference should be asynchronous and streaming-oriented. Typed events accommodat
 
 Design for both request/response inference and eventual bidirectional sessions, without implementing unused interfaces or a real-time session protocol in phase 1. The representation must support both input and output of audio, images and video, even where an adapter only implements a subset.
 
+### Model Hub
+
+The Model Hub owns repository discovery, managed downloads and the installed
+package inventory. The inference catalog still describes runnable models in
+configured providers. A published variant has a source, revision and complete
+file set. Its installed package ID is independent of the provider's model ID.
+
+The embedded llama.cpp adapter exposes compatible imported and installed GGUF
+packages within the existing local provider. A package can also contain image,
+video or audio model components for another runtime. Each runtime supplies its
+own compatibility and memory estimates from stable machine budgets and workload
+settings. Loading another model leaves the Hub's fit results unchanged.
+
+The first stages establish the shared inventory, a Hugging Face adapter,
+managed downloads, runtime fit estimates and the desktop Hub. Existing
+specialist downloads remain available from Settings. Implementation starts
+with the [package inventory](../specs/model-hub-1.ai). See the [stage index](../agents.md#architecture)
+for the remaining stages.
+
 ## 5. Private speech and media
 
 ```mermaid

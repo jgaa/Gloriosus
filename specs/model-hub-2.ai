@@ -1,0 +1,41 @@
+# Model Hub 2 — repository discovery
+Depends on stage 1. Read agents.md, the model acquisition section of
+architecture.ai, modelsearch.h, modelpackage.h and imodelrepository.h.
+
+- Implement one Hugging Face IModelRepository and backend dispatch by repository
+  ID. Keep Hugging Face fields, paging, revision URLs and API behavior in the
+  adapter. Exercise dispatch with a second fake adapter; no second live source.
+  Search one selected source at a time. Make repository capability flags drive
+  available sort and filter choices. Keep repository credentials scoped to the
+  repository and independent of provider credentials.
+- Permit model search by name, operation, modality, capability, dense/MoE,
+  uncensored, abliterated and minimum downloads. Reuse typed modality and
+  feature values. For capability matching, require operation and modalities
+  to describe a single valid operation/combination. Keep unknown claims
+  distinct from negative claims. Require matches supported claims; Exclude
+  removes supported claims and can leave unknowns visibly marked.
+- Keep uncensored and abliterated independent. Label naming heuristics and
+  publisher claims, preserve provenance and prefer structured metadata.
+  Keep typed capabilities tentative. Do not copy catalog claims into the
+  effective deployment profile or enable chat tool calling from them.
+- Use source-side filtering/sorting where available. Retrieve bounded extra
+  pages after local filtering. Use query-scoped opaque cursors, propagate
+  cancellation, and validate repository continuations. Track partial coverage
+  when a request budget limits results or sorting uses only retrieved records.
+  Preserve repository release, creation and modification as separate dates.
+  Expose relevance, release, creation, updated, trending, downloads and likes
+  when available with their correct semantics. Preserve the download time
+  window. Missing values stay missing and fail a minimum-count filter.
+- Expand a listing into revision-pinned packages on demand. Support GGUF
+  singles, numbered shards and unambiguous projector associations. Enumerate
+  shards in index order and require a complete set. Never infer a runnable
+  package from arbitrary auxiliary files. Expose bounded metadata for other
+  formats when reliable. ModelPackageLayout supports multi-component image,
+  video and audio packages without requiring a runtime in the Hub.
+- Repository requests begin on explicit discovery actions. Use asynchronous
+  bounded transport, page/metadata limits and sanitized errors. Keep machine
+  specifications local. No weight downloads or inference during discovery.
+
+Acceptance: Use fixtures for feature claims, missing metrics, server and local
+filters across pages, unauthenticated/gated results, different source features,
+shard gaps, duplicate projectors, changed revisions and cancellation.

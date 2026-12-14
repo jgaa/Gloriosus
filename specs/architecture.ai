@@ -102,7 +102,15 @@ MUST support llama-server router mode; distinguish available/loaded models when 
 MUST isolate llama-specific extensions from generic protocol handling.
 MUST leave external server scheduling to llama-server. The built-in provider manages independent residency groups and delegate per-model slot scheduling to upstream.
 MUST pin embedded models per inference invocation. Release before tools or helpers. Discover GGUF metadata without inference.
-DEFER other providers, automatic node scheduling, model repository browsing/downloads.
+DEFER automatic node scheduling and additional inference runtimes.
+
+[model_acquisition]
+MUST keep the Model Hub independent of inference runtimes and provider configuration. Use IModelHub for discovery, the package inventory and downloads. Use IModelRepository for repository adapters.
+MUST distinguish source entry, immutable revision/variant, installed package ID and provider-scoped ModelId. Keep the existing embedded provider and bind compatible imported or downloaded GGUF packages through ILocalModelService.
+MUST support ordered multi-component packages and runtime-defined compatibility for language, image, video and audio workloads. Hugging Face and llama.cpp are the first source and fit adapter respectively.
+MUST let a runtime adapter estimate RAM, VRAM and optional hybrid placement with stable machine budgets and explicit workload settings. Exclude current residency and memory usage. MoE placement can move weights between RAM and VRAM. All weights count.
+MUST keep specialist downloads available in Settings. Explicit acquisition publishes a verified package before provider binding. Never expose backend paths or transfer credentials to the frontend.
+MUST implement in stages using model-hub-1.ai through model-hub-5.ai. Load only the requested stage.
 
 [execution_registry]
 MUST backend-local, in-memory registry own execution lifecycle and authorization. Only trusted backend components register and retire executions.

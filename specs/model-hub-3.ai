@@ -1,0 +1,35 @@
+# Model Hub 3 — managed downloads
+Depends on stages 1 and 2. Read agents.md, Model Hub headers, package inventory
+implementation, and src/audio/model_download.* plus its Voice settings callers.
+
+- Implement backend-owned durable jobs. The UI supplies a package ID. Resolve
+  the exact immutable manifest and validate its ordered components before
+  transfer. Publish snapshots and typed invalidations through the existing
+  event source. Job lifetime is independent of the page. Recover interrupted
+  jobs on restart. Support pause, resume, cancel and retry via resume.
+- Reuse the transfer, verification and pinned-artifact behavior in ModelDownload
+  where practical. Route both pinned Voice settings consumers through the shared
+  download backend while retaining their existing selections, explicit actions,
+  checksum/size requirements and files. Adopt already verified specialist files
+  in place. A successful Whisper install feeds Whisper's existing resolver.
+  A cleanup GGUF feeds the embedded binding when supported.
+- Stage downloads under the profile store, checking free space and enforcing
+  safe member paths and destinations, including at install. Reject duplicate
+  destinations and escaping paths. Support multiple required components and
+  retain partial files only when safe to resume. Validate range response and
+  immutable file identity before appending. Restart that file if ranges are
+  ignored or identity changes. Coalesce identical in-flight package jobs.
+- Keep transfer instructions transient. Re-resolve the pinned package after
+  restart. Authorize redirects under repository transport policy and keep
+  credentials on their authorized origin. Verify expected sizes and all
+  available hashes before publication. Surface missing upstream checksums
+  without claiming hash verification. Pinned built-ins require both.
+- Make the complete package visible only after all components verify. Publish
+  it through the inventory, then offer it to compatible runtimes. Handle
+  interruption between filesystem promotion and the DB update through startup
+  reconciliation. One runtime's binding error does not invalidate a verified
+  package. Keep networking independent of the optional embedded runtime.
+
+Acceptance: Using local fixtures, verify interrupted download + restart, ignored
+Range, changed metadata at resume, checksum failure, cancellation, concurrent
+requests, multi-file atomic visibility and current Voice settings flows.
