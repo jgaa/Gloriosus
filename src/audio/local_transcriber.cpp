@@ -50,7 +50,7 @@ struct ProgressReporter {
 using WhisperContext = std::unique_ptr<whisper_context, decltype(&whisper_free)>;
 
 std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact &weights,
-    bool verify_on_use, ProgressReporter &reporter)
+    const TranscriptionOptions &options, ProgressReporter &reporter)
 {
     const auto stop = reporter.stop;
     if (stop.stop_requested())
@@ -72,8 +72,8 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
         return {WhisperContext(nullptr, whisper_free), damaged()};
     }
     LFLOG_DEBUG << "Loading installed Whisper model " << weights.filename.toStdString()
-                << ", checksum on use " << verify_on_use;
-    if (verify_on_use && !verifyModelArtifact(file, weights, stop,
+                << ", checksum on use " << options.verify_model_on_use << ", GPU enabled " << options.use_gpu;
+    if (options.verify_model_on_use && !verifyModelArtifact(file, weights, stop,
             [&reporter](int percent) { reporter.update(Stage::VerifyingModel, percent); })) {
         if (stop.stop_requested())
             return {WhisperContext(nullptr, whisper_free), QString{}};
@@ -103,7 +103,7 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
         [](void *) {}
     };
     auto config = whisper_context_default_params();
-    config.use_gpu = false;
+    config.use_gpu = options.use_gpu;
     QElapsedTimer load_time;
     load_time.start();
     WhisperContext context(
@@ -188,7 +188,7 @@ TranscriptionResult recognize(const QString &path, const ModelArtifact &weights,
     if (samples.size() > max_dictation_samples)
         return {{}, QObject::tr("The recording exceeds the transcription limit.")};
     ProgressReporter reporter{progress, stop, {}};
-    auto [context, error] = load(path, weights, options.verify_model_on_use, reporter);
+    auto [context, error] = load(path, weights, options, reporter);
     if (!context)
         return {{}, std::move(error)};
     return decode(context.get(), samples, options, reporter);
@@ -291,7 +291,7 @@ QCoro::Task<QString> LocalTranscriber::transcribeLong(WhisperModel model, LongTr
     auto task = QtConcurrent::run(&worker_, [path = std::move(path), weights = std::move(weights),
         recording = std::move(recording), options = std::move(options), stop, progress = std::move(progress)] {
         ProgressReporter loading{progress, stop, {}};
-        auto [context, error] = load(path, weights, options.verify_model_on_use, loading);
+        auto [context, error] = load(path, weights, options, loading);
         if (!context)
             return error;
         for (auto offset = recording.completed; offset < recording.total && !stop.stop_requested();) {
@@ -411,7 +411,7 @@ struct TranscriptPreview::State {
                 return true;
             if (!context) {
                 setStatus(QObject::tr("Loading local preview model…"));
-                auto [loaded, error] = load(path, weights, options.verify_model_on_use, reporter);
+                auto [loaded, error] = load(path, weights, options, reporter);
                 if (!loaded) {
                     if (!stop.stop_requested())
                         setStatus(std::move(error));

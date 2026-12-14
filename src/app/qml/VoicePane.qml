@@ -84,6 +84,14 @@ Item {
         }
 
         CheckBox {
+            objectName: "voiceEnableGpu"
+            text: qsTr("Enable GPU")
+            enabled: pane.voice.enabled
+            checked: pane.voice.gpuEnabled
+            onToggled: pane.voice.gpuEnabled = checked
+        }
+
+        CheckBox {
             objectName: "voiceVerifyModelOnUse"
             text: qsTr("Verify Whisper model before each transcription")
             enabled: pane.voice.enabled

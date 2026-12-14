@@ -311,11 +311,21 @@ QCoro::Task<void> check_profile_options()
     auto *voice_enabled = pane->findChild<QObject *>("voiceEnabled");
     auto *voice_device = pane->findChild<QObject *>("voiceDevice");
     auto *voice_download = pane->findChild<QObject *>("whisperDownload");
-    expect(voice_enabled && voice_device && voice_download, "Voice settings did not create its controls.");
+    auto *voice_gpu = pane->findChild<QObject *>("voiceEnableGpu");
+    expect(voice_enabled && voice_device && voice_download && voice_gpu, "Voice settings did not create its controls.");
     co_await until([&] { return voice_device->property("currentIndex").toInt() >= 0; });
     expect(voice_enabled->property("checked").toBool()
             && voice_device->property("currentText").toString() == "System default" && !voice.downloading(),
         "Voice settings did not default on with the system device and a manual model download.");
+    expect(voice_gpu->property("checked").toBool() && voice.transcriptionOptions({}).use_gpu,
+        "Voice GPU acceleration did not default on.");
+    voice_gpu->setProperty("checked", false);
+    QMetaObject::invokeMethod(voice_gpu, "toggled");
+    voice_settings.sync();
+    settings.sync();
+    expect(settings.contains("voice/gpuEnabled") && !settings.value("voice/gpuEnabled").toBool()
+            && !voice.transcriptionOptions({}).use_gpu,
+        "Turning off Voice GPU acceleration did not save and apply the preference.");
     voice_enabled->setProperty("checked", false);
     QMetaObject::invokeMethod(voice_enabled, "toggled");
     expect(!voice.enabled() && !voice_download->property("enabled").toBool(),

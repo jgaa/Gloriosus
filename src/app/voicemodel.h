@@ -16,6 +16,7 @@ class VoiceModel final : public QObject {
     Q_PROPERTY(QVariantList models READ models CONSTANT)
     Q_PROPERTY(int selectedModel READ selectedModel WRITE setSelectedModel NOTIFY preferencesChanged)
     Q_PROPERTY(bool modelInstalled READ modelInstalled NOTIFY downloadChanged)
+    Q_PROPERTY(bool gpuEnabled READ gpuEnabled WRITE setGpuEnabled NOTIFY preferencesChanged)
     Q_PROPERTY(bool verifyModelOnUse READ verifyModelOnUse WRITE setVerifyModelOnUse NOTIFY preferencesChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY downloadChanged)
     Q_PROPERTY(double downloadProgress READ downloadProgress NOTIFY downloadChanged)
@@ -54,6 +55,8 @@ public:
     int selectedModel() const;
     void setSelectedModel(int index);
     bool modelInstalled() const;
+    bool gpuEnabled() const;
+    void setGpuEnabled(bool value);
     bool verifyModelOnUse() const;
     void setVerifyModelOnUse(bool value);
     bool downloading() const { return download_.active(); }

@@ -583,7 +583,8 @@ QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate, 
     if (!paused_) {
         const auto model = WhisperModel(voice_.selectedModel());
         const auto options = voice_.transcriptionOptions(std::move(language));
-        const auto key = settingsKey(model, options) + (options.verify_model_on_use ? u'1' : u'0');
+        const auto key = settingsKey(model, options)
+            + (options.verify_model_on_use ? u'1' : u'0') + (options.use_gpu ? u'1' : u'0');
         const bool available = preview && voice_.enabled() && voice_.modelInstalled();
         if (!available || !preview_ || !preview_->running() || preview_key_ != key) {
             retirePreview(true);

@@ -101,6 +101,16 @@ bool VoiceModel::modelInstalled() const
     return file.isFile() && file.size() == weights.size;
 }
 
+bool VoiceModel::gpuEnabled() const
+{
+    return settings_.value("voice/gpuEnabled", true).toBool();
+}
+
+void VoiceModel::setGpuEnabled(bool value)
+{
+    setPreference("gpuEnabled", value);
+}
+
 bool VoiceModel::verifyModelOnUse() const
 {
     return settings_.value("voice/verifyModelOnUse", false).toBool();
@@ -299,6 +309,7 @@ TranscriptionOptions VoiceModel::transcriptionOptions(QString language) const
 {
     TranscriptionOptions options;
     options.verify_model_on_use = verifyModelOnUse();
+    options.use_gpu = gpuEnabled();
     if (languageCodes().contains(language))
         options.language = std::move(language);
     for (const auto &line : knownPhrases().split(u'\n')) {
