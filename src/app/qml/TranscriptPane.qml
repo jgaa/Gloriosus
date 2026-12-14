@@ -28,6 +28,26 @@ Pane {
     readonly property bool dirty: editor.text !== savedText
     property var afterDiscard: null
 
+    component TranscriptAction: ToolButton {
+        id: action
+
+        implicitWidth: Math.max(implicitContentWidth + leftPadding + rightPadding, 28 * pane.uiScale)
+        implicitHeight: Math.max(implicitContentHeight + topPadding + bottomPadding, 28 * pane.uiScale)
+        display: AbstractButton.IconOnly
+        flat: true
+        hoverEnabled: true
+        icon.width: 17 * pane.uiScale
+        icon.height: 17 * pane.uiScale
+        icon.color: palette.buttonText
+        Accessible.name: text
+
+        RoundedToolTip {
+            uiScale: pane.uiScale
+            visible: action.hovered || action.visualFocus
+            text: action.text
+        }
+    }
+
     function duration(value: real): string {
         const seconds = Math.max(0, Math.floor(value))
         const pad = number => String(number).padStart(2, "0")
@@ -773,60 +793,70 @@ Pane {
 
                 Flow {
                     Layout.fillWidth: true
-                    spacing: 6 * pane.uiScale
-                    Button {
+                    spacing: 3 * pane.uiScale
+                    TranscriptAction {
                         text: qsTr("Save edits")
+                        icon.source: "icons/check.svg"
                         visible: editor.visible
                         enabled: pane.idle && pane.dirty
                         onClicked: pane.transcript.saveEdit(editor.text)
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Copy")
+                        icon.source: "icons/copy.svg"
                         visible: editor.visible
                         enabled: editor.text.length > 0
                         onClicked: pane.transcript.copy(editor.text)
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Send to workflow…")
+                        icon.source: "icons/send.svg"
                         visible: editor.visible
                         enabled: pane.idle && editor.text.length > 0
                         onClicked: handoff.prepare()
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Format…")
+                        icon.source: "icons/skills.svg"
                         visible: editor.visible
                         enabled: pane.idle && !pane.dirty && (pane.transcript?.canCleanup ?? false)
                         onClicked: cleanupDialog.open()
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Configure formatting")
+                        icon.source: "icons/gear.svg"
                         visible: editor.visible && !pane.transcript.canCleanup && !pane.transcript.archived
                         onClicked: pane.openCleanupRequested()
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Export text…")
+                        icon.source: "icons/export-text.svg"
                         visible: editor.visible
                         enabled: pane.idle && !pane.dirty
                         onClicked: { output.format = 1; output.open() }
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Export Markdown…")
+                        icon.source: "icons/export-markdown.svg"
                         visible: editor.visible
                         enabled: pane.idle && !pane.dirty
                         onClicked: { output.format = 2; output.open() }
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Export WAV…")
+                        icon.source: "icons/export-audio.svg"
                         enabled: pane.idle && pane.hasAudio
                         onClicked: { output.format = 0; output.open() }
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Archive audio…")
+                        icon.source: "icons/archive.svg"
                         enabled: pane.idle && pane.hasAudio && !pane.dirty
                         onClicked: archiveDialog.open()
                     }
-                    Button {
+                    TranscriptAction {
                         text: qsTr("Delete session…")
+                        icon.source: "icons/trash.svg"
                         enabled: pane.idle
                         onClicked: pane.leaveEdit(() => deleteDialog.open())
                     }

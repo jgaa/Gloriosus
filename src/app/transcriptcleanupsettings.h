@@ -30,6 +30,7 @@ class TranscriptCleanupSettings final : public QObject {
     Q_PROPERTY(QVariantList models READ models NOTIFY changed)
     Q_PROPERTY(QString selected READ selected WRITE setSelected NOTIFY changed)
     Q_PROPERTY(bool presetSelected READ presetSelected NOTIFY changed)
+    Q_PROPERTY(bool ready READ ready NOTIFY changed)
     Q_PROPERTY(bool downloadAvailable READ downloadAvailable NOTIFY changed)
     Q_PROPERTY(bool downloading READ downloading NOTIFY changed)
     Q_PROPERTY(bool registering READ registering NOTIFY changed)
@@ -46,6 +47,7 @@ public:
     QString selected() const;
     void setSelected(const QString &key);
     bool presetSelected() const;
+    bool ready() const { return selection().has_value(); }
     bool downloadAvailable() const;
     bool downloading() const { return download_.active(); }
     bool registering() const { return registering_; }

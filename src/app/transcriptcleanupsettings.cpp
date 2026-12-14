@@ -91,6 +91,9 @@ TranscriptCleanupSettings::TranscriptCleanupSettings(TranscriptCleanup &service,
         emit changed();
     });
     connect(&download_, &ModelDownload::finished, this, &TranscriptCleanupSettings::downloadFinished);
+    const auto key = selected();
+    LFLOG_DEBUG << "Loaded Transcript cleanup preference, selected " << !key.isEmpty()
+                << ", preset " << bool(preset(key)) << ", settings status " << int(settings_.status());
     refreshModels();
 }
 
@@ -143,8 +146,13 @@ QCoro::Task<void> TranscriptCleanupSettings::refresh()
             watch.removeIf([&](const auto &path) { return watching.contains(path); });
             if (!watch.isEmpty())
                 file_watcher_.addPaths(watch);
+            const auto key = selected();
+            const bool managed = preset(key) != nullptr;
             LFLOG_TRACE << "Loaded Transcript cleanup choices, private models " << catalog_.models.size()
-                        << ", local downloads " << installed_.size();
+                        << ", local downloads " << installed_.size() << ", selection ready " << ready()
+                        << ", selected preset installed " << (managed && installed_.contains(key))
+                        << ", selected preset registered "
+                        << (managed && !settings_.value(registrationKey(key)).toString().isEmpty());
         } catch (const std::exception &) {
             catalog_ = {};
             LFLOG_WARN << "Could not read the Transcript cleanup model catalog";
@@ -209,7 +217,7 @@ QString TranscriptCleanupSettings::status() const
         return progress_ < 0 ? tr("Verifying cleanup model…") : tr("Downloading cleanup model…");
     if (registering_)
         return tr("Registering cleanup model…");
-    if (selection())
+    if (ready())
         return tr("Ready to format transcripts");
     if (const auto *value = preset(key)) {
         if (!catalog_.embedded_provider)

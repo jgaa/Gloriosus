@@ -96,6 +96,11 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/server.svg
         qml/icons/cloud.svg
         qml/icons/skills.svg
+        qml/icons/export-text.svg
+        qml/icons/export-markdown.svg
+        qml/icons/export-audio.svg
+        qml/icons/archive.svg
+        qml/icons/trash.svg
 )
 target_link_libraries(gloriosus-ui
     PUBLIC gloriosus-ui-models gloriosus-audio

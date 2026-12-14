@@ -107,7 +107,7 @@ Item {
                 model: pane.cleanupSettings?.models ?? []
                 textRole: "name"
                 valueRole: "key"
-                currentIndex: indexOfValue(pane.cleanupSettings?.selected ?? "")
+                currentValue: pane.cleanupSettings?.selected ?? ""
                 enabled: !(pane.cleanupSettings?.downloading ?? false) && !(pane.cleanupSettings?.registering ?? false)
                 onActivated: pane.cleanupSettings.selected = String(currentValue)
                 onVisibleChanged: if (visible) pane.cleanupSettings?.refreshModels()
@@ -125,7 +125,8 @@ Item {
                 visible: pane.cleanupSettings?.presetSelected ?? false
                 enabled: (pane.cleanupSettings?.downloadAvailable ?? false) ||
                          (pane.cleanupSettings?.downloading ?? false)
-                text: pane.cleanupSettings?.downloading ? qsTr("Cancel download") : qsTr("Download")
+                text: pane.cleanupSettings?.downloading ? qsTr("Cancel download")
+                    : (pane.cleanupSettings?.ready ? qsTr("Re-download") : qsTr("Download"))
                 onClicked: {
                     if (pane.cleanupSettings.downloading)
                         pane.cleanupSettings.cancelDownload()
