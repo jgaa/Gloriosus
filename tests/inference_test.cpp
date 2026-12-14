@@ -15,6 +15,9 @@
 #include <QCoroTimer>
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
+#include <QDir>
+#include <QProcess>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QScopeGuard>
@@ -109,6 +112,8 @@ public:
         }
         if (on_event)
             on_event(event);
+        if (wait_for_consumer)
+            co_await wait_for_consumer();
         expect(!cancellation.stop_requested(), "Consumer was called after cancellation.");
         seen.push_back(std::move(event));
         busy = false;
@@ -118,6 +123,7 @@ public:
     bool busy = false;
     std::vector<InferenceEvent> seen;
     std::function<void(const InferenceEvent &)> on_event;
+    std::function<QCoro::Task<void>()> wait_for_consumer;
 };
 
 InferenceId next_id() { return {QUuid::createUuid()}; }
@@ -294,44 +300,157 @@ QCoro::Task<void> check_translation(QString path)
         "Cancelled translation reached the provider or lacked a terminal log.");
 }
 
-QCoro::Task<void> check_embedded(QString path, QString model_file)
+QCoro::Task<void> check_embedded(QString path, QString model_file, QString splitter, QStringList document_parts = {})
 {
     expect(co_await storage::initialize_database(path), "Cannot initialize embedded provider database.");
     IEventSource source;
     auto models = make_model_service(path, source);
     const auto types = co_await models->providerTypes();
-    expect(std::ranges::any_of(types, [](const auto &type) {
-        return type.key == QLatin1String(embedded_llama_type) && type.name == QStringLiteral("Embedded llama");
-    }), "Embedded llama is missing from Add provider.");
-    ProviderConfig draft;
-    draft.name = QStringLiteral("Private embedded fixture");
-    draft.type = QString::fromLatin1(embedded_llama_type);
-    draft.deployment = ProviderConfig::Deployment::LocalLibrary;
-    draft.options.insert("model_file", model_file);
-    const auto provider = co_await models->addProvider(draft, {});
+    expect(std::ranges::none_of(types, [](const auto &type) {
+        return type.key == QLatin1String(embedded_llama_type);
+    }), "Embedded llama appeared in Add provider.");
     const auto settings = co_await models->providers();
-    expect(settings.size() == 1 && settings.front().id == provider && settings.front().endpoint.isEmpty() &&
-               private_inference_provider(settings.front().deployment), "The embedded provider did not save as private and local.");
-    const auto catalog = co_await models->models();
-    expect(catalog.size() == 1 && catalog.front().id.provider == provider, "The GGUF model was not added to the catalog.");
+    expect(settings.size() == 1 && settings.front().endpoint.isEmpty() &&
+        private_inference_provider(settings.front().deployment), "The embedded provider was not provisioned.");
+    const auto provider = settings.front().id;
+    expect((co_await models->models()).empty(), "An empty embedded provider advertised a model.");
+
+    const QTemporaryDir directory;
+    const auto second_file = directory.filePath(QStringLiteral("second.gguf"));
+    const auto third_file = directory.filePath(QStringLiteral("third.gguf"));
+    expect(directory.isValid() && QFile::copy(model_file, second_file) && QFile::copy(model_file, third_file),
+        "Could not create independent inference fixtures.");
+    LocalModelConfig first;
+    if (!document_parts.isEmpty()) {
+        first.files = document_parts;
+    } else if (splitter.isEmpty()) {
+        first.files.append(model_file);
+    } else {
+        const QDir root(directory.path());
+        QProcess split;
+        split.start(splitter, {QStringLiteral("--split-max-tensors"), QStringLiteral("16"),
+            model_file, root.filePath(QStringLiteral("weights"))});
+        expect(split.waitForFinished(10000) && split.exitCode() == 0, "Could not split the real model fixture.");
+        const auto parts = root.entryList({QStringLiteral("weights-*.gguf")}, QDir::Files, QDir::Name);
+        expect(parts.size() > 1, "The fixture did not produce multiple GGUF parts.");
+        for (const auto &part : parts) {
+            const auto export_dir = QStringLiteral("document-%1").arg(first.files.size());
+            expect(root.mkdir(export_dir), "Could not create separate document export roots.");
+            const auto exported = root.filePath(export_dir + u'/' + part);
+            expect(QFile::rename(root.filePath(part), exported), "Could not relocate a split GGUF fixture.");
+            first.files.append(exported);
+        }
+    }
+    first.load_overrides.insert("gpu_layers", 0);
+    const auto first_id = co_await models->registerLocalModel(provider, first);
+    LocalModelConfig second;
+    second.files.append(second_file);
+    const auto second_id = co_await models->registerLocalModel(provider, second);
+    LocalModelConfig third;
+    third.files.append(third_file);
+    const auto third_id = co_await models->registerLocalModel(provider, third);
+    expect((co_await models->models()).size() == 3 && first_id != second_id, "Expected three models under one provider.");
+    if (const auto document_directory = qEnvironmentVariable("GLORIOSUS_TEST_DOCUMENT_DIRECTORY");
+        !document_parts.isEmpty() && !document_directory.isEmpty()) {
+        QStringList directories{document_directory};
+        co_await models->importLocalModels(provider, directories, true);
+        expect((co_await models->models()).size() == 3,
+            "An overlapping directory export duplicated separately granted shards.");
+    }
+
+    ResidencyGroup helpers{{QUuid::createUuid()}, provider, QStringLiteral("Context management")};
+    co_await models->configureLocalGroup(helpers);
+    co_await models->configureLocalModel(second_id, helpers.id, {});
+
     inference::Accounting accounting(path);
     execution::Registry registry;
     auto service = inference::make_service(path, registry, accounting, {}, {}, models.get());
     execution::Policy policy;
-    policy.models = {catalog.front().id};
+    policy.models = {first_id, second_id, third_id};
     policy.storage = StoragePolicy::MemoryOnly;
-    policy.budget.attempts = 2;
-    policy.budget.output_tokens = 64;
-    const auto execution = registry.registerExecution(policy);
-    for (const bool streaming : {true, false}) {
-        auto request = make_request(catalog.front().id, streaming);
+    policy.budget.attempts = 1;
+    policy.budget.output_tokens = 32;
+    const auto invoke = [&](ModelId id, bool streaming, Sink *controlled = nullptr) -> QCoro::Task<void> {
+        const auto execution = registry.registerExecution(policy);
+        auto request = make_request(id, streaming);
         request.options.max_output_tokens = 16;
         request.messages.back().content = {TextContent{QStringLiteral("Tell me a story about a dragon.")}};
         Sink sink;
-        const auto result = co_await service->infer(next_id(), request, sink, ExecutionContext{execution, {}, {}});
+        const auto result = co_await service->infer(next_id(), request, controlled ? *controlled : sink,
+            ExecutionContext{execution, {}, {}});
         expect(!result.content.empty() && result.statistics.usage.outputTokens > 0,
                "The embedded private model returned no normalized inference output.");
+        if (!controlled)
+            expect(models->localModelState(id) == u"ready", "The requested model was not retained.");
+    };
+    auto cold_first = models->setLocalModelLoaded(first_id, true);
+    auto cold_second = models->setLocalModelLoaded(first_id, true);
+    co_await cold_first;
+    co_await cold_second;
+    expect(models->localModelState(first_id) == u"ready", "Concurrent cold acquisitions did not retain the model.");
+    co_await invoke(first_id, true);
+#ifdef Q_OS_LINUX
+    QFile mappings(QStringLiteral("/proc/self/maps"));
+    expect(mappings.open(QIODevice::ReadOnly), "Could not read the process memory maps.");
+    const auto process_maps = mappings.readAll();
+    const auto lines = process_maps.split('\n');
+    for (const auto &part : first.files) {
+        const QFileInfo file(part);
+        // Flatpak mounts the per-app document subtree under a different prefix.
+        // The FUSE mapping can carry Linux's " (deleted)" suffix while it is live.
+        const auto suffix = QFile::encodeName(u'/' + file.dir().dirName() + u'/' + file.fileName());
+        expect(std::ranges::any_of(lines, [&](const QByteArray &line) {
+            return line.endsWith(suffix) || line.endsWith(suffix + " (deleted)");
+        }), "A registered GGUF part was not memory-mapped.");
     }
+#endif
+    co_await invoke(first_id, false);
+    co_await invoke(second_id, false);
+    expect(models->localModelState(first_id) == u"ready", "Independent group evicted the first model.");
+    co_await invoke(third_id, true);
+    expect(models->localModelState(first_id) == u"unloaded" && models->localModelState(second_id) == u"ready",
+        "Swapping models evicted the wrong residency group.");
+    // Hold a streaming sink so the residency pin stays active while a conflicting
+    // request queues. A later hit on the active model must wait behind it.
+    using namespace std::chrono_literals;
+    bool holding = false;
+    bool release_stream = false;
+    Sink blocked;
+    blocked.wait_for_consumer = [&]() -> QCoro::Task<void> {
+        holding = true;
+        while (!release_stream)
+            co_await QCoro::sleepFor(5ms);
+    };
+    auto stream = invoke(third_id, true, &blocked);
+    for (int i = 0; i < 200 && !holding && !stream.isReady(); ++i)
+        co_await QCoro::sleepFor(5ms);
+    if (!holding) {
+        release_stream = true;
+        co_await stream;
+        throw std::runtime_error{"The fixture did not hold an active residency pin."};
+    }
+    const auto release_on_error = qScopeGuard([&] { release_stream = true; });
+    std::stop_source cancellation;
+    auto queued = models->setLocalModelLoaded(first_id, true, cancellation.get_token());
+    while (models->localModelState(first_id) != u"queued" && !queued.isReady())
+        co_await QCoro::sleepFor(5ms);
+    auto late_hit = models->setLocalModelLoaded(third_id, true);
+    co_await QCoro::sleepFor(30ms);
+    const bool waited = !late_hit.isReady();
+    cancellation.request_stop();
+    bool canceled = false;
+    try {
+        co_await queued;
+    } catch (const std::exception &) {
+        canceled = true;
+    }
+    co_await late_hit;
+    release_stream = true;
+    co_await stream;
+    expect(waited && canceled, "Conflicting residency admission did not observe FIFO ordering or cancellation.");
+
+    co_await models->setLocalModelLoaded(third_id, false);
+    expect(models->localModelState(third_id) == u"unloaded", "Manual unload left the model resident.");
 }
 
 QCoro::Task<void> check_inference(QString path)
@@ -1078,10 +1197,19 @@ int main(int argc, char **argv)
     const QTemporaryDir directory;
     try {
         expect(directory.isValid(), "Cannot create inference fixture directory.");
-        if (argc == 3 && QByteArrayView(argv[1]) == "--embedded") {
+        if ((argc == 3 || argc == 4) && QByteArrayView(argv[1]) == "--embedded") {
             if (QByteArrayView(argv[2]).isEmpty())
                 return 77;
-            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2])));
+            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2]),
+                argc == 4 ? QString::fromLocal8Bit(argv[3]) : QString{}));
+            return 0;
+        }
+        if (argc >= 4 && QByteArrayView(argv[1]) == "--embedded-documents") {
+            QStringList parts;
+            for (int i = 3; i < argc; ++i)
+                parts.append(QString::fromLocal8Bit(argv[i]));
+            QCoro::waitFor(check_embedded(directory.filePath("embedded.sqlite3"), QString::fromLocal8Bit(argv[2]),
+                {}, std::move(parts)));
             return 0;
         }
         QCoro::waitFor(check_translation(directory.filePath(QStringLiteral("translate.sqlite3"))));

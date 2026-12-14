@@ -15,7 +15,7 @@ The Qt desktop skeleton includes six panes for features currently in development
 
 Use CMake 3.24+, a C++20 compiler, Ninja, SQLite 3.37+ development files, and Qt 6.8+ with Qt Network, Qt Concurrent, Qt Multimedia, Qt Quick, Quick Controls (Fusion), Quick Layouts, the QtCore QML module, and the SVG image format plugin.
 
-For a native Linux build, install the [Vulkan build dependencies](#vulkan-on-linux) before running CMake. The Vulkan backend is enabled by default with Embedded llama.
+For a native Linux build, install the [Vulkan build dependencies](#vulkan-on-linux) before running CMake. The Vulkan backend is enabled by default with Embedded llama. Linux builds with Embedded llama also use Qt DBus. The Models page uses the desktop’s XDG File Chooser portal for local file and directory selection.
 
 ```sh
 git submodule update --init externals/logfault externals/qcoro externals/luau externals/whisper.cpp externals/ggml

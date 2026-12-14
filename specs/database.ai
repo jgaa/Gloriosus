@@ -23,6 +23,12 @@ MUST never persist execution-specific private data in configuration.
 SHOULD use simple provider/model tables and JSON columns for evolving typed configuration, not EAV or speculative normalization.
 MUST resolve active work before removal. Configuration deletion may cascade to dependent configuration only, never historical accounting.
 
+[embedded_library]
+MUST schema v18 preserve one built-in provider per supporting profile and store local model registrations, registered directory references and residency groups independently of remote discovery snapshots.
+MUST keep external and managed origins distinct. Persist the ordered granted file references, optional projector, availability and load options. A document portal host-path attribute may contribute to an alias comparison hash. Use the actual granted path for inspection and inference.
+MUST retain model registrations when their files or directory become inaccessible. Preserve user overrides and accounting when a model is located or rescanned. Persist exclusions so removing a directory-discovered model does not add it again on rescan.
+MUST migrate legacy provider-level file references. Preserve the primary provider and model ID and map additional legacy registrations to distinct model IDs. Remap their saved model references and associated accounting keys transactionally during this migration.
+
 [inference_statistics]
 MUST one terminal row per actual inference attempt (including a retry that may incur usage), with stable invocation UUID and parent execution UUID.
 MUST record all available reported statistics even after failure or cancellation; unavailable fields NULL, never invented zero.

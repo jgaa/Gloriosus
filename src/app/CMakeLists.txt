@@ -50,6 +50,7 @@ qt_add_qml_module(gloriosus-ui
         qml/ProviderFields.qml
         qml/ModelFields.qml
         qml/ModelDefaultsFields.qml
+        qml/LocalLoadFields.qml
     RESOURCES
         qml/icons/chevron-left.svg
         qml/icons/chevron-right.svg

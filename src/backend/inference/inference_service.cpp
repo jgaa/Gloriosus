@@ -592,7 +592,13 @@ private:
             if (target.provider.type == QLatin1String(embedded_llama_type)) {
                 if (!target.secret.isEmpty())
                     throw std::invalid_argument{"Embedded llama does not accept API credentials."};
-                EmbeddedLlamaProvider provider{std::move(target.provider), &dispatch};
+                auto *manager = local_residency_manager(models_);
+                if (!manager) {
+                    if (!local_manager_)
+                        local_manager_ = std::make_unique<local_llama::ResidencyManager>();
+                    manager = local_manager_.get();
+                }
+                EmbeddedLlamaProvider provider{std::move(target), database_path_, *manager, dispatch};
                 result = co_await provider.infer(std::move(request), sink, invocation);
             } else
 #endif
@@ -643,6 +649,9 @@ private:
     SessionLog session_log_;
     CatalogAuthorization catalog_;
     IModelService *models_;
+#ifdef GLORIOSUS_LOCAL_LLAMA
+    std::unique_ptr<local_llama::ResidencyManager> local_manager_;
+#endif
 };
 
 } // namespace

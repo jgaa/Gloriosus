@@ -7,7 +7,8 @@ MUST distinguish actual deployment capabilities, model conventions, provider tra
 MUST maintain per-field Unknown/Unsupported/Supported state, source and observation timestamp keyed by provider instance ID + exact native model ID.
 MUST reuse existing model profile and override mechanisms; explicit overrides are not overwritten by discovery and cannot bypass transport constraints or policy.
 MUST refresh available metadata at enumeration, selection and before use when missing/stale; retain cached values provisionally and invalidate on endpoint, model, template or relevant configuration changes.
-MUST inspect llama.cpp /models or /v1/models and /props?model=NAME&autoload=false for loaded models; verify identity, including model_alias. Never load/swap a model solely for discovery.
+MUST use passive GGUF inspection for the embedded library. Keep availability, runtime residency, metadata and user overrides independent.
+MUST inspect external llama.cpp /models or /v1/models and /props?model=NAME&autoload=false for loaded models; verify identity, including model_alias. Never load/swap a model solely for discovery.
 MUST automatically inspect after a model becomes loaded for normal use, even if it was unloaded during selection; retry on subsequent use if inspection failed. Coalesce concurrent refreshes; discard results for superseded configurations.
 MUST refresh before dispatch when a requested feature needs validation; if unknown and model is unloaded, allow ordinary text inference to load it, or use the normal provider loading path for an explicitly requested feature. Do not silently drop requested features.
 MUST interpret modalities as deployment support and chat_template_caps as template compatibility, not evidence of model reliability. Missing fields are Unknown, not false.

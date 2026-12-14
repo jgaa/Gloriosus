@@ -14,6 +14,10 @@
 #include <stdexcept>
 #include <type_traits>
 
+#ifdef GLORIOSUS_LOCAL_LLAMA
+#include "local_profile.h"
+#endif
+
 namespace gloriosus::catalog {
 namespace {
 
@@ -349,6 +353,22 @@ QJsonObject discovery_metadata(const QJsonObject &metadata)
     if (sha256.match(hash).hasMatch())
         result.insert("chat_template_sha256", hash);
 
+    if (metadata.value("source") == QStringLiteral("GGUF metadata")) {
+        result.insert("source", QStringLiteral("GGUF metadata"));
+        const auto architecture = metadata.value("architecture").toString();
+        static const QRegularExpression architecture_name{QStringLiteral(R"(\A[A-Za-z0-9._-]{1,64}\z)")};
+        if (architecture_name.match(architecture).hasMatch())
+            result.insert("architecture", architecture);
+        const auto quantization = metadata.value("gguf_file_type").toInt(-1);
+        if (quantization >= 0)
+            result.insert("gguf_file_type", quantization);
+        for (const auto *key : {"clip.has_vision_encoder", "clip.has_audio_encoder"}) {
+            const auto value = metadata.value(QLatin1String(key));
+            if (value.isBool())
+                result.insert(QLatin1String(key), value);
+        }
+    }
+
     const auto normalize_observation = [](const QJsonObject &value) {
         QJsonObject observed;
         const auto source = value.value("source").toString();
@@ -401,9 +421,11 @@ void validate(const ProviderConfig &config)
     if (config.type == QLatin1String(embedded_llama_type)) {
         require(config.deployment == ProviderConfig::Deployment::LocalLibrary && config.endpoint.isEmpty(),
                 "Embedded llama requires a local deployment without a server URL.");
-        const auto model = config.options.value("model_file").toString();
-        require(config.options.size() == 1 && valid_text(model, 4096) && QFileInfo(model).isAbsolute(),
-                "Select a local GGUF model file.");
+#ifdef GLORIOSUS_LOCAL_LLAMA
+        local_llama::resolve_load_options(config.options, {}, {});
+#else
+        require(config.options.isEmpty(), "This build does not support embedded model loading options.");
+#endif
         validate_defaults(config.defaults);
         return;
     }

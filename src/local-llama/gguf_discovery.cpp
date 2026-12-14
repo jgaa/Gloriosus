@@ -173,9 +173,13 @@ QStringList ordered_files(QStringList files, quint64 declared_count)
             .arg(index, 5, 10, QLatin1Char('0')).arg(match.captured(3), primary.suffix());
         expected.append(primary.dir().filePath(filename));
     }
-    if (files.size() != 1)
-        require(files == expected, "Registered GGUF model parts are missing or out of order.");
-    return expected;
+    if (files.size() == 1)
+        return expected;
+    require(files.size() == expected.size(), "Registered GGUF model parts are missing.");
+    for (qsizetype i = 0; i < files.size(); ++i)
+        require(QFileInfo(files[i]).fileName() == QFileInfo(expected[i]).fileName(),
+                "Registered GGUF model parts are out of order.");
+    return files;
 }
 
 GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context)
@@ -184,7 +188,9 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
     resolve_directory(model, context);
     const auto first = inspect_file(model.files.front(), context);
     const auto architecture = string_value(first.get(), "general.architecture");
-    require(!architecture.empty() && architecture.size() <= 64 && !projector(first.get()),
+    const auto type = string_value(first.get(), "general.type");
+    require(!architecture.empty() && architecture.size() <= 64 && !projector(first.get()) &&
+                type != "adapter" && type != "projector" && type != "imatrix",
             "The primary GGUF file does not describe a supported model.");
     const auto count = unsigned_value(first.get(), "split.count").value_or(1);
     model.files = ordered_files(std::move(model.files), count);
@@ -227,6 +233,11 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
         descriptor.name = QFileInfo(model.files.front()).completeBaseName().left(256);
     descriptor.metadata.insert("architecture", QString::fromUtf8(architecture));
     descriptor.metadata.insert("source", "GGUF metadata");
+    OperationDescriptor generation;
+    generation.operation = Operation::Generate;
+    generation.combinations.push_back({{Modality::Text}, {}, {Modality::Text}});
+    generation.features.push_back({OperationDescriptor::Feature::StreamingOutput, Support::Supported});
+    descriptor.operations.push_back(std::move(generation));
     if (const auto file_type = unsigned_value(first.get(), "general.file_type"); file_type && *file_type <= INT_MAX)
         descriptor.metadata.insert("gguf_file_type", static_cast<int>(*file_type));
     const auto context_key = architecture.toByteArray() + ".context_length";
@@ -248,6 +259,12 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
 }
 
 } // namespace
+
+bool is_projector_file(const QString &path, const ExecutionContext &context)
+{
+    initialize_logging();
+    return projector(inspect_file(path, context).get());
+}
 
 QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionContext context)
 {

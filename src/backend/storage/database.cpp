@@ -277,6 +277,88 @@ constexpr std::array migrations{
         ALTER TABLE provider_config_new RENAME TO provider_config;
     )sql",
 
+    R"sql(
+        CREATE TABLE local_residency_group (
+            id TEXT PRIMARY KEY NOT NULL,
+            provider_id TEXT NOT NULL REFERENCES provider_config(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            capacity INTEGER NOT NULL CHECK(capacity > 0),
+            idle_seconds INTEGER CHECK(idle_seconds > 0),
+            options TEXT NOT NULL DEFAULT '{"version":1,"data":{}}'
+        ) STRICT;
+        CREATE TABLE local_model_directory (
+            path TEXT PRIMARY KEY NOT NULL
+        ) STRICT;
+        CREATE TABLE excluded_local_model (
+            fingerprint TEXT PRIMARY KEY NOT NULL
+        ) STRICT;
+        CREATE TABLE local_model (
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            files TEXT NOT NULL,
+            projector TEXT,
+            origin INTEGER NOT NULL CHECK(origin BETWEEN 0 AND 2),
+            directory TEXT REFERENCES local_model_directory(path),
+            fingerprint TEXT NOT NULL DEFAULT '',
+            file_identity TEXT NOT NULL DEFAULT '',
+            available INTEGER NOT NULL DEFAULT 0 CHECK(available IN (0,1)),
+            residency_group TEXT NOT NULL REFERENCES local_residency_group(id),
+            options TEXT NOT NULL DEFAULT '{"version":1,"data":{}}',
+            PRIMARY KEY(provider_id, model_id),
+            FOREIGN KEY(provider_id, model_id) REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TEMP TABLE old_local AS
+            SELECT id AS old_id, first_value(id) OVER (ORDER BY id) AS provider_id,
+                row_number() OVER (ORDER BY id) AS position, enabled,
+                json_extract(options, '$.data.model_file') AS path
+            FROM provider_config WHERE type = 'local-llama';
+        INSERT INTO local_residency_group(id, provider_id, name, capacity)
+            SELECT provider_id, provider_id, 'Default', 1 FROM old_local WHERE position = 1;
+        INSERT OR IGNORE INTO model_config
+            SELECT old_id, 'model', enabled, 1, '{"version":1,"data":{}}', '{"version":1,"data":{"extensions":{}}}' FROM old_local WHERE length(path) > 0;
+        INSERT INTO model_config
+            SELECT o.provider_id, o.old_id, o.enabled AND m.enabled, 1, m.overrides,
+                json_patch(p.defaults, m.defaults)
+            FROM old_local o JOIN model_config m ON m.provider_id = o.old_id AND m.model_id = 'model'
+            JOIN provider_config p ON p.id = o.old_id
+            WHERE o.position > 1 AND length(o.path) > 0;
+        INSERT INTO model_discovery
+            SELECT o.provider_id, o.old_id, d.descriptor
+            FROM old_local o JOIN model_discovery d ON d.provider_id = o.old_id AND d.model_id = 'model'
+            WHERE o.position > 1 AND length(o.path) > 0;
+        INSERT INTO local_model(provider_id, model_id, files, origin, available, residency_group)
+            SELECT provider_id, CASE position WHEN 1 THEN 'model' ELSE old_id END,
+                json_array(path), 0, 1, provider_id FROM old_local WHERE length(path) > 0;
+        UPDATE model_config SET manual = 1,
+            enabled = enabled AND (SELECT enabled FROM old_local WHERE position = 1)
+            WHERE (provider_id, model_id) IN (SELECT provider_id, model_id FROM local_model WHERE model_id = 'model');
+        UPDATE provider_config SET enabled = (SELECT max(enabled) FROM old_local)
+            WHERE id IN (SELECT provider_id FROM old_local);
+        UPDATE inference_statistics SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = inference_statistics.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE assistants SET (provider_id, model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = assistants.provider_id)
+            WHERE model_id = 'model' AND provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (effort_provider, effort_model) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.effort_provider)
+            WHERE effort_model = 'model' AND effort_provider IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        UPDATE conversations SET (last_provider_id, last_model_id) =
+            (SELECT provider_id, old_id FROM old_local WHERE old_id = conversations.last_provider_id)
+            WHERE last_model_id = 'model' AND last_provider_id IN (SELECT old_id FROM old_local WHERE position > 1 AND length(path) > 0);
+        DELETE FROM model_discovery WHERE provider_id IN (SELECT old_id FROM old_local WHERE position > 1);
+        DELETE FROM model_config WHERE provider_id IN (SELECT old_id FROM old_local WHERE position > 1);
+        DELETE FROM provider_credential WHERE provider_id IN (SELECT old_id FROM old_local);
+        DELETE FROM provider_config WHERE id IN (SELECT old_id FROM old_local WHERE position > 1);
+        UPDATE provider_config SET options = json_remove(options, '$.data.model_file'), discovery_enabled = 1
+            WHERE type = 'local-llama';
+        DROP TABLE old_local;
+        CREATE UNIQUE INDEX builtin_local_provider ON provider_config(type) WHERE type = 'local-llama';
+    )sql",
+
 };
 constexpr int current_version = migrations.size();
 
@@ -443,6 +525,17 @@ bool migrate(const QString &path)
     }
     if (!ensure_default_assistant(raw))
         return false;
+#ifdef GLORIOSUS_LOCAL_LLAMA
+    if (!execute(raw, R"sql(
+        INSERT INTO provider_config(id, type, name, enabled, deployment, endpoint, discovery_enabled, options, defaults)
+        SELECT '81ea970b-a92a-44c6-8168-dabd24853eab', 'local-llama', 'Embedded llama',
+            1, 0, '', 1, '{"version":1,"data":{}}', '{"version":1,"data":{"extensions":{}}}'
+        WHERE NOT EXISTS (SELECT 1 FROM provider_config WHERE type = 'local-llama');
+        INSERT OR IGNORE INTO local_residency_group(id, provider_id, name, capacity)
+            SELECT id, id, 'Default', 1 FROM provider_config WHERE type = 'local-llama';
+    )sql", "provision built-in local provider"))
+        return false;
+#endif
     const auto foreign_keys = prepare(raw, "PRAGMA foreign_key_check", "verify migration foreign keys");
     if (!foreign_keys || !check("verify migration foreign keys", sqlite3_step(foreign_keys.get()), SQLITE_DONE) ||
         !execute(raw, "COMMIT", "commit migration transaction"))

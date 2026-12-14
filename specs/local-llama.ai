@@ -1,8 +1,9 @@
 # Local llama.cpp provider — implementation contract
 Read agents.md, architecture.ai, model-profiles.ai and model-capability-discovery.ai.
 Follow sse.ai when reusing the streaming decoder. Implement in the order below.
-Contracts in include/gloriosus: IModelProvider, localmodel.h, ILocalModelManager,
-ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
+Use IModelProvider and the localmodel.h value types. A residency lease pins a
+backend-resolved registration to one invocation. Keep IInferenceService the
+only gateway for chats and helpers.
 
 1. Prove the upstream boundary before building settings or UI
 - Pin and record a tested llama.cpp commit. Add a module-local CMake target under
@@ -37,11 +38,15 @@ ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
   Never silently switch to TCP, a remote provider or a handwritten token parser.
 
 2. Configuration and discovery
-- Register local-llama as ProviderConfig::Deployment::LocalLibrary. No endpoint or
-  credentials required. Support multiple instances with independent configuration.
-  Persist trusted profile settings with existing storage and migration conventions.
-- Create one default residency group per instance. Assign every model exactly one
-  group in its own provider. Stable ModelId survives renames and regrouping.
+- Provision one built-in local-llama provider per supporting application profile
+  with LocalLibrary deployment, a persistent provider ID and zero or more models.
+  Allow settings and enablement changes. Exclude it from Add Provider. Keep
+  independently configured external OpenAI-compatible and llama-server instances.
+- Persist the registry and directory references in SQLite. Migrate legacy
+  provider-level model files, retaining the primary identity and mapping other
+  legacy registrations to distinct model IDs. Discovery cannot remove registrations.
+- Create one default residency group with capacity one. Assign each model exactly
+  one residency group. Stable ModelId survives relocation and regrouping.
   Never reuse ModelDescriptor::group or ModelOverrides::group for residency.
   Task assignment chooses a model independently. Multiple roles may share it.
 - Validate positive capacity and optional positive idle timeout. Reject foreign
@@ -53,7 +58,14 @@ ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
   options including context, threads, GPU offload, flash attention and slots.
   Keep sampling and reasoning in existing per-request precedence. Never expose
   arbitrary argv, downloads, file access, server tools or network flags to models.
-- Register existing files/directories by reference. Removal never deletes files.
+- Register referenced files, directory discoveries and completed managed files
+  through one backend registration contract. Record origin, ordered file references,
+  optional projector, availability and load options. Removal detaches external
+  references without deleting files. Defer download and repository browsing.
+- Use native selection through a C++ adapter and XDG Desktop Portal on Flatpak.
+  Retain portal paths and persistent document grants. Pass the ordered shards to
+  the upstream loader explicitly when grants place them in different directories.
+  Validate actual load and mmap in addition to passive metadata inspection.
   Inspect bounded GGUF metadata and tensor descriptors off the event thread without
   loading weights, initializing GPU inference, acquiring leases or running probes.
   Combine ordered shards, detect missing parts and distinguish projectors. Reject
@@ -63,10 +75,11 @@ ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
   template and modality evidence when available. Keep paths and raw templates
   backend-local. Distinguish inferred, unknown and verified features. Refine on
   load for future snapshots. Never silently change an authorized invocation.
-  Keep failed/cancelled refreshes transactional. No inference during discovery.
+  Preserve prior registrations on failed scans. Inspect candidates independently
+  and update availability separately from runtime state. No inference during discovery.
 
 3. Residency manager
-- Share one manager per configured provider across transient adapter objects.
+- Share one manager for the built-in provider across transient adapter objects.
   Serialize state changes, never hold a lock across awaits or blocking work.
   Track unloaded, queued, loading, ready, unloading and failed plus pin count.
   Reserve capacity before loading. Count unloading models until resources are
@@ -107,7 +120,7 @@ ILocalModelLease. Keep IInferenceService the only gateway for chats and helpers.
   security groups at capacity one. Swap reasoning A to B while both helpers stay
   resident. Verify exact load/unload counts, busy waits, fairness, same-model
   coalescing, independent cancellation, failed load/retry, capacity two LRU,
-  idle expiry, invalid configuration, shutdown and concurrent provider instances.
+  idle expiry, invalid configuration, shutdown and independent application profiles.
 - Test same-group helper after tool handoff, slow sinks, private execution cleanup,
   malformed GGUF, split files, unavailable projector, unchanged catalog overrides
   and zero loads during discovery. Compare normalized local and external fixture

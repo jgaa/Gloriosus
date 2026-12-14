@@ -65,7 +65,7 @@ DEFER event sourcing, replay logs, revision synchronization and reconnect protoc
 MUST follow model-profiles.ai for runtime model classification, effective provider output conventions, per-chat and per-invocation overrides, and incremental provider support.
 MUST own native inference and content representation; isolate wire formats in adapters.
 MUST model identity = provider instance ID + provider-specific model ID.
-MUST allow multiple configured instances of same protocol.
+MUST allow multiple configured instances of external provider protocols, including external llama-server.
 MUST separate available provider types (Add Provider dialog) from configured instances (main model picker).
 MUST first implementation type General OpenAI with stable openai-compatible key; allow multiple named instances with distinct IDs, endpoints and credentials.
 MUST Models settings list only saved provider instances. + Add provider offers supported types.
@@ -86,7 +86,10 @@ MUST protect model identity, messages, tools, credentials, destination and strea
 SHOULD reuse shared native protocol/HTTP/SSE code; specialize in C++ only for real behavioral differences.
 DEFER scripting, transformation DSL, external provider profiles, generic REST protocol engine and plugin ABI.
 MUST credentials write-only through configuration API; no plaintext in queries/events.
-MUST implement embedded llama.cpp as a LocalLibrary IModelProvider per local-llama.ai. Keep upstream types private. No general plugin ABI.
+MUST provision exactly one built-in embedded llama.cpp LocalLibrary provider per supporting profile, with a persistent provider ID. It may be disabled or have an empty library. It is absent from Add Provider.
+MUST persist local model and directory registrations independently of discovery snapshots. Assign each model a stable provider-scoped ID independent of paths and residency.
+MUST register existing files, discovered directory models and completed managed downloads through a common backend library. Keep model file references in trusted profile storage. Never alter externally owned files.
+MUST invoke llama.cpp server_routes in memory through IModelProvider and keep upstream types private. Use the shared GGML runtime with Whisper. No general plugin ABI.
 MUST separate modality, operation, feature, protocol and deployment.
 MUST describe supported operations with input/output modalities, combinations, features, constraints and typed parameters.
 MUST capabilities reflect actual deployment; unknown != supported.
@@ -97,7 +100,7 @@ PHASE1 adapters: Generic OpenAI Chat Completions including llama.cpp; Anthropic 
 MUST generic adapter support configurable single-model and multi-model endpoints, discovery and explicit model selection per request.
 MUST support llama-server router mode; distinguish available/loaded models when exposed.
 MUST isolate llama-specific extensions from generic protocol handling.
-MUST leave external server scheduling to llama-server. Embedded providers manage provider-local residency groups and delegate per-model slot scheduling to upstream.
+MUST leave external server scheduling to llama-server. The built-in provider manages independent residency groups and delegate per-model slot scheduling to upstream.
 MUST pin embedded models per inference invocation. Release before tools or helpers. Discover GGUF metadata without inference.
 DEFER other providers, automatic node scheduling, model repository browsing/downloads.
 

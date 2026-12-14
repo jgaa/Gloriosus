@@ -1,3 +1,5 @@
+#include "native_model_dialog.h"
+#include <QLocale>
 #include "modelcatalog.h"
 
 #include <gloriosus/ip_address.h>
@@ -113,6 +115,26 @@ QCoro::Task<Deployment> default_deployment(const QUrl &url, std::stop_token canc
     }) ? deployment : Deployment::RemoteServer;
 }
 
+QJsonObject load_options(const QVariant &settings)
+{
+    const auto values = settings.toMap();
+    QJsonObject options;
+    for (const auto *key : {"context", "threads", "gpu_layers", "slots"}) {
+        const auto text = values.value(QLatin1String(key)).toString().trimmed();
+        if (text.isEmpty())
+            continue;
+        bool valid = false;
+        const auto value = QLocale{}.toInt(text, &valid);
+        if (!valid)
+            throw std::invalid_argument{"Model loading options require whole numbers."};
+        options.insert(QLatin1String(key), value);
+    }
+    const auto attention = values.value(QStringLiteral("flash_attention")).toString();
+    if (!attention.isEmpty())
+        options.insert(QStringLiteral("flash_attention"), attention);
+    return options;
+}
+
 QCoro::Task<void> apply_provider(ProviderConfig &config, const QVariantMap &settings,
     std::stop_token cancellation = {})
 {
@@ -120,9 +142,10 @@ QCoro::Task<void> apply_provider(ProviderConfig &config, const QVariantMap &sett
     if (config.type == QLatin1String(embedded_llama_type)) {
         config.deployment = Deployment::LocalLibrary;
         config.endpoint = QUrl{};
-        config.enabled = true;
+        config.enabled = settings.value(QStringLiteral("enabled")).toBool();
         config.discovery_enabled = true;
-        config.options = {{"model_file", QUrl(string(settings, QStringLiteral("modelFile"))).toLocalFile()}};
+        if (settings.contains(QStringLiteral("localLoadOptions")))
+            config.options = load_options(settings.value(QStringLiteral("localLoadOptions")));
         apply_defaults(config.defaults, settings);
         co_return;
     }
@@ -157,7 +180,7 @@ CredentialUpdate credential_update(const QVariantMap &settings)
 QVariantMap connection_settings(const QVariantMap &settings, Deployment deployment)
 {
     QVariantMap result;
-    for (const auto *key : {"type", "endpoint", "models_path", "modelFile", "secret", "clearSecret", "discovery", "enabled"})
+    for (const auto *key : {"type", "endpoint", "models_path", "secret", "clearSecret", "discovery", "enabled"})
         result.insert(QLatin1String(key), settings.value(QLatin1String(key)));
     result.insert(QStringLiteral("deployment"), static_cast<int>(deployment));
     return result;
@@ -284,7 +307,8 @@ QVariant ModelCatalog::data(const QModelIndex &index, int role) const
     switch (role) {
     case NameRole: return model.name;
     case DetailsRole: return tr("%1 · %2").arg(row.provider_name, model.id.model);
-    case SelectableRole: return row.provider_enabled && row.model.config.enabled;
+    case SelectableRole: return row.provider_enabled && row.model.config.enabled &&
+        model.metadata.value("local_available").toBool(true);
     default: return {};
     }
 }
@@ -312,7 +336,8 @@ QVariantList ModelCatalog::providers() const
         list.append(QVariantMap{{QStringLiteral("id"), provider.id.value.toString(QUuid::WithoutBraces)},
                                 {QStringLiteral("name"), provider.name},
                                 {QStringLiteral("deployment"), static_cast<int>(provider.deployment)},
-                                {QStringLiteral("enabled"), provider.enabled}});
+                                {QStringLiteral("enabled"), provider.enabled},
+                                {QStringLiteral("type"), provider.type}});
     return list;
 }
 
@@ -334,6 +359,9 @@ QVariantMap ModelCatalog::modelSettings(int row) const
     }
     return {
         {QStringLiteral("existing"), true},
+        {QStringLiteral("localAvailable"), record.effective.metadata.value("local_available").toBool()},
+        {QStringLiteral("residencyGroup"), record.effective.metadata.value("residency_group").toString()},
+        {QStringLiteral("localLoadOptions"), record.effective.metadata.value("local_load_options").toObject().toVariantMap()},
         {QStringLiteral("provider"), model.id.provider.value.toString(QUuid::WithoutBraces)},
         {QStringLiteral("nativeId"), model.id.model},
         {QStringLiteral("name"), overrides.name.value_or(QString{})},
@@ -392,6 +420,7 @@ QVariantList ModelCatalog::modelGroups(const QString &provider) const
             continue;
         auto item = describe_model(row.model.effective);
         item.insert(QStringLiteral("enabled"), row.model.config.enabled);
+        item.insert(QStringLiteral("available"), row.model.effective.metadata.value("local_available").toBool());
         const auto name = row.model.effective.group;
         auto &group = groups[name.toCaseFolded()];
         if (group.models.isEmpty())
@@ -446,7 +475,7 @@ QVariantMap ModelCatalog::providerSettings(const QString &id) const
         {QStringLiteral("endpoint"), provider->endpoint.toString(QUrl::FullyEncoded)},
         {QStringLiteral("chat_path"), provider->options.value(QStringLiteral("chat_path")).toString()},
         {QStringLiteral("models_path"), provider->options.value(QStringLiteral("models_path")).toString()},
-        {QStringLiteral("modelFile"), QUrl::fromLocalFile(provider->options.value("model_file").toString()).toString()},
+        {QStringLiteral("localLoadOptions"), provider->options.toVariantMap()},
         {QStringLiteral("enabled"), provider->enabled},
         {QStringLiteral("deployment"), static_cast<int>(provider->deployment)},
         {QStringLiteral("discovery"), provider->discovery_enabled},
@@ -546,6 +575,90 @@ QCoro::Task<void> ModelCatalog::fetchProvider(ProviderId id, std::stop_token can
     co_await service_.refreshModels(id, cancellation);
 }
 
+void ModelCatalog::chooseLocalFiles(const QString &provider, bool directory, const QString &locate)
+{
+    if (stopping_ || busy_)
+        return;
+    cancellation_.emplace();
+    task_.emplace(run(importLocalFiles(provider_id(provider), directory, locate, cancellation_->get_token()), false));
+}
+
+QCoro::Task<void> ModelCatalog::importLocalFiles(ProviderId provider, bool directory, QString locate, std::stop_token stop)
+{
+    auto files = co_await select_model_files(directory, stop);
+    if (!files.isEmpty())
+        co_await service_.importLocalModels(provider, std::move(files), directory,
+            locate.isEmpty() ? std::nullopt : std::optional{ModelId{provider, std::move(locate)}}, stop);
+}
+
+void ModelCatalog::removeLocalModel(const QString &provider, const QString &model)
+{
+    if (!stopping_ && !busy_)
+        task_.emplace(run(service_.removeModelConfig({provider_id(provider), model})));
+}
+
+void ModelCatalog::setLocalModelLoaded(const QString &provider, const QString &model, bool loaded)
+{
+    if (stopping_ || busy_)
+        return;
+    cancellation_.emplace();
+    task_.emplace(run(service_.setLocalModelLoaded({provider_id(provider), model}, loaded, cancellation_->get_token()), false));
+}
+
+QString ModelCatalog::localModelState(const QString &provider, const QString &model) const
+{
+    const auto state = service_.localModelState({provider_id(provider), model});
+    if (state == u"queued") return tr("Queued");
+    if (state == u"loading") return tr("Loading");
+    if (state == u"active") return tr("In use");
+    if (state == u"ready") return tr("Loaded");
+    if (state == u"unloading") return tr("Unloading");
+    if (state == u"failed") return tr("Load failed");
+    return tr("Unloaded");
+}
+
+QVariantList ModelCatalog::residencyGroups(const QString &provider) const
+{
+    QVariantList result;
+    for (const auto &group : residency_groups_) {
+        if (group.provider != provider_id(provider))
+            continue;
+        result.append(QVariantMap{
+            {QStringLiteral("id"), group.id.value.toString(QUuid::WithoutBraces)},
+            {QStringLiteral("name"), group.name},
+            {QStringLiteral("capacity"), group.max_loaded_models},
+            {QStringLiteral("idleSeconds"), group.idle_timeout ? QString::number(group.idle_timeout->count()) : QString{}},
+            {QStringLiteral("loadOptions"), group.load_defaults.toVariantMap()}
+        });
+    }
+    return result;
+}
+
+void ModelCatalog::saveResidencyGroup(const QString &provider, QVariantMap settings)
+{
+    if (!stopping_ && !busy_)
+        task_.emplace(run(storeResidencyGroup(provider_id(provider), std::move(settings))));
+}
+
+QCoro::Task<void> ModelCatalog::storeResidencyGroup(ProviderId provider, QVariantMap settings)
+{
+    ResidencyGroup group;
+    group.provider = provider;
+    group.id = {QUuid::fromString(string(settings, QStringLiteral("id")))};
+    group.name = string(settings, QStringLiteral("name")).trimmed();
+    group.max_loaded_models = settings.value(QStringLiteral("capacity")).toInt();
+    const auto idle = string(settings, QStringLiteral("idleSeconds")).trimmed();
+    if (!idle.isEmpty()) {
+        bool valid = false;
+        const auto seconds = idle.toLongLong(&valid);
+        if (!valid || seconds <= 0)
+            throw std::invalid_argument{"Enter a positive idle timeout in seconds."};
+        group.idle_timeout = std::chrono::seconds{seconds};
+    }
+    group.load_defaults = load_options(settings.value(QStringLiteral("loadOptions")));
+    co_await service_.configureLocalGroup(std::move(group));
+}
+
 void ModelCatalog::removeProvider(const QString &provider)
 {
     if (!stopping_ && !busy_)
@@ -611,6 +724,16 @@ QCoro::Task<void> ModelCatalog::storeModel(QVariantMap settings)
         overrides.output_modalities = read_modalities(QStringLiteral("outputOverride"), QStringLiteral("outputModalities"));
     }
 
+    if (editing && settings.contains(QStringLiteral("residencyGroup"))) {
+        const auto *existing = findModel(id);
+        const auto group = string(settings, QStringLiteral("residencyGroup"));
+        auto options = load_options(settings.value(QStringLiteral("localLoadOptions")));
+        const auto metadata = existing->effective.metadata;
+        if (group != metadata.value("residency_group").toString() ||
+            options != metadata.value("local_load_options").toObject())
+            co_await service_.configureLocalModel(id, {QUuid::fromString(group)}, std::move(options));
+    }
+
     if (editing)
         co_await service_.configureModel(std::move(model));
     else
@@ -651,9 +774,12 @@ QCoro::Task<void> ModelCatalog::load()
     auto types = co_await service_.providerTypes();
     auto providers = co_await service_.providers();
     std::vector<Row> rows;
+    std::vector<ResidencyGroup> residency_groups;
     for (const auto &provider : providers) {
         if (stopping_)
             co_return;
+        if (provider.type == QLatin1String(embedded_llama_type))
+            residency_groups = co_await service_.residencyGroups(provider.id);
         auto records = co_await service_.modelRecords(provider.id);
         for (auto &record : records)
             rows.push_back({std::move(record), provider.name, provider.enabled});
@@ -664,6 +790,7 @@ QCoro::Task<void> ModelCatalog::load()
     types_ = std::move(types);
     providers_ = std::move(providers);
     rows_ = std::move(rows);
+    residency_groups_ = std::move(residency_groups);
     endResetModel();
     emit catalogChanged();
 }

@@ -3,7 +3,6 @@
 #include "../media/attachments.h"
 #include "openai_compatible/chat_request.h"
 #include "openai_compatible/chat_response.h"
-#include "gguf_discovery.h"
 #include "local_chat.h"
 
 #include <QJsonDocument>
@@ -12,49 +11,48 @@
 
 namespace gloriosus::inference {
 
-EmbeddedLlamaProvider::EmbeddedLlamaProvider(ProviderConfig config, const openai::Dispatch *dispatch)
-    : config_{std::move(config)}, dispatch_{dispatch}
+EmbeddedLlamaProvider::EmbeddedLlamaProvider(InferenceTarget target, QString database_path,
+    local_llama::ResidencyManager &manager, const openai::Dispatch &dispatch)
+    : target_{std::move(target)}, database_path_{std::move(database_path)}, manager_{manager}, dispatch_{dispatch}
 {
-    if (config_.type != QLatin1String(embedded_llama_type) ||
-        config_.deployment != ProviderConfig::Deployment::LocalLibrary || !config_.endpoint.isEmpty())
+    if (target_.provider.type != QLatin1String(embedded_llama_type) ||
+        target_.provider.deployment != ProviderConfig::Deployment::LocalLibrary ||
+        !target_.provider.endpoint.isEmpty() || !target_.local || !target_.residency_group)
         throw std::invalid_argument{"Invalid embedded provider deployment."};
 }
 
-QCoro::Task<std::optional<std::vector<ModelDescriptor>>> EmbeddedLlamaProvider::discover(ExecutionContext context)
+QCoro::Task<std::optional<std::vector<ModelDescriptor>>> EmbeddedLlamaProvider::discover(ExecutionContext)
 {
-    if (!config_.discovery_enabled)
-        co_return std::nullopt;
-    auto profile = local_llama::default_profile(config_.id.isValid() ? config_.id : ProviderId{QUuid::createUuid()});
-    profile.models.push_back({{profile.provider, QString::fromLatin1(embedded_llama_model)},
-        profile.default_group, {config_.options.value("model_file").toString()}});
-    auto models = co_await local_llama::inspect_models(std::move(profile), context);
-    std::vector<ModelDescriptor> result;
-    for (auto &model : models) {
-        model.descriptor.id.provider = config_.id;
-        result.push_back(std::move(model.descriptor));
-    }
-    co_return result;
+    co_return std::nullopt;
 }
 
 QCoro::Task<InferenceResult> EmbeddedLlamaProvider::infer(InferenceRequest request, IInferenceEventSink &sink,
                                                           ExecutionContext context)
 {
-    if (!dispatch_ || !dispatch_->before_post || request.model.provider != config_.id ||
-        request.model.model != QLatin1String(embedded_llama_model) || ExternalAttachments::present(request.messages))
+    if (!dispatch_.before_post || request.model != target_.local->id || ExternalAttachments::present(request.messages))
         throw std::invalid_argument{"The embedded model requires an authorized local text inference request."};
 
-    auto payload = openai::encode_chat(request, dispatch_->max_request_bytes, context.cancellation);
+    auto payload = openai::encode_chat(request, dispatch_.max_request_bytes, context.cancellation);
     payload.insert("cache_prompt", false);
     auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    if (body.size() > dispatch_->max_request_bytes)
+    if (body.size() > dispatch_.max_request_bytes)
         throw std::invalid_argument{"The encoded inference request exceeds its size limit."};
     openai::ChatResponse response{request, sink, context.cancellation};
     const local_llama::ChatChunk consume = [&](QByteArray chunk) {
         return response.consume(std::move(chunk));
     };
-    dispatch_->before_post(body);
-    co_await local_llama::run_chat(config_.options.value("model_file").toString(), request.model.model,
-        std::move(body), dispatch_->max_response_bytes, context, consume);
+    const auto options = local_llama::resolve_load_options(target_.provider.options,
+        target_.residency_group->load_defaults, target_.local->load_overrides);
+    auto lease = co_await manager_.acquire(*target_.local, *target_.residency_group, options, context);
+    const auto current = co_await load_inference_target(database_path_, request.model, false, true);
+    if (!current.local || !current.residency_group || current.local->files != target_.local->files ||
+        current.local->projector != target_.local->projector ||
+        current.local->residency_group != target_.local->residency_group ||
+        local_llama::resolve_load_options(current.provider.options, current.residency_group->load_defaults,
+            current.local->load_overrides) != options)
+        throw std::runtime_error{"The embedded model registration changed before dispatch."};
+    dispatch_.before_post(body);
+    co_await lease->run(std::move(body), dispatch_.max_response_bytes, context, consume);
     co_return co_await response.finish();
 }
 

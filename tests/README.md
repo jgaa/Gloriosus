@@ -1,6 +1,6 @@
 # Tests
 
-Run `tests/run-all-tests.sh` from the checkout to configure, build and run the complete CTest catalog. Set the build directory with the first argument and pass optional CMake settings after it.
+Run `bash tests/run-all-tests.sh` from the checkout to configure, build and run the complete CTest catalog. Set the build directory with the first argument and pass optional CMake settings after it.
 
 ## In-process llama.cpp feasibility probe
 
@@ -24,10 +24,16 @@ Tested on Linux x86-64 with GCC 15.2, CMake 4.2 and a Release CPU build. llama.c
 
 - `local_llama_llama-first` and `local_llama_whisper-first` passed. Each exercises both teardown orders with a surviving engine that runs again. The tests cover JSON, SSE including the nonempty final chunk, cancellation and slot reuse, errors, shutdown and reload. The two concurrent llama contexts reproduced their separate baseline outputs while the Whisper encoder was active.
 - `local_llama_log-isolation` passed. With the optional module enabled, the build copies the pinned Whisper source into the build tree and removes its two writes to the shared GGML logger. The common runtime installs a quiet callback once. Whisper keeps its own logger and its normal inference code. The regression checks that configuring and initializing Whisper during a llama stream preserves the GGML callback and its data pointer.
-- `local_gguf_discovery` passed with synthetic fixtures. It covers bounded offline inspection of headers and tensor descriptors, ordered split models, directory registration for a single model, absent projectors, malformed or truncated input, cancellation, and local residency and load-option validation. A registration that points to a directory with multiple primary models must instead identify a specific GGUF file.
-- `embedded_private_inference` tests saving an Embedded llama provider and using its discovered GGUF model through the inference gateway in a memory-only execution. It covers both streaming and ordinary JSON responses with an empty endpoint-grant list.
-- `embedded_settings` opens the real Models pane offscreen, chooses Embedded llama, checks the local-only form, and saves the GGUF provider through the UI.
+- `local_gguf_discovery` exercises passive inspection, persistent multi-model registration, overlapping file and directory sources, companion files, malformed files, rescanning, relocation, and removal without deleting weights.
+- `embedded_private_inference` exercises the inference gateway with memory-only requests, repeated streaming and JSON responses, independent residency groups, eviction, concurrent acquisition, cancellation, and manual unload.
+- `embedded_split_inference` uses the pinned upstream splitter to put each shard in a different directory before registering it. It runs the same inference regression and checks Linux process mappings for every registered shard.
+- `embedded_settings` exercises the native application’s Models page offscreen. It verifies the built-in provider starts empty, is absent from Add Provider, and can be configured without files. It runs without a weights fixture.
 
-The current provider loads one model file or one shard set per provider instance and releases the model between invocations. Residency scheduling and GPU settings are pending. The results above cover Linux CPU builds. Reasoning, tool-call and multimodal model fixtures were not exercised.
+The source of the test fixture is independent of the model library. The test runner performs no model downloads. The full suite uses the original pinned shared GGML and Whisper boundary tests. Reasoning-specific, tool-call and multimodal weights are outside the stories fixture.
 
 The Linux Vulkan build passed the same inference and coexistence checks. The embedded inference test also ran with Mesa Lavapipe selected and entered GGML's Vulkan graph compute function. Physical GPU access was unavailable on the test machine.
+
+
+### Local library verification
+
+The Linux CPU build ran the full CTest catalog and the QML lint target. Native Linux file selection was exercised through the GTK XDG portal in a virtual desktop. The KDE Flatpak 6.10 SDK built the inference probe, which ran in an installed test sandbox without host filesystem access. The same read-only grants worked on two launches. Three individually exported shards were memory-mapped and used for inference, and importing an overlapping directory grant reused the existing model ID.

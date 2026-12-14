@@ -14,6 +14,9 @@ struct GgufModel {
     LoadOptions load_options;
 };
 
+// Blocking metadata-only classification for directory scanning workers.
+bool is_projector_file(const QString &path, const ExecutionContext &context);
+
 // Inspect explicitly registered GGUF files without constructing a model or
 // initializing a backend. The whole batch succeeds or throws.
 QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionContext context);

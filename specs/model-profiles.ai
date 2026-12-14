@@ -5,6 +5,7 @@
 [principles]
 MUST distinguish model capabilities, native model conventions and effective provider output representation.
 MUST identify deployment by provider instance ID + native model ID; aliases are not globally unique.
+MUST give embedded models registry-assigned native IDs under the profile’s built-in provider. Preserve IDs when files move.
 MUST use one common inference service for chat and helper calls; no model-family branches in UI or agent loop.
 MUST prefer provider-normalized structured events over parsing model-native text.
 MUST distinguish Unknown, Unsupported and Supported capabilities; a name guess is not proof of support.

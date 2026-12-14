@@ -23,12 +23,16 @@ struct ResidencyGroup {
 
 /** @brief One catalog model and its local files. Paths stay inside the backend. */
 struct LocalModelConfig {
+    enum class Origin { ExternalFile, RegisteredDirectory, ManagedDownload };
     ModelId id;
     ResidencyGroupId residency_group;
     QStringList files; ///< Ordered GGUF shards, starting with the primary file.
     std::optional<QString> projector;
     QJsonObject load_overrides;
     bool preload = false; ///< Best effort at startup. Never displace a requested model.
+    Origin origin = Origin::ExternalFile;
+    QString directory; ///< Source directory for a discovered registration.
+    bool available = false;
 };
 
 } // namespace gloriosus

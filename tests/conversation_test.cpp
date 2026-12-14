@@ -1309,7 +1309,7 @@ QCoro::Task<void> check_restricted_export(IModelService &models)
     co_await model.shutdown();
 }
 
-QCoro::Task<void> check_embedded_settings(const QString &path, const QString &fixture)
+QCoro::Task<void> check_embedded_settings(const QString &path)
 {
     IEventSource source;
     auto service = make_model_service(path, source);
@@ -1331,26 +1331,27 @@ QCoro::Task<void> check_embedded_settings(const QString &path, const QString &fi
     try {
         catalog.refresh();
         co_await until([&] { return !catalog.busy() && !catalog.providerTypes().isEmpty(); });
+        expect(catalog.providers().size() == 1 && catalog.rowCount() == 0 &&
+            catalog.providers().front().toMap().value("type") == QStringLiteral("local-llama"),
+            "The empty built-in provider was not shown.");
         QMetaObject::invokeMethod(pane.get(), "chooseProvider");
         auto *dialog = pane->findChild<QObject *>("modelProviderDialog");
         auto *content = dialog ? dialog->property("contentItem").value<QQuickItem *>() : nullptr;
         expect(content != nullptr, "The Add provider dialog did not open.");
-        const auto choice = [&] { return find_item(*content, QStringLiteral("modelProviderType-local-llama")); };
-        co_await until([&] { return choice() != nullptr; });
-        QMetaObject::invokeMethod(choice(), "clicked");
+        co_await until([&] { return find_item(*content, QStringLiteral("modelProviderType-openai-compatible")); });
+        expect(!find_item(*content, QStringLiteral("modelProviderType-local-llama")),
+            "The built-in provider appeared in Add provider.");
+        QMetaObject::invokeMethod(dialog, "close");
+        QMetaObject::invokeMethod(pane.get(), "editProvider");
         auto *fields = pane->findChild<QQuickItem *>("modelProviderFields");
         auto *endpoint = fields ? fields->findChild<QQuickItem *>("modelProviderEndpoint") : nullptr;
         auto *secret = fields ? fields->findChild<QQuickItem *>("modelProviderSecret") : nullptr;
-        auto *picker = fields ? fields->findChild<QQuickItem *>("embeddedModelFilePicker") : nullptr;
         auto *save = dialog->findChild<QQuickItem *>("saveModelProvider");
-        expect(picker && picker->isVisible() && endpoint && !endpoint->isVisible() && secret && !secret->isVisible() &&
-                   save && !save->isEnabled(), "Embedded llama showed unexpected settings before selecting a GGUF.");
-        fields->setProperty("modelFile", QUrl::fromLocalFile(fixture));
-        expect(save->isEnabled(), "Selecting a GGUF did not enable Save provider.");
+        expect(endpoint && !endpoint->isVisible() && secret && !secret->isVisible() &&
+            save && save->isEnabled(), "The built-in provider could not be saved with an empty library.");
         QMetaObject::invokeMethod(save, "clicked");
-        co_await until([&] { return !catalog.busy() && catalog.providers().size() == 1; });
-        expect(catalog.providers().front().toMap().value("deployment").toInt() == int(ProviderConfig::Deployment::LocalLibrary),
-               "The settings saved the embedded provider with the wrong deployment.");
+        co_await until([&] { return !catalog.busy(); });
+        expect(catalog.error().isEmpty(), "Embedded provider settings did not save.");
     } catch (...) {
         failure = std::current_exception();
     }
@@ -1443,14 +1444,12 @@ int main(int argc, char **argv)
     const inference::SessionLog session_log{&session_handler, {}};
     const auto service = chat::make_service(inference, registry, events, {}, session_log);
     try {
-        if (argc == 3 && QByteArrayView(argv[1]) == "--embedded-settings") {
-            if (QByteArrayView(argv[2]).isEmpty())
-                return 77;
+        if (argc == 2 && QByteArrayView(argv[1]) == "--embedded-settings") {
             const QTemporaryDir directory;
             expect(directory.isValid(), "Cannot create embedded provider profile.");
             const auto path = directory.filePath("embedded.sqlite");
             expect(QCoro::waitFor(storage::initialize_database(path)), "Cannot create embedded settings database.");
-            QCoro::waitFor(check_embedded_settings(path, QString::fromLocal8Bit(argv[2])));
+            QCoro::waitFor(check_embedded_settings(path));
             return 0;
         }
         QCoro::waitFor(check(*service, events, inference));

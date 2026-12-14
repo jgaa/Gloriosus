@@ -417,5 +417,7 @@ int main(int argc, char **argv)
     QCoro::waitFor(workflow_model.shutdown());
     QCoro::waitFor(assistant_model.shutdown());
     QCoro::waitFor(conversations->shutdown());
+    model_catalog.stop();
+    QCoro::waitFor(model_service->shutdownLocalModels());
     return exit_code;
 }

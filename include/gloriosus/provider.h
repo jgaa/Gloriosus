@@ -36,7 +36,6 @@ struct ProviderConfig {
 };
 
 inline constexpr auto embedded_llama_type = "local-llama";
-inline constexpr auto embedded_llama_model = "model";
 
 inline bool private_inference_provider(ProviderConfig::Deployment deployment)
 {

@@ -161,7 +161,9 @@ The Models page lists saved provider instances. **+ Add provider** offers **Gene
 
 ### Embedded llama.cpp
 
-Add **Local llama.cpp** as a configurable local library provider. External llama-server instances continue to use General OpenAI. For the embedded provider, call the upstream Chat Completions handler in memory so upstream handles templates, sampling, reasoning and tool formatting. Reuse our JSON and streaming response handling without opening a listening socket. Prove this against a pinned revision before committing to its internal APIs. Keep llama.cpp and GGML behind a private module boundary.
+Each profile in a supporting build has one configurable **Embedded llama** provider with a persistent ID. Its SQLite library can be empty or contain many registered GGUF models. Each model retains its own identity, overrides and residency group across rescans and relocation. External llama-server instances continue to use General OpenAI and can be configured independently.
+
+The Models page registers files or directories by reference using the desktop’s native picker. On Flatpak it keeps the document paths returned by XDG Desktop Portal. The backend also accepts registrations for completed managed downloads. It inspects metadata on workers and keeps availability separate from runtime state. The residency manager holds a lease for each invocation, delegates slot scheduling to upstream, and evicts idle weights within the requested group. The default group holds one model. For the embedded provider, call the upstream Chat Completions handler in memory so upstream handles templates, sampling, reasoning and tool formatting. Reuse our JSON and streaming response handling without opening a listening socket. Prove this against a pinned revision before committing to its internal APIs. Keep llama.cpp and GGML behind a private module boundary.
 
 ```mermaid
 graph TD

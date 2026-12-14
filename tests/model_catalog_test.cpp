@@ -379,12 +379,13 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
         });
 
         const auto types = co_await service->providerTypes();
-        expect(types.size() == (GLORIOSUS_TEST_EMBEDDED ? 2 : 1) &&
-                   types.front().key == QStringLiteral("openai-compatible") && types.front().supports_discovery,
-               "Unexpected provider types.");
+        expect(types.size() == 1 && types.front().key == QStringLiteral("openai-compatible") &&
+                   types.front().supports_discovery, "Unexpected provider types.");
+        const auto initial = co_await service->providers();
+        expect(initial.size() == GLORIOSUS_TEST_EMBEDDED, "Unexpected built-in providers.");
         if (GLORIOSUS_TEST_EMBEDDED)
-            expect(types.back().key == QLatin1String(embedded_llama_type) && types.back().supports_discovery,
-                   "Embedded llama was not registered for this build.");
+            expect(initial.front().type == QLatin1String(embedded_llama_type) &&
+                (co_await service->modelRecords(initial.front().id)).empty(), "Expected an empty embedded provider.");
         expect((co_await service->models()).empty(), "An unconfigured provider populated the model picker.");
 
         ProviderConfig provider;
@@ -402,7 +403,7 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
         } catch (const std::invalid_argument &) {
             rejected = true;
         }
-        expect(rejected && notifications == 0 && (co_await service->providers()).empty(),
+        expect(rejected && notifications == 0 && (co_await service->providers()).size() == initial.size(),
                "An invalid first model did not roll back its provider.");
 
         model.id.model = QStringLiteral("Qwen/Example");
@@ -418,15 +419,17 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
         service = make_model_service(path, source);
         auto configs = co_await service->providers();
         auto records = co_await service->modelRecords(id);
-        expect(configs.size() == 1 && configs.front().defaults.streaming == false && records.size() == 2,
+        const auto external = std::ranges::find(configs, id, &ProviderConfig::id);
+        expect(configs.size() == initial.size() + 1 && external != configs.end() &&
+                   external->defaults.streaming == false && records.size() == 2,
                "Provider settings or case-sensitive model IDs were not retained.");
         expect(records.front().effective.name == model.overrides.name &&
                records.front().effective.operations.size() == 1 &&
                records.front().config.defaults.seed == model.defaults.seed,
                "Model overrides or typed defaults were not retained.");
 
-        configs.front().enabled = false;
-        co_await service->updateProvider(configs.front(), {});
+        external->enabled = false;
+        co_await service->updateProvider(*external, {});
         expect((co_await service->models()).empty(), "Disabled provider populated the model picker.");
 
         ModelCatalog view{*service, source};
@@ -439,7 +442,8 @@ QCoro::Task<int> check_catalog(QString path, const std::ostringstream &logs)
             snapshot.exec();
         expect(view.rowCount() == 2 && view.error().isEmpty(),
                "The Models page did not load the configured models.");
-        expect(view.providers().size() == 1 && !view.providers().front().toMap().value("enabled").toBool(),
+        expect(view.providers().size() == initial.size() + 1 &&
+            !view.providerSettings(id.value.toString(QUuid::WithoutBraces)).value("enabled").toBool(),
                "The provider row did not report that the provider was disabled.");
 
         QObject toggle_observer;

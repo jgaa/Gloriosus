@@ -1,4 +1,6 @@
 #include "gguf_discovery.h"
+#include "../src/backend/models/model_service.h"
+#include "../src/backend/storage/database.h"
 
 #include <QCoreApplication>
 #include <QDataStream>
@@ -156,6 +158,75 @@ QCoro::Task<void> check_discovery(const QTemporaryDir &directory)
     co_await expect_failure(model, ExecutionContext{{}, cancellation.get_token()});
 }
 
+QCoro::Task<void> check_registry(const QTemporaryDir &profile)
+{
+    const QTemporaryDir library;
+    const QTemporaryDir other;
+    expect(library.isValid() && other.isValid(), "Could not create library fixture");
+    const auto path = profile.filePath(QStringLiteral("library.sqlite"));
+    expect(co_await storage::initialize_database(path), "Could not create library database");
+    IEventSource source;
+    auto service = make_model_service(path, source);
+    const auto providers = co_await service->providers();
+    expect(providers.size() == 1, "The profile did not provision one embedded provider");
+    const auto provider = providers.front().id;
+    const auto one = write_fixture(library, QStringLiteral("one.gguf"), fixture("llama"));
+    const auto two = write_fixture(library, QStringLiteral("two.gguf"), fixture("llama"));
+    write_fixture(library, QStringLiteral("mmproj-two.gguf"), fixture("clip"));
+    write_fixture(library, QStringLiteral("bad.gguf"), "not a GGUF");
+    LocalModelConfig registration;
+    registration.files.append(one);
+    const auto first = co_await service->registerLocalModel(provider, registration);
+    expect((co_await service->registerLocalModel(provider, registration)) == first, "A duplicate changed identity");
+    QStringList directories{library.path()};
+    co_await service->importLocalModels(provider, directories, true);
+    auto records = co_await service->modelRecords(provider);
+    expect(records.size() == 2, "Overlapping registration, companion or malformed model changed the catalog count");
+    const auto second = records.front().config.id == first ? records.back().config.id : records.front().config.id;
+    auto target = co_await load_inference_target(path, second);
+    expect(target.local && target.local->files == QStringList{two} && target.local->projector &&
+        target.local->projector->endsWith(u"mmproj-two.gguf"), "The model ID resolved the wrong weights or projector");
+    target.model.config.overrides.name = QStringLiteral("My local model");
+    co_await service->configureModel(target.model.config);
+
+    // Per-file document exports can share names without sharing a parent directory.
+    const auto split_one = write_fixture(other, QStringLiteral("split-00001-of-00002.gguf"), fixture("llama", 0));
+    const auto split_two = write_fixture(library, QStringLiteral("split-00002-of-00002.gguf"), fixture("llama", 1));
+    QStringList split_selection{split_two, split_one};
+    co_await service->importLocalModels(provider, split_selection, false);
+    expect((co_await service->modelRecords(provider)).size() == 3, "Distinct shard references did not register as one model");
+
+    service.reset();
+    expect(co_await storage::initialize_database(path), "The library database could not reopen");
+    service = make_model_service(path, source);
+    expect((co_await service->providers()).front().id == provider &&
+        (co_await service->modelRecords(provider)).size() == 3, "Provider or registrations changed after reopening");
+    const auto moved = other.filePath(QStringLiteral("renamed.gguf"));
+    expect(QFile::rename(two, moved), "Could not relocate the test fixture");
+    co_await service->refreshModels(provider);
+    expect((co_await service->models()).size() == 2 &&
+        (co_await service->modelRecords(provider)).size() == 3, "A missing model disappeared from the library");
+    QStringList replacement{moved};
+    co_await service->importLocalModels(provider, replacement, false, second);
+    target = co_await load_inference_target(path, second);
+    expect(target.local->files == replacement && target.model.effective.name == u"My local model",
+        "Locate lost stable identity or overrides");
+#ifdef Q_OS_LINUX
+    const auto in_directory = library.filePath(QStringLiteral("one-renamed.gguf"));
+    expect(QFile::rename(one, in_directory), "Could not rename a model inside its registered directory");
+    co_await service->refreshModels(provider);
+    const auto renamed = co_await load_inference_target(path, first);
+    expect(renamed.local->files == QStringList{in_directory} &&
+        (co_await service->modelRecords(provider)).size() == 3, "Rescanning a rename duplicated the model ID");
+#else
+    const auto &in_directory = one;
+#endif
+    co_await service->removeModelConfig(first);
+    co_await service->refreshModels(provider);
+    expect(QFile::exists(in_directory) && (co_await service->modelRecords(provider)).size() == 2,
+        "Removal deleted external files or a rescan restored an excluded registration");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -165,6 +236,7 @@ int main(int argc, char **argv)
         const QTemporaryDir directory;
         expect(directory.isValid(), "Could not create GGUF fixture directory");
         QCoro::waitFor(check_discovery(directory));
+        QCoro::waitFor(check_registry(directory));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

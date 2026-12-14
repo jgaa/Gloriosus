@@ -13,6 +13,7 @@ struct LoadOptions {
     std::optional<int> gpu_layers;
     std::optional<FlashAttention> flash_attention;
     std::optional<int> slot_count;
+    bool operator==(const LoadOptions &) const = default;
 };
 
 struct Profile {
