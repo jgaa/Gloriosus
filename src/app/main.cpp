@@ -17,6 +17,7 @@
 #include "logmodel.h"
 #include "modelcatalog.h"
 #include "modelhubmodel.h"
+#include "statusmessages.h"
 #include "mcpmodel.h"
 #include "tools/mcp/service.h"
 #include "models/model_service.h"
@@ -405,6 +406,7 @@ int main(int argc, char **argv)
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
         {"logModel", QVariant::fromValue(&log_model)},
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
+        {"statusMessages", QVariant::fromValue(&gloriosus::StatusMessages::instance())},
         {"modelHubModel", QVariant::fromValue(&hub_model)},
         {"mcpModel", QVariant::fromValue(&mcp_model)},
         {"proxyModel", QVariant::fromValue(&proxy_model)},

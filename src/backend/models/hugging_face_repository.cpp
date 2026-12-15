@@ -209,7 +209,8 @@ public:
             {Filter::Operation, Filter::Modality, Filter::Feature, Filter::Architecture, Filter::Alignment, Filter::Downloads},
             {"gguf", "safetensors", "onnx", "tflite"},
             {Sort::Released},
-            {{Sort::Downloads, QCoreApplication::translate("HuggingFaceRepository", "Downloads in the past 30 days")}}
+            {{Sort::Downloads, QCoreApplication::translate("HuggingFaceRepository", "Downloads in the past 30 days")}},
+            "huggingface.co"
         };
     }
 

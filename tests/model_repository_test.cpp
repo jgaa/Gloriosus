@@ -1,3 +1,4 @@
+#include "models/hugging_face_metadata.h"
 #include "models/hugging_face_repository.h"
 #include "models/package_store.h"
 
@@ -204,6 +205,47 @@ void repository_dispatch()
     require(first.models.at(0).id.repository == hf_id && observer->searches == 1,
         "Hub contacted the wrong repository for the Hugging Face search.");
     fails(hub->search({}, {}), "Unknown model repository");
+}
+
+void discovery_rules()
+{
+    namespace hf = gloriosus::repositories::hugging_face;
+    using enum Modality;
+    using Feature = OperationDescriptor::Feature;
+    const auto listing = [](QString tag) {
+        return hf::read_model({{"id", "owner/model"}, {"pipeline_tag", tag}}, {});
+    };
+    auto chat = listing("text-generation");
+    auto vision = chat;
+    vision.advertised_operations.front().combinations.front().optionalInput = {Image};
+    vision.advertised_operations.front().features = {{Feature::ToolCalling, Support::Supported}};
+    auto caption = listing("image-text-to-text");
+    auto split = caption;
+    split.advertised_operations.front().combinations.push_back({{Text}, {}, {Image}});
+    const auto unknown = listing("");
+    ModelSearchQuery query;
+    query.capabilities = {{Operation::Generate, Text, Text, {}, ModelFilterMatch::Require, true}};
+    require(hf::matches(chat, query) && hf::matches(vision, query) && hf::remote_pipeline(query.capabilities).isEmpty(),
+        "Text exchange must include optional vision without limiting the pipeline.");
+    for (const auto &other : {caption, split, listing("text-to-image"), listing("text-to-speech"),
+                              listing("automatic-speech-recognition"), unknown}) {
+        require(!hf::matches(other, query) && hf::matches(other, {}), "Default or cleared mode matching failed.");
+    }
+    query.capabilities.front().input_alone = false;
+    require(hf::matches(caption, query), "Input presence must allow other mandatory inputs.");
+    query.capabilities = {{Operation::Generate, Image, {}, {}, ModelFilterMatch::Exclude, false, true}};
+    require(!hf::matches(vision, query) && hf::matches(chat, query) && hf::matches(unknown, query),
+        "Deny vision must exclude positive evidence only.");
+    query.capabilities = {{Operation::Generate, {}, {}, Feature::ToolCalling, ModelFilterMatch::Require},
+                          {Operation::Generate, {}, {}, Feature::Reasoning, ModelFilterMatch::Exclude}};
+    require(hf::matches(vision, query) && !hf::matches(unknown, query), "Tools require positive evidence.");
+    vision.advertised_operations.front().features.push_back({Feature::Reasoning, Support::Supported});
+    require(!hf::matches(vision, query), "Reasoning denial was dropped.");
+    require(chat.web_page == QUrl{"https://huggingface.co/owner/model"} &&
+        hf::read_model({{"id", "single"}}, {}).web_page == QUrl{"https://huggingface.co/single"},
+        "Unexpected canonical model page.");
+    for (const auto *id : {"../x", "owner/a?token=x", "https://evil", "x%2fy", "a@b/x", "a/b/c", "x.git", "a--b", "api/models"})
+        require(!hf::read_model({{"id", id}}, {}).web_page, "Unsafe model page.");
 }
 
 void claims_and_paging()
@@ -420,6 +462,7 @@ int main(int argc, char **argv)
     try {
         repository_dispatch();
         fit_dispatch();
+        discovery_rules();
         claims_and_paging();
         continuation_and_coverage();
         package_expansion();

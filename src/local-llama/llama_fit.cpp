@@ -417,8 +417,12 @@ public:
         const auto future = QtConcurrent::run(hardware_);
         const auto hardware = co_await future;
         ModelFitRuntime result{key(), label("Embedded llama"), {{QString::fromLatin1(cpu_key), label("CPU")}}, {}};
-        for (const auto &entry : hardware.gpus)
+        result.ram_bytes = hardware.ram_bytes;
+        result.default_device = hardware.gpus.empty() ? QString::fromLatin1(cpu_key) : hardware.gpus.front().device.key;
+        for (const auto &entry : hardware.gpus) {
             result.devices.push_back(entry.device);
+            result.devices.back().vram_bytes = entry.total_bytes;
+        }
         result.workload_parameters = {
             {"context", label("Total context"), label("Token capacity shared by all slots"),
                 {{"type", "integer"}, {"minimum", 1}, {"maximum", 1'048'576}}, {}, {}, Support::Supported},

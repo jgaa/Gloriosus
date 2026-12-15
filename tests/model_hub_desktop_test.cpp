@@ -58,10 +58,10 @@ public:
     QCoro::Task<std::vector<ModelRepositoryInfo>> repositories() override
     {
         co_return std::vector<ModelRepositoryInfo>{{repo, "Fixture",
-            {ModelSearchSort::Created, ModelSearchSort::Downloads}, {ModelSearchFilter::Name},
+            {ModelSearchSort::Created, ModelSearchSort::Downloads}, {ModelSearchFilter::Name, ModelSearchFilter::Format},
             {ModelSearchFilter::Architecture, ModelSearchFilter::Alignment, ModelSearchFilter::Downloads,
-             ModelSearchFilter::Operation, ModelSearchFilter::Modality}, {}, {},
-            {{ModelSearchSort::Downloads, "Weekly downloads"}}}};
+             ModelSearchFilter::Operation, ModelSearchFilter::Modality}, {"gguf"}, {},
+            {{ModelSearchSort::Downloads, "Weekly downloads"}}, "huggingface.co"}};
     }
 
     QCoro::Task<RepositoryModelPage> search(ModelRepositoryId repository, ModelSearchQuery query,
@@ -77,6 +77,15 @@ public:
             co_return RepositoryModelPage{{model("stale")}};
         }
         last_query = query;
+        if (query.text == u"paged") {
+            if (query.cursor.isEmpty())
+                co_return RepositoryModelPage{{model("one")}, "next"};
+            if (query.cursor == u"next" && ++page_attempts == 1)
+                throw std::runtime_error{"Offline"};
+            if (query.cursor == u"next")
+                co_return RepositoryModelPage{{}, "last"};
+            co_return RepositoryModelPage{{model("one"), model("two")}};
+        }
         RepositoryModelPage result{{model("one"), model("two")}, {}, RepositoryModelPage::Coverage::RetrievedResults};
         co_return result;
     }
@@ -169,7 +178,10 @@ public:
 
     RepositoryModel model(QString entry) const
     {
-        return {.id = {repo, entry}, .name = entry, .publisher = "Fixture publisher"};
+        RepositoryModel result{.id = {repo, entry}, .name = entry, .publisher = "Fixture publisher"};
+        if (entry == "one")
+            result.web_page = QUrl{"https://huggingface.co/one"};
+        return result;
     }
 
     const ModelRepositoryId repo{QUuid::createUuid()};
@@ -178,6 +190,7 @@ public:
     bool runtime;
     bool slow_details = true, search_cancelled = false, details_cancelled = false;
     int fit_requests = 0;
+    int page_attempts = 0;
     ModelSearchQuery last_query;
     std::vector<InstalledModelPackage> packages{{installed, "Verified external package",
         InstalledModelPackage::Origin::ExternalFile, {}, layout(30), true}};
@@ -188,7 +201,11 @@ QCoro::Task<void> desktop()
 {
     IEventSource events;
     Fixture service{events};
-    ModelHubModel model{service, events};
+    QList<QUrl> launches;
+    ModelHubModel model{service, events, [&](const QUrl &url) {
+        launches.append(url);
+        return false;
+    }};
     QTemporaryDir profile;
     expect(profile.isValid(), "Could not create a temporary settings profile");
     QQmlEngine engine;
@@ -224,6 +241,23 @@ QCoro::Task<void> desktop()
         "Selecting Models Hub did not show the Hub pane");
     co_await until([&] { return model.rowCount() == 2; }, "Initial repository browse failed");
 
+    expect(service.last_query.format == "gguf", "Initial search must filter for GGUF");
+    const auto defaults = service.last_query.capabilities;
+    expect(defaults.size() == 2 && defaults.front().input == Modality::Text && !defaults.front().output &&
+        defaults.back().output == Modality::Text && !defaults.back().input &&
+        std::ranges::all_of(defaults, [](const auto &rule) {
+            return rule.any_operation && !rule.input_alone && rule.match == ModelFilterMatch::Require;
+        }), "Initial search must require text input and text output independently");
+    model.select("one");
+    model.openBrowser("two");
+    expect(launches.isEmpty(), "Selection or a missing page launched the browser");
+    model.openBrowser("one");
+    expect(launches == QList<QUrl>{QUrl{"https://huggingface.co/one"}} && !model.error().isEmpty() &&
+        model.selectedKey() == "one", "Browser failure lost the selection or was not reported");
+    model.select("");
+    model.search({{"rules", QVariantMap{}}});
+    expect(service.last_query.capabilities.empty() && service.last_query.format.isEmpty(),
+        "Clearing the filters restored a default rule");
     const auto sorts = model.searchOptions().value("sorts").toList();
     expect(sorts.size() == 2 && sorts.back().toMap().value("label") == "Weekly downloads",
         "Unsupported sort leaked into the UI or the sort lost its provider meaning");
@@ -280,6 +314,19 @@ QCoro::Task<void> desktop()
     after_restart.setActive(true);
     expect(after_restart.rowCount() == 2 && after_restart.runtimes().isEmpty(),
         "Discover depended on an embedded fit runtime");
+    after_restart.search({{"text", "paged"}});
+    expect(after_restart.canFetchMore() && !after_restart.canFetchMore(after_restart.index(0)),
+        "Only the root of a paged result should offer more rows");
+    after_restart.preview("one", true);
+    co_await until([&] { return !after_restart.searchStatus().value("error").toString().isEmpty(); },
+        "Reaching the last card did not request another page");
+    expect(!after_restart.canFetchMore() && after_restart.rowCount() == 1 && restarted.page_attempts == 1,
+        "An offline continuation should keep existing results and wait for Retry");
+    after_restart.retrySearch();
+    co_await until([&] { return after_restart.rowCount() == 2; }, "An empty page stopped automatic pagination");
+    expect(!after_restart.canFetchMore() && restarted.last_query.cursor == "last" && restarted.page_attempts == 2,
+        "Retry lost the continuation or pagination did not stop at the last page");
+    after_restart.preview("one", false);
     after_restart.setTab(ModelHubModel::Installed);
     co_await until([&] { return after_restart.rowCount() == 1; }, "No installed inventory without a fit runtime");
     after_restart.select(key(restarted.installed.value));

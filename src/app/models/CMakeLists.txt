@@ -17,6 +17,8 @@ add_library(gloriosus-ui-models STATIC
     mcpmodel.cpp
     mcpmodel.h
     modelcatalog.h
+    statusmessages.cpp
+    statusmessages.h
     themes.cpp
     themes.h
 )

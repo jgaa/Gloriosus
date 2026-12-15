@@ -219,6 +219,9 @@ bool contains_modality(const std::vector<Modality> &choices, Modality modality)
 
 bool matches_modalities(const ModalityCombination &combination, const ModelCapabilityFilter &filter)
 {
+    if (filter.input_alone && (!filter.input || std::ranges::any_of(combination.requiredInput,
+            [&](Modality input) { return input != *filter.input; })))
+        return false;
     return (!filter.input || contains_modality(combination.requiredInput, *filter.input) ||
             contains_modality(combination.optionalInput, *filter.input)) &&
         (!filter.output || contains_modality(combination.output, *filter.output));
@@ -227,7 +230,7 @@ bool matches_modalities(const ModalityCombination &combination, const ModelCapab
 bool supports(const RepositoryModel &model, const ModelCapabilityFilter &filter)
 {
     return std::ranges::any_of(model.advertised_operations, [&](const auto &operation) {
-        if (operation.operation != filter.operation)
+        if (!filter.any_operation && operation.operation != filter.operation)
             return false;
         if (filter.feature && !std::ranges::any_of(operation.features, [&](const auto &feature) {
                 return feature.feature == filter.feature && feature.support == Support::Supported;
@@ -357,6 +360,14 @@ RepositoryModel read_model(const QJsonObject &row, ModelRepositoryId repository)
     if (!valid_entry(entry))
         return result;
     result.id = {repository, entry};
+    QByteArray page{"https://huggingface.co"};
+    bool safe = !entry.startsWith("api/") && !entry.contains("--") && !entry.endsWith(".git");
+    for (const auto &part : entry.split(u'/')) {
+        safe &= !part.endsWith(u'.') && !part.endsWith(u'-');
+        page += "/" + QUrl::toPercentEncoding(part);
+    }
+    if (safe)
+        result.web_page = QUrl::fromEncoded(page, QUrl::StrictMode);
     result.name = entry.section(u'/', -1);
     result.publisher = row.value("author").toString().left(160);
     if (result.publisher.isEmpty() && entry.contains(u'/'))
@@ -412,7 +423,7 @@ bool matches(const RepositoryModel &model, const ModelSearchQuery &query)
 QString remote_pipeline(const std::vector<ModelCapabilityFilter> &capabilities)
 {
     for (const auto &filter : capabilities) {
-        if (filter.match != ModelFilterMatch::Require)
+        if (filter.match != ModelFilterMatch::Require || filter.any_operation || filter.input_alone)
             continue;
         const Pipeline *only = nullptr;
         for (const auto &pipeline : pipelines) {

@@ -3,6 +3,11 @@ target_link_libraries(logmodel_test PRIVATE gloriosus-ui-models logfault::logfau
 add_test(NAME logmodel COMMAND logmodel_test)
 set_tests_properties(logmodel PROPERTIES TIMEOUT 10)
 
+qt_add_executable(status_messages_test status_messages_test.cpp)
+target_link_libraries(status_messages_test PRIVATE gloriosus-ui-models Qt6::Gui)
+add_test(NAME status_messages COMMAND status_messages_test)
+set_tests_properties(status_messages PROPERTIES TIMEOUT 10)
+
 qt_add_executable(themes_test themes_test.cpp)
 target_link_libraries(themes_test PRIVATE gloriosus-ui-models Qt6::Quick Qt6::QuickControls2)
 if(TARGET gloriosus_kde_colors)

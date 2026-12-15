@@ -8,6 +8,7 @@
 #include <QVariantMap>
 #include <array>
 #include <list>
+#include <functional>
 
 namespace gloriosus {
 
@@ -17,6 +18,8 @@ class ModelHubModel final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QVariantList repositories READ repositories NOTIFY repositoriesChanged)
     Q_PROPERTY(QString repository READ repository NOTIFY repositoryChanged)
+    Q_PROPERTY(QString defaultFormat READ defaultFormat CONSTANT)
+    Q_PROPERTY(QVariantMap defaultRules READ defaultRules CONSTANT)
     Q_PROPERTY(QVariantMap searchOptions READ searchOptions NOTIFY repositoryChanged)
     Q_PROPERTY(QVariantMap searchStatus READ searchStatus NOTIFY searchChanged)
     Q_PROPERTY(QVariantMap detail READ detail NOTIFY detailChanged)
@@ -36,16 +39,21 @@ public:
     enum Tab { Discover, Installed, Downloads };
     Q_ENUM(Tab)
 
-    ModelHubModel(IModelHub &hub, IEventSource &events);
+    using Launcher = std::function<bool(const QUrl &)>;
+    ModelHubModel(IModelHub &hub, IEventSource &events, Launcher launcher = {});
     ~ModelHubModel() override;
     QCoro::Task<void> shutdown();
 
     int rowCount(const QModelIndex &parent = {}) const override;
+    bool canFetchMore(const QModelIndex &parent = {}) const override;
+    void fetchMore(const QModelIndex &parent = {}) override;
     QVariant data(const QModelIndex &index, int role) const override;
     QHash<int, QByteArray> roleNames() const override;
 
     QVariantList repositories() const;
     QString repository() const { return repository_; }
+    QString defaultFormat() const { return QStringLiteral("gguf"); }
+    QVariantMap defaultRules() const;
     QVariantMap searchOptions() const;
     QVariantMap searchStatus() const;
     QVariantMap detail() const;
@@ -66,7 +74,10 @@ public:
     Q_INVOKABLE void setTab(int tab);
     Q_INVOKABLE void setRepository(const QString &key);
     Q_INVOKABLE void search(const QVariantMap &filters);
-    Q_INVOKABLE void more();
+    Q_INVOKABLE void retrySearch();
+    Q_INVOKABLE void preview(const QString &entry, bool wanted);
+    Q_INVOKABLE void openBrowser(const QString &entry);
+    Q_INVOKABLE void followPackage(const QString &entry, const QString &variant);
     Q_INVOKABLE void select(const QString &key);
     Q_INVOKABLE void selectVariant(const QString &key);
     Q_INVOKABLE void setRuntime(const QString &key);
@@ -90,7 +101,7 @@ signals:
 
 private:
     using FitTarget = std::variant<ModelPackageId, InstalledPackageId>;
-    enum Role { KeyRole = Qt::UserRole + 1, LabelRole, SubtitleRole };
+    enum Role { KeyRole = Qt::UserRole + 1, LabelRole, SubtitleRole, CardRole };
 
     const ModelRepositoryInfo *currentRepository() const;
     const ModelFitRuntime *currentRuntime() const;
@@ -100,6 +111,8 @@ private:
     void track(QCoro::Task<void> task);
     void setError(QString text);
     void updateRows();
+    void requestPage();
+    void refillIfNeeded();
     void refreshSelection();
     void invalidateFit();
     void startFit();
@@ -115,6 +128,23 @@ private:
     QCoro::Task<void> enqueue(ModelPackageId package);
     QCoro::Task<void> control(ModelDownloadId job, QString action);
 
+    struct Preview {
+        std::optional<RepositoryModelDetails> details;
+        QHash<QString, ModelFitEstimate> fits;
+        QString error;
+    };
+    void resetPreviews(bool clear);
+    void pump();
+    QCoro::Task<void> inspect(RepositoryModelId id, ModelFitRequest request, std::stop_token stop);
+    QVariantMap card(const RepositoryModel &row) const;
+    QVariantMap packageAction(const ModelPackage &package) const;
+    QUrl page(const QString &entry) const;
+    Launcher launcher_;
+    QVariantMap filters_{{"rules", defaultRules()}, {"format", defaultFormat()}};
+    QHash<QString, Preview> previews_;
+    QSet<QString> wanted_;
+    QHash<QString, std::stop_source> inspecting_;
+    int running_ = 0;
     IModelHub &hub_;
     QTimer snapshot_timer_;
     std::list<QCoro::Task<void>> tasks_;

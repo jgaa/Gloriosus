@@ -15,11 +15,14 @@ struct ModelFitRuntime {
         QString key;
         QString name;
         bool shared_memory = false;
+        std::optional<quint64> vram_bytes;
     };
     QString key;
     QString name;
     std::vector<Device> devices;
     std::vector<ParameterDescriptor> workload_parameters;
+    std::optional<quint64> ram_bytes;
+    QString default_device;
 };
 
 struct ModelFitRequest {

@@ -18,6 +18,8 @@ struct ModelCapabilityFilter {
     std::optional<Modality> output;
     std::optional<OperationDescriptor::Feature> feature;
     ModelFilterMatch match = ModelFilterMatch::Require;
+    bool input_alone = false; ///< The specified input suffices without any other input.
+    bool any_operation = false; ///< Match this row against any single operation.
     bool operator==(const ModelCapabilityFilter &) const = default;
 };
 
@@ -43,6 +45,7 @@ struct ModelRepositoryInfo {
     QStringList formats; ///< Formats supported by the search filter.
     std::vector<ModelSearchSort> retrieved_result_sorts;
     std::vector<std::pair<ModelSearchSort, QString>> sort_labels; ///< Optional provider-specific meanings.
+    QString web_host; ///< Approved HTTPS host for canonical model pages, or empty.
 };
 
 struct RepositoryModelPage {

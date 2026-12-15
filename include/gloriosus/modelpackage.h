@@ -3,6 +3,7 @@
 #include "model.h"
 
 #include <QDateTime>
+#include <QUrl>
 #include <optional>
 #include <vector>
 
@@ -67,6 +68,7 @@ struct RepositoryModel {
     std::optional<quint64> lifetime_downloads;
     std::optional<quint64> likes;
     std::optional<double> trending_score;
+    std::optional<QUrl> web_page;
 };
 
 /** @brief Component in a package. relative_path is a logical member name.

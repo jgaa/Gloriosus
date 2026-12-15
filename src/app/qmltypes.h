@@ -8,6 +8,7 @@
 #include "modelhubmodel.h"
 #include "mcpmodel.h"
 #include "themes.h"
+#include "statusmessages.h"
 #include "proxymodel.h"
 #include "searchmodel.h"
 #include "voicemodel.h"
@@ -95,6 +96,13 @@ struct VoiceModelQml {
     QML_FOREIGN(VoiceModel)
     QML_NAMED_ELEMENT(VoiceModel)
     QML_UNCREATABLE("The application owns the voice model")
+};
+
+struct StatusMessagesQml {
+    Q_GADGET
+    QML_FOREIGN(StatusMessages)
+    QML_NAMED_ELEMENT(StatusMessages)
+    QML_UNCREATABLE("The application owns the status messages")
 };
 
 struct ThemesQml {
