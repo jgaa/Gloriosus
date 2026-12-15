@@ -210,25 +210,6 @@ void configureWhisperLogging()
 
 }
 
-ModelArtifact whisperWeights(WhisperModel model)
-{
-    struct Entry {
-        const char *filename;
-        qint64 size;
-        const char *sha256;
-    };
-    // SHA-256 values are the Git LFS object IDs in ggerganov/whisper.cpp.
-    static constexpr Entry catalog[]{
-        {"ggml-small.bin", 487601967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"},
-        {"ggml-medium.bin", 1533763059, "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"},
-        {"ggml-large-v3.bin", 3095033483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"}
-    };
-    const auto &entry = catalog[static_cast<int>(model)];
-    const auto filename = QString::fromLatin1(entry.filename);
-    return {filename, QUrl(QStringLiteral("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/") + filename),
-        entry.size, QByteArray::fromHex(entry.sha256)};
-}
-
 QList<std::pair<QString, QString>> whisperLanguages()
 {
     QList<std::pair<QString, QString>> result;

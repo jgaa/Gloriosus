@@ -11,7 +11,6 @@
 namespace gloriosus {
 
 void configureWhisperLogging();
-ModelArtifact whisperWeights(WhisperModel model);
 QList<std::pair<QString, QString>> whisperLanguages();
 
 struct TranscriptionRange {

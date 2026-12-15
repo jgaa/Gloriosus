@@ -8,6 +8,7 @@
 #include "inference/accounting.h"
 #include "inference/inference_service.h"
 #include "models/model_service.h"
+#include "models/package_store.h"
 #include "media/transcript_cleanup.h"
 #include "storage/database.h"
 #include "translation/service.h"
@@ -408,6 +409,17 @@ QCoro::Task<void> check_embedded(QString path, QString model_file, QString split
     co_await models->configureLocalGroup(helpers);
     co_await models->configureLocalModel(second_id, helpers.id, {});
 
+    const auto hub = make_model_hub(path);
+    const auto inventory = co_await hub->installedPackages();
+    const auto second_package = std::ranges::find_if(inventory, [](const auto &package) {
+        return package.layout.files.size() == 1 && package.layout.files.front().relative_path == "second.gguf";
+    });
+    expect(second_package != inventory.end(), "Missing fit package for the second model.");
+    const ModelFitRequest fit_request{"local-llama", "cpu", {}};
+    const auto before_load = co_await hub->estimateFit(second_package->id, fit_request);
+    expect(before_load.ram.required_bytes.has_value() || before_load.ram.known_bytes.has_value(),
+        "Fit inspection did not account for the installed tensor data.");
+
     inference::Accounting accounting(path);
     execution::Registry registry;
     auto service = inference::make_service(path, registry, accounting, {}, {}, models.get());
@@ -434,6 +446,8 @@ QCoro::Task<void> check_embedded(QString path, QString model_file, QString split
     co_await cold_first;
     co_await cold_second;
     expect(models->localModelState(first_id) == u"ready", "Concurrent cold acquisitions did not retain the model.");
+    const auto after_load = co_await hub->estimateFit(second_package->id, fit_request);
+    expect(before_load == after_load, "Fit estimate changed when another model loaded.");
     co_await invoke(first_id, true);
 #ifdef Q_OS_LINUX
     QFile mappings(QStringLiteral("/proc/self/maps"));

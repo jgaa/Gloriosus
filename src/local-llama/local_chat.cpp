@@ -1,6 +1,7 @@
 #include "server-context.h"
 
 #include "local_chat.h"
+#include "llama_load_parameters.h"
 #include "llama_runtime.h"
 #include <QCoroFuture>
 #include <QCoroTimer>
@@ -95,7 +96,7 @@ private:
     static common_params parameters(const LocalModelConfig &config, const LoadOptions &options)
     {
         initialize_runtime();
-        common_params params;
+        auto params = load_parameters(options);
         if (config.files.isEmpty())
             throw std::invalid_argument{"The embedded model has no registered files."};
         // Check every persisted reference before asking the loader to open or mmap it.
@@ -113,16 +114,6 @@ private:
         const auto threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
         params.cpuparams.n_threads = options.threads.value_or(threads);
         params.cpuparams_batch.n_threads = params.cpuparams.n_threads;
-        params.n_parallel = options.slot_count.value_or(1);
-        if (options.context)
-            params.n_ctx = *options.context;
-        if (options.gpu_layers)
-            params.n_gpu_layers = *options.gpu_layers;
-        using Flash = LoadOptions::FlashAttention;
-        if (options.flash_attention == Flash::Enabled)
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        else if (options.flash_attention == Flash::Disabled)
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         params.cache_prompt = false;
         params.cache_ram_mib = 0;
         params.slot_prompt_similarity = 0;

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model_download.h"
+#include "pinnedmodeldownload.h"
 #include "media/transcript_cleanup.h"
 
 #include <QFileSystemWatcher>
@@ -40,7 +40,7 @@ class TranscriptCleanupSettings final : public QObject {
 
 public:
     TranscriptCleanupSettings(TranscriptCleanup &service, IEventSource &events, QSettings &settings,
-        QString directory);
+        QString directory, IModelHub &hub);
     QCoro::Task<void> shutdown();
 
     QVariantList models() const;
@@ -49,8 +49,8 @@ public:
     bool presetSelected() const;
     bool ready() const { return selection().has_value(); }
     bool downloadAvailable() const;
-    bool downloading() const { return download_.active(); }
-    bool registering() const { return registering_; }
+    bool downloading() const { return download_.active() && !registering(); }
+    bool registering() const;
     double downloadProgress() const { return progress_; }
     QString status() const;
     QString error() const { return error_; }
@@ -64,25 +64,19 @@ signals:
 
 private:
     QCoro::Task<void> refresh();
-    QCoro::Task<void> registerDownloaded(QString key);
-    void downloadFinished(bool installed, QString error);
 
     TranscriptCleanup &service_;
     QSettings &settings_;
     QString directory_;
-    ModelDownload download_;
+    PinnedModelDownload download_;
     QTimer refresh_timer_;
     QFileSystemWatcher file_watcher_;
     TranscriptCleanupCatalog catalog_;
     QSet<QString> installed_;
     std::optional<QCoro::Task<void>> refresh_task_;
-    std::optional<QCoro::Task<void>> install_task_;
-    std::stop_source install_stop_;
-    QString transfer_;
     QString error_;
     double progress_ = 0;
     bool refreshing_ = false;
-    bool registering_ = false;
     bool refresh_pending_ = false;
     bool closing_ = false;
 };

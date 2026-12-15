@@ -4,9 +4,19 @@
 #include "modelpackage.h"
 
 #include <QCoroTask>
+#include <QStringList>
 #include <stop_token>
 
 namespace gloriosus {
+
+/** @brief Backend-only input. Local paths are resolved by the package inventory,
+ *  in layout order. An empty path list denotes a repository manifest.
+ */
+struct ModelFitPackage {
+    ModelPackageLayout layout;
+    std::optional<InstalledPackageId> installed;
+    QStringList local_paths;
+};
 
 /** @brief Passive runtime compatibility and fit. The runtime adapter owns the
  *  format rules and consumes stable machine budgets supplied by the backend.
@@ -16,8 +26,9 @@ class ILocalModelRuntime {
 public:
     virtual ~ILocalModelRuntime() = default;
 
-    virtual ModelFitRuntime info() const = 0;
-    virtual QCoro::Task<ModelFitEstimate> estimateFit(ModelPackageLayout layout,
+    virtual QString key() const = 0;
+    virtual QCoro::Task<ModelFitRuntime> info() const = 0;
+    virtual QCoro::Task<ModelFitEstimate> estimateFit(ModelFitPackage package,
         ModelFitRequest request, std::stop_token cancellation) = 0;
 };
 

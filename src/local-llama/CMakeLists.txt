@@ -53,12 +53,14 @@ target_link_libraries(gloriosus-llama-runtime PRIVATE llama-common)
 
 add_library(gloriosus-llama-discovery STATIC
     gguf_discovery.cpp
+    llama_fit.cpp
     local_profile.cpp
 )
 target_compile_features(gloriosus-llama-discovery PRIVATE cxx_std_20)
+target_include_directories(gloriosus-llama-discovery PRIVATE "${llama_source_dir}/src")
 target_link_libraries(gloriosus-llama-discovery
     PUBLIC gloriosus-api
-    PRIVATE gloriosus-llama-runtime ggml Qt6::Concurrent QCoro6::Core
+    PRIVATE gloriosus-llama-runtime llama-common ggml Qt6::Concurrent QCoro6::Core logfault::logfault
 )
 
 add_library(gloriosus-llama-chat STATIC local_chat.cpp)

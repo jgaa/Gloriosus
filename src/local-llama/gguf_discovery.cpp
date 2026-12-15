@@ -2,6 +2,7 @@
 #include "llama_runtime.h"
 
 #include <gguf.h>
+#include <common.h>
 
 #include <QCoroFuture>
 #include <QCryptographicHash>
@@ -17,6 +18,8 @@
 #include <QtEndian>
 
 #include <stdexcept>
+#include <limits>
+#include <regex>
 
 namespace gloriosus::local_llama {
 namespace {
@@ -182,18 +185,99 @@ QStringList ordered_files(QStringList files, quint64 declared_count)
     return files;
 }
 
-GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context)
+quint64 scalar(const gguf_context *metadata, const QByteArray &key, quint64 fallback = 0)
+{
+    const auto id = gguf_find_key(metadata, key.constData());
+    if (id < 0)
+        return fallback;
+    if (gguf_get_kv_type(metadata, id) == GGUF_TYPE_ARRAY)
+        return 0; // Per-layer geometry requires a separate estimator.
+    return unsigned_value(metadata, key.constData()).value_or(0);
+}
+
+void add_bytes(quint64 &total, quint64 bytes)
+{
+    require(bytes <= std::numeric_limits<quint64>::max() - total, "GGUF tensor sizes overflow.");
+    total += bytes;
+}
+
+GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context,
+    GgufMemoryInfo *memory = nullptr)
 {
     require(!model.files.empty() && model.files.size() <= max_shards, "Register a GGUF model file first.");
     resolve_directory(model, context);
     const auto first = inspect_file(model.files.front(), context);
     const auto architecture = string_value(first.get(), "general.architecture");
     const auto type = string_value(first.get(), "general.type");
-    require(!architecture.empty() && architecture.size() <= 64 && !projector(first.get()) &&
-                type != "adapter" && type != "projector" && type != "imatrix",
-            "The primary GGUF file does not describe a supported model.");
+    if (projector(first.get()) || type == "adapter" || type == "projector" || type == "imatrix") {
+        if (memory) {
+            memory->incompatible = true;
+            return {};
+        }
+        throw std::invalid_argument{"The primary GGUF file does not describe a supported model."};
+    }
+    require(!architecture.empty() && architecture.size() <= 64,
+        "The primary GGUF file is missing its model architecture.");
     const auto count = unsigned_value(first.get(), "split.count").value_or(1);
     model.files = ordered_files(std::move(model.files), count);
+    if (memory) {
+        memory->architecture = QString::fromUtf8(architecture);
+        const auto prefix = architecture.toByteArray() + '.';
+        memory->context = scalar(first.get(), prefix + "context_length");
+        memory->embedding = scalar(first.get(), prefix + "embedding_length");
+        memory->feed_forward = std::max({scalar(first.get(), prefix + "feed_forward_length"),
+            scalar(first.get(), prefix + "expert_feed_forward_length"),
+            scalar(first.get(), prefix + "expert_shared_feed_forward_length")});
+        memory->heads = scalar(first.get(), prefix + "attention.head_count");
+        memory->kv_heads = scalar(first.get(), prefix + "attention.head_count_kv", memory->heads);
+        const auto head_width = memory->heads ? memory->embedding / memory->heads : 0;
+        memory->key_length = scalar(first.get(), prefix + "attention.key_length", head_width);
+        memory->value_length = scalar(first.get(), prefix + "attention.value_length", head_width);
+        const auto tokens = gguf_find_key(first.get(), "tokenizer.ggml.tokens");
+        if (tokens >= 0 && gguf_get_kv_type(first.get(), tokens) == GGUF_TYPE_ARRAY)
+            memory->vocabulary = gguf_get_arr_n(first.get(), tokens);
+        const auto layers = scalar(first.get(), prefix + "block_count");
+        if (layers > 0 && layers <= 1024) {
+            memory->layers.resize(layers);
+            memory->complete = true;
+        }
+    }
+
+    quint64 token_embedding = 0;
+    bool has_output = false;
+    const auto account_tensors = [&](const gguf_context *metadata) {
+        if (!memory)
+            return;
+        static const std::regex expert{LLM_FFN_EXPS_REGEX};
+        for (qint64 index = 0; index < gguf_get_n_tensors(metadata); ++index) {
+            check_interrupted(context);
+            const QByteArrayView name{gguf_get_tensor_name(metadata, index)};
+            const auto bytes = gguf_get_tensor_size(metadata, index);
+            add_bytes(memory->tensor_bytes, bytes);
+            if (name.startsWith("blk.")) {
+                const auto separator = name.indexOf('.', 4);
+                bool ok = false;
+                const auto layer = separator > 4 ? name.sliced(4, separator - 4).toByteArray().toUInt(&ok) : 0;
+                if (ok && layer < memory->layers.size()) {
+                    auto &row = memory->layers[layer];
+                    add_bytes(row.weights, bytes);
+                    if (std::regex_search(name.begin(), name.end(), expert))
+                        add_bytes(row.experts, bytes);
+                    continue;
+                }
+                memory->complete = false;
+            }
+            if (name.startsWith("output.") || name.startsWith("output_norm.")) {
+                add_bytes(memory->output_weights, bytes);
+                has_output |= name == "output.weight";
+            } else {
+                add_bytes(memory->host_weights, bytes);
+                if (name == "token_embd.weight")
+                    token_embedding = bytes;
+            }
+        }
+    };
+    account_tensors(first.get());
     if (count > 1) {
         const auto total = unsigned_value(first.get(), "split.tensors.count");
         require(unsigned_value(first.get(), "split.no") == 0 && total && *total <= max_tensors,
@@ -220,9 +304,12 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
                     unsigned_value(part.get(), "split.tensors.count") == total,
                     "The registered GGUF parts do not belong to one ordered split model.");
             add_tensors(part.get());
+            account_tensors(part.get());
         }
         require(static_cast<quint64>(tensor_names.size()) == *total, "The GGUF parts disagree with the total tensor count.");
     }
+    if (memory && !has_output)
+        memory->tied_output = token_embedding;
 
     ModelDescriptor descriptor;
     descriptor.id = model.id;
@@ -249,6 +336,8 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
     if (model.projector) {
         const auto projection = inspect_file(*model.projector, context);
         require(projector(projection.get()), "The registered projector is not a GGUF projector.");
+        if (memory)
+            memory->projector_bytes = static_cast<quint64>(QFileInfo(*model.projector).size());
         for (const auto *key : {"clip.has_vision_encoder", "clip.has_audio_encoder"}) {
             const auto id = gguf_find_key(projection.get(), key);
             if (id >= 0 && gguf_get_kv_type(projection.get(), id) == GGUF_TYPE_BOOL)
@@ -264,6 +353,14 @@ bool is_projector_file(const QString &path, const ExecutionContext &context)
 {
     initialize_logging();
     return projector(inspect_file(path, context).get());
+}
+
+GgufMemoryInfo inspect_memory(LocalModelConfig model, const ExecutionContext &context)
+{
+    initialize_logging();
+    GgufMemoryInfo result;
+    inspect_model(std::move(model), {}, context, &result);
+    return result;
 }
 
 QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionContext context)

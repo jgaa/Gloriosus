@@ -1,0 +1,312 @@
+#include "modelhubmodel.h"
+
+#include <gloriosus/ieventsource.h>
+
+#include <QCoroTimer>
+#include <QColor>
+#include <QGuiApplication>
+#include <QQmlComponent>
+#include <QQmlEngine>
+#include <QQmlExtensionPlugin>
+#include <QQmlProperty>
+#include <QQuickItem>
+#include <QQuickStyle>
+#include <QQuickWindow>
+#include <QTemporaryDir>
+#include <QUrl>
+
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+
+Q_IMPORT_QML_PLUGIN(GloriosusQmlPlugin)
+
+namespace {
+
+using namespace gloriosus;
+using State = ModelDownloadStatus::State;
+
+void expect(bool condition, const char *description)
+{
+    if (!condition)
+        throw std::runtime_error{description};
+}
+
+template<typename Predicate>
+QCoro::Task<void> until(Predicate predicate, const char *description)
+{
+    for (int attempt = 0; attempt < 150 && !predicate(); ++attempt) {
+        QTimer timer;
+        timer.setSingleShot(true);
+        timer.start(10);
+        co_await qCoro(timer).waitForTimeout();
+    }
+    expect(predicate(), description);
+}
+
+QString key(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
+
+ModelPackageLayout layout(quint64 size)
+{
+    return {"gguf", "example", "Q4", {{"weights.gguf", "weights", size}}};
+}
+
+class Fixture final : public IModelHub {
+public:
+    explicit Fixture(IEventSource &events, bool runtime = true) : events{events}, runtime{runtime} {}
+
+    QCoro::Task<std::vector<ModelRepositoryInfo>> repositories() override
+    {
+        co_return std::vector<ModelRepositoryInfo>{{repo, "Fixture",
+            {ModelSearchSort::Created, ModelSearchSort::Downloads}, {ModelSearchFilter::Name},
+            {ModelSearchFilter::Architecture, ModelSearchFilter::Alignment, ModelSearchFilter::Downloads,
+             ModelSearchFilter::Operation, ModelSearchFilter::Modality}, {}, {},
+            {{ModelSearchSort::Downloads, "Weekly downloads"}}}};
+    }
+
+    QCoro::Task<RepositoryModelPage> search(ModelRepositoryId repository, ModelSearchQuery query,
+        std::stop_token stop) override
+    {
+        expect(repository == repo, "The selected repository was not passed to search");
+        if (query.text == u"slow") {
+            QTimer timer;
+            timer.setSingleShot(true);
+            timer.start(40);
+            co_await qCoro(timer).waitForTimeout();
+            search_cancelled = stop.stop_requested();
+            co_return RepositoryModelPage{{model("stale")}};
+        }
+        last_query = query;
+        RepositoryModelPage result{{model("one"), model("two")}, {}, RepositoryModelPage::Coverage::RetrievedResults};
+        co_return result;
+    }
+
+    QCoro::Task<RepositoryModelDetails> details(RepositoryModelId id, std::stop_token stop) override
+    {
+        if (id.entry == u"two" && slow_details) {
+            QTimer timer;
+            timer.setSingleShot(true);
+            timer.start(40);
+            co_await qCoro(timer).waitForTimeout();
+            details_cancelled = stop.stop_requested();
+        }
+        const auto revision = QStringLiteral("immutable-revision");
+        const auto item = model(id.entry);
+        std::vector<ModelPackage> packages;
+        if (id.entry == u"one") {
+            packages = {{{id, revision, "unknown"}, "Unknown", layout(10)},
+                        {{id, revision, "hybrid"}, "Hybrid", layout(20)},
+                        {{id, revision, "gpu"}, "Full GPU", layout(30)},
+                        {{id, revision, "too-large"}, "Too large", layout(40)}};
+        } else {
+            packages = {{{id, revision, "too-large"}, "Too large", layout(40)}};
+        }
+        co_return RepositoryModelDetails{item, std::move(packages), revision, {}};
+    }
+
+    QCoro::Task<std::vector<InstalledModelPackage>> installedPackages() override
+    {
+        co_return std::vector<InstalledModelPackage>{packages};
+    }
+
+    QCoro::Task<std::vector<ModelDownloadStatus>> downloads() override
+    {
+        co_return std::vector<ModelDownloadStatus>{jobs};
+    }
+
+    QCoro::Task<ModelDownloadId> enqueueDownload(ModelPackageId package) override
+    {
+        const auto id = ModelDownloadId{QUuid::createUuid()};
+        jobs.insert(jobs.begin(), {id, std::move(package), State::Downloading, 10, 30});
+        emit events.eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{id}});
+        co_return id;
+    }
+
+    QCoro::Task<void> pauseDownload(ModelDownloadId job) override { change(job, State::Paused); co_return; }
+    QCoro::Task<void> resumeDownload(ModelDownloadId job) override { change(job, State::Downloading); co_return; }
+    QCoro::Task<void> cancelDownload(ModelDownloadId job) override { change(job, State::Cancelled); co_return; }
+
+    QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() override
+    {
+        std::vector<ModelFitRuntime> runtimes;
+        if (runtime) {
+            runtimes.push_back({"fixture", "Fixture fit", {{"gpu", "Fixture GPU", false}},
+                {{"context", "Total context", {}, {{"type", "integer"}, {"minimum", 1}, {"maximum", 65536}},
+                  {}, {}, Support::Supported}}});
+        }
+        co_return runtimes;
+    }
+
+    QCoro::Task<ModelFitEstimate> estimateFit(std::variant<ModelPackageId, InstalledPackageId> target,
+        ModelFitRequest request, std::stop_token) override
+    {
+        ++fit_requests;
+        ModelFitEstimate fit;
+        fit.compatibility = Support::Supported;
+        fit.workload = request.workload;
+        const auto *remote = std::get_if<ModelPackageId>(&target);
+        if (remote && remote->variant == u"gpu") {
+            const bool long_context = request.workload.value("context").toInt() > 4096;
+            fit.vram = {long_context ? ModelFitStatus::Exceeds : ModelFitStatus::Fits, 200, 300};
+            fit.gpu_host_ram = ModelMemoryFit{ModelFitStatus::Fits, 50, 300};
+        }
+        if (remote && remote->variant == u"hybrid") {
+            fit.hybrid = ModelFitEstimate::Hybrid{{ModelFitStatus::Fits, 50, 300},
+                {ModelFitStatus::Fits, 100, 200}, "mixed", {}, 4, false};
+        }
+        if (remote && remote->variant == u"too-large")
+            fit.out_of_scope = true;
+        co_return fit;
+    }
+
+    void change(ModelDownloadId id, State state)
+    {
+        const auto it = std::ranges::find(jobs, id, &ModelDownloadStatus::id);
+        expect(it != jobs.end(), "Unknown fixture job");
+        it->state = state;
+        emit events.eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{id}});
+    }
+
+    RepositoryModel model(QString entry) const
+    {
+        return {.id = {repo, entry}, .name = entry, .publisher = "Fixture publisher"};
+    }
+
+    const ModelRepositoryId repo{QUuid::createUuid()};
+    const InstalledPackageId installed{QUuid::createUuid()};
+    IEventSource &events;
+    bool runtime;
+    bool slow_details = true, search_cancelled = false, details_cancelled = false;
+    int fit_requests = 0;
+    ModelSearchQuery last_query;
+    std::vector<InstalledModelPackage> packages{{installed, "Verified external package",
+        InstalledModelPackage::Origin::ExternalFile, {}, layout(30), true}};
+    std::vector<ModelDownloadStatus> jobs;
+};
+
+QCoro::Task<void> desktop()
+{
+    IEventSource events;
+    Fixture service{events};
+    ModelHubModel model{service, events};
+    QTemporaryDir profile;
+    expect(profile.isValid(), "Could not create a temporary settings profile");
+    QQmlEngine engine;
+    QQmlComponent component{&engine};
+    component.loadFromModule("Gloriosus", "SettingsPane");
+    co_await until([&] { return !component.isLoading(); }, "Hub QML module did not load");
+    if (component.isError())
+        throw std::runtime_error(component.errorString().toStdString());
+
+    QQuickWindow window;
+    window.resize(950, 720);
+    auto settings = std::unique_ptr<QQuickItem>{qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+        {"preferencesUrl", QUrl::fromLocalFile(profile.filePath("preferences.ini"))},
+        {"modelHub", QVariant::fromValue(&model)}, {"section", QStringLiteral("models")},
+        {"uiScale", 1.0}, {"defaultInternalLevel", QStringLiteral("info")}, {"scales", QVariantList{100, 150}},
+        {"scaleIndex", 0}, {"sidebarCollapsed", false}, {"themeId", QStringLiteral("Coffee")},
+        {"colorMode", 1}, {"width", 950}, {"height", 720}
+    }))};
+    expect(bool(settings), "The Settings pane could not be created");
+    settings->setParentItem(window.contentItem());
+    window.show();
+    auto *models = settings->findChild<QQuickItem *>("settings-models");
+    auto *hub = settings->findChild<QQuickItem *>("settings-hub");
+    auto *assistants = settings->findChild<QQuickItem *>("settings-assistants");
+    auto *item = settings->findChild<QQuickItem *>("pane-hub");
+    expect(models && hub && assistants && hub->property("label").toString() == "Models Hub",
+        "Models Hub is missing from the Settings navigator");
+    co_await until([&] { return models->y() < hub->y() && hub->y() < assistants->y(); },
+        "Models Hub must follow Models in the Settings navigator");
+    expect(item && !item->isVisible(), "Models Hub must have its own Settings page");
+    expect(QMetaObject::invokeMethod(hub, "clicked"), "Could not select Models Hub");
+    expect(item->isVisible() && settings->property("section").toString() == "hub",
+        "Selecting Models Hub did not show the Hub pane");
+    co_await until([&] { return model.rowCount() == 2; }, "Initial repository browse failed");
+
+    const auto sorts = model.searchOptions().value("sorts").toList();
+    expect(sorts.size() == 2 && sorts.back().toMap().value("label") == "Weekly downloads",
+        "Unsupported sort leaked into the UI or the sort lost its provider meaning");
+    model.search({{"text", "slow"}});
+    model.search({{"sort", int(ModelSearchSort::Likes)}, {"downloads", "100"}, {"architecture", 1},
+        {"uncensored", 1}, {"abliterated", 2}, {"operation", int(Operation::Generate)}, {"output", int(Modality::Image)}});
+    co_await until([&] { return service.search_cancelled; }, "Superseded search was not cancelled");
+    expect(model.rowCount() == 2 && !service.last_query.capabilities.empty() && service.last_query.sort == ModelSearchSort::Created &&
+        service.last_query.minimum_downloads == 100 && service.last_query.architecture == ModelArchitecture::MixtureOfExperts &&
+        service.last_query.uncensored == ModelFilterMatch::Require && service.last_query.abliterated == ModelFilterMatch::Exclude &&
+        service.last_query.capabilities.front().output == Modality::Image &&
+        model.searchStatus().value("partial").toBool(), "Filters, coverage or sort fallback were lost");
+
+    model.select("two");
+    model.select("one");
+    co_await until([&] { return service.details_cancelled; }, "Superseded detail was not cancelled");
+    expect(model.detail().value("title") == "one" && model.variants().size() == 3 && model.recommendedVariant() == "gpu",
+        "Details accepted a stale result or failed to hide an unsuitable variant");
+    model.setShowUnsuitable(true);
+    expect(model.variants().size() == 4, "Unsuitable override failed");
+    model.setShowUnsuitable(false);
+    model.setDevice("gpu");
+    model.setWorkload("context", "8192");
+    expect(model.recommendedVariant() == "hybrid", "A feasible hybrid should outrank an unknown or exceeding GPU plan");
+    model.selectVariant("unknown");
+    expect(model.selectedVariant() == "unknown" &&
+        model.detail().value("fit").toMap().value("plan") == "Fit unknown", "Unknown fit should remain selectable");
+
+    const auto before = model.detail().value("fit");
+    const auto requests = service.fit_requests;
+    emit events.eventReceived(BackendEvent{BackendEvent::ModelsChanged{}});
+    emit events.eventReceived(BackendEvent{BackendEvent::ModelAvailabilityChanged{{}, true}});
+    settings->setWidth(550);
+    settings->setProperty("uiScale", 1.5);
+    expect(QQmlProperty::write(item, "palette.window", QColor(Qt::black), &engine) &&
+        QQmlProperty::write(item, "palette.windowText", QColor(Qt::white), &engine), "Could not apply the dark palette");
+    QCoreApplication::processEvents();
+    expect(item->property("compact").toBool() && model.selectedKey() == "one" && model.selectedVariant() == "unknown" &&
+        model.detail().value("fit") == before && service.fit_requests == requests,
+        "Theme, scale or model events changed the selection or fit");
+    model.install("one", "immutable-revision", "hybrid");
+    co_await until([&] { return model.detail().value("state") == "Downloading"; }, "Install did not create a visible job");
+    expect(service.jobs.front().package.variant == "hybrid" && model.detail().value("remaining").isValid(),
+        "Install did not preserve the explicitly chosen variant or show remaining bytes");
+    expect(QMetaObject::invokeMethod(models, "clicked") && !item->isVisible() &&
+        service.jobs.front().state == State::Downloading, "Leaving Models Hub interrupted the transfer");
+    expect(QMetaObject::invokeMethod(hub, "clicked") && item->isVisible(), "Could not return to Models Hub");
+    model.controlDownload("pause");
+    co_await until([&] { return model.detail().value("state") == "Paused"; }, "Pause was not reflected in the snapshot");
+    settings->setVisible(false);
+    Fixture restarted{events, false};
+    restarted.jobs = service.jobs;
+    ModelHubModel after_restart{restarted, events};
+    after_restart.setActive(true);
+    expect(after_restart.rowCount() == 2 && after_restart.runtimes().isEmpty(),
+        "Discover depended on an embedded fit runtime");
+    after_restart.setTab(ModelHubModel::Installed);
+    co_await until([&] { return after_restart.rowCount() == 1; }, "No installed inventory without a fit runtime");
+    after_restart.select(key(restarted.installed.value));
+    expect(after_restart.detail().value("title") == "Verified external package", "Installed detail is missing");
+    after_restart.setTab(ModelHubModel::Downloads);
+    after_restart.select(key(restarted.jobs.front().id.value));
+    expect(after_restart.detail().value("state") == "Paused", "Restart did not display the persisted paused state");
+    restarted.change(restarted.jobs.front().id, State::Failed);
+    co_await until([&] { return after_restart.detail().value("retry").toBool(); }, "Failed download has no retry action");
+    after_restart.controlDownload("resume");
+    co_await until([&] { return after_restart.detail().value("transferring").toBool(); }, "Retry did not resume the job");
+    after_restart.controlDownload("cancel");
+    co_await until([&] { return after_restart.detail().value("state") == "Cancelled"; }, "Abort did not cancel the job");
+    co_await after_restart.shutdown();
+    co_await model.shutdown();
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    QQuickStyle::setStyle("Fusion");
+    QGuiApplication app(argc, argv);
+    try {
+        QCoro::waitFor(desktop());
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

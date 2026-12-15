@@ -258,6 +258,31 @@ The Model Hub owns repository discovery, managed downloads and the installed
 package inventory. The inference catalog still describes runnable models in
 configured providers. A published variant has a source, revision and complete
 file set. Its installed package ID is independent of the provider's model ID.
+Each profile stores one ordered set of file references per installed package.
+External imports retain their native or portal references. Package availability
+reflects whether the required files are accessible, independently of runtime
+binding and residency.
+
+An explicit search queries one repository. Its adapter exposes available
+sorts and filters, keeps credentials scoped to that source, and bounds
+metadata requests and continuations. Search results retain tentative publisher
+or name claims and flag partial coverage. Expanding a result describes files
+at an immutable revision. Hugging Face supplies complete GGUF variants and
+metadata about recognized files in other formats.
+
+The profile owns download jobs and emits typed invalidations as their snapshots
+change. A job re-resolves its pinned manifest when it resumes and appends to a
+partial file only when the repository metadata, strong entity tag and byte
+range agree. Repository policy authorizes each redirect, and credentials stay
+on their origin. Files are staged and verified together before promotion and
+inventory publication. An install checkpoint lets the profile publish an
+already promoted package after restart. A runtime binding failure leaves the
+verified package in the inventory.
+
+Voice settings submit the built-in Whisper and cleanup package IDs to the
+same queue. The backend verifies existing specialist files in place and keeps
+new installs at the paths used by Whisper and cleanup. The built-in artifact
+pins include a size and SHA-256 for each file.
 
 The embedded llama.cpp adapter exposes compatible imported and installed GGUF
 packages within the existing local provider. A package can also contain image,
@@ -265,11 +290,32 @@ video or audio model components for another runtime. Each runtime supplies its
 own compatibility and memory estimates from stable machine budgets and workload
 settings. Loading another model leaves the Hub's fit results unchanged.
 
-The first stages establish the shared inventory, a Hugging Face adapter,
-managed downloads, runtime fit estimates and the desktop Hub. Existing
-specialist downloads remain available from Settings. Implementation starts
-with the [package inventory](../specs/model-hub-1.ai). See the [stage index](../agents.md#architecture)
-for the remaining stages.
+The llama.cpp fit adapter reads installed tensor descriptors and uses the
+pinned loader's context, slot, and cache defaults. Provider defaults and
+per-model settings apply, with explicit fit workload settings taking priority.
+For Llama and supported Qwen architectures the adapter budgets weights, KV
+cache, scratch space and required projectors. For remote GGUF packages with
+only file sizes, the estimate reports a manifest subtotal and leaves overall
+fit unknown. Scratch and projector overhead are approximate. The estimate
+does not run llama.cpp's adaptive load fitting.
+
+The fit budget reserves 2 GiB of system RAM and 512 MiB of GPU memory. On a
+shared-memory device the GPU demand and the host portion must also fit within
+the system RAM budget together. Full GPU placement includes a host portion
+for input weights and buffers. Mixed placement can offload trailing layers
+or keep eligible expert tensors on the CPU, and counts those tensors in the
+host budget.
+
+The desktop Settings navigator lists Models Hub after Models. The Hub has
+Discover, Installed and Downloads. Its view model subscribes to inventory and job invalidations
+before reading snapshots. Leaving the Hub cancels its repository and fit
+requests. The profile keeps download jobs running. Discover groups variants
+by repository entry and assesses the open entry under the chosen runtime,
+device and workload. Unknown variants remain visible. Explicit installation
+queues the displayed revision and variant without loading a model or changing
+the chat selection. Installed packages and repository browsing also work
+without a local fit runtime. Native imports stay in Models and specialist
+downloads stay in Settings.
 
 ## 5. Private speech and media
 

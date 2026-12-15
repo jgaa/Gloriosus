@@ -107,9 +107,16 @@ DEFER automatic node scheduling and additional inference runtimes.
 [model_acquisition]
 MUST keep the Model Hub independent of inference runtimes and provider configuration. Use IModelHub for discovery, the package inventory and downloads. Use IModelRepository for repository adapters.
 MUST distinguish source entry, immutable revision/variant, installed package ID and provider-scoped ModelId. Keep the existing embedded provider and bind compatible imported or downloaded GGUF packages through ILocalModelService.
+MUST keep one authoritative ordered file record per installed package in profile storage. Resolve external references in place and determine file availability independently of runtime binding and residency.
 MUST support ordered multi-component packages and runtime-defined compatibility for language, image, video and audio workloads. Hugging Face and llama.cpp are the first source and fit adapter respectively.
+MUST dispatch explicit discovery to one repository by ID. Adapters own credentials, query-scoped continuations, source metrics and immutable revision resolution. Bound metadata requests and mark partial coverage.
+MUST keep publisher and heuristic claims, their provenance and unknown values in repository results. Discovery performs no model loading or weight transfers. Show other-format file metadata without inferring a runnable layout.
 MUST let a runtime adapter estimate RAM, VRAM and optional hybrid placement with stable machine budgets and explicit workload settings. Exclude current residency and memory usage. MoE placement can move weights between RAM and VRAM. All weights count.
+MUST apply CPU and GPU budgets independently and enforce the combined RAM limit for placements on shared-memory devices. Estimates are passive and use no runtime allocation probes. Keep repository file-size subtotals distinct from full estimates when cache or workload metadata is missing.
 MUST keep specialist downloads available in Settings. Explicit acquisition publishes a verified package before provider binding. Never expose backend paths or transfer credentials to the frontend.
+MUST keep a profile-owned durable download queue with typed snapshot invalidations and a restartable installation checkpoint. Re-resolve the pinned manifest for any resumed transfer. Persist file identity only for safe partial resumption, and authorize every transfer redirect without forwarding origin credentials.
+MUST publish ordered components only after all verify and the complete package is promoted. Reconcile interrupted publications at startup. Verify pinned specialist files in their existing profile folders and adopt them in place. Runtime binding errors do not invalidate inventory entries.
+MUST expose Discover, Installed and Downloads from Models. Subscribe to inventory and job invalidations before reading snapshots. Cancel superseded repository and fit requests. Keep jobs running when the page closes. Browse and show installed packages when no fit runtime is available.
 MUST implement in stages using model-hub-1.ai through model-hub-5.ai. Load only the requested stage.
 
 [execution_registry]

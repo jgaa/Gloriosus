@@ -255,13 +255,13 @@ QCoro::Task<void> check_stdio(QString executable)
 #ifdef Q_OS_LINUX
     QProcess probe;
     probe.setStandardErrorFile(QProcess::nullDevice());
-    if (QFileInfo{"/usr/bin/bwrap"}.isExecutable()) {
+    if (QFileInfo{"/usr/bin/bwrap"}.isExecutable() && QFileInfo{"/usr/bin/prlimit"}.isExecutable()) {
         probe.start("/usr/bin/bwrap", {"--unshare-user", "--unshare-all", "--disable-userns",
             "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
-            "--", "/usr/bin/true"});
+            "--", "/usr/bin/prlimit", "--nproc=512:512", "--", "/usr/bin/true"});
     }
     if (!probe.waitForFinished(2000) || probe.exitCode() != 0) {
-        std::cout << "Isolated MCP stdio fixture skipped because Bubblewrap or user namespaces are unavailable.\n";
+        std::cout << "Isolated MCP stdio fixture skipped because Bubblewrap, user namespaces, or prlimit are unavailable.\n";
         co_return;
     }
     qputenv("MCP_SHOULD_NOT_INHERIT", "fixture");

@@ -1,0 +1,144 @@
+#pragma once
+
+#include <gloriosus/imodelhub.h>
+
+#include <QAbstractListModel>
+#include <QSet>
+#include <QTimer>
+#include <QVariantMap>
+#include <array>
+#include <list>
+
+namespace gloriosus {
+
+class IEventSource;
+
+class ModelHubModel final : public QAbstractListModel {
+    Q_OBJECT
+    Q_PROPERTY(QVariantList repositories READ repositories NOTIFY repositoriesChanged)
+    Q_PROPERTY(QString repository READ repository NOTIFY repositoryChanged)
+    Q_PROPERTY(QVariantMap searchOptions READ searchOptions NOTIFY repositoryChanged)
+    Q_PROPERTY(QVariantMap searchStatus READ searchStatus NOTIFY searchChanged)
+    Q_PROPERTY(QVariantMap detail READ detail NOTIFY detailChanged)
+    Q_PROPERTY(QVariantList variants READ variants NOTIFY detailChanged)
+    Q_PROPERTY(QString selectedKey READ selectedKey NOTIFY selectionChanged)
+    Q_PROPERTY(QString selectedVariant READ selectedVariant NOTIFY detailChanged)
+    Q_PROPERTY(QString recommendedVariant READ recommendedVariant NOTIFY detailChanged)
+    Q_PROPERTY(QVariantList runtimes READ runtimes NOTIFY runtimesChanged)
+    Q_PROPERTY(QString runtime READ runtime NOTIFY runtimeChanged)
+    Q_PROPERTY(QString device READ device NOTIFY workloadChanged)
+    Q_PROPERTY(QVariantMap workload READ workload NOTIFY workloadChanged)
+    Q_PROPERTY(bool showUnsuitable READ showUnsuitable WRITE setShowUnsuitable NOTIFY visibilityChanged)
+    Q_PROPERTY(int tab READ tab NOTIFY tabChanged)
+    Q_PROPERTY(QString error READ error NOTIFY errorChanged)
+
+public:
+    enum Tab { Discover, Installed, Downloads };
+    Q_ENUM(Tab)
+
+    ModelHubModel(IModelHub &hub, IEventSource &events);
+    ~ModelHubModel() override;
+    QCoro::Task<void> shutdown();
+
+    int rowCount(const QModelIndex &parent = {}) const override;
+    QVariant data(const QModelIndex &index, int role) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    QVariantList repositories() const;
+    QString repository() const { return repository_; }
+    QVariantMap searchOptions() const;
+    QVariantMap searchStatus() const;
+    QVariantMap detail() const;
+    QVariantList variants() const;
+    QString selectedKey() const { return selections_[tab_]; }
+    QString selectedVariant() const;
+    QString recommendedVariant() const;
+    QVariantList runtimes() const;
+    QString runtime() const { return fit_request_.runtime; }
+    QString device() const { return fit_request_.device; }
+    QVariantMap workload() const { return fit_request_.workload.toVariantMap(); }
+    bool showUnsuitable() const { return show_unsuitable_; }
+    void setShowUnsuitable(bool show);
+    int tab() const { return tab_; }
+    QString error() const { return error_; }
+
+    Q_INVOKABLE void setActive(bool active);
+    Q_INVOKABLE void setTab(int tab);
+    Q_INVOKABLE void setRepository(const QString &key);
+    Q_INVOKABLE void search(const QVariantMap &filters);
+    Q_INVOKABLE void more();
+    Q_INVOKABLE void select(const QString &key);
+    Q_INVOKABLE void selectVariant(const QString &key);
+    Q_INVOKABLE void setRuntime(const QString &key);
+    Q_INVOKABLE void setDevice(const QString &key);
+    Q_INVOKABLE void setWorkload(const QString &key, const QVariant &value);
+    Q_INVOKABLE void install(const QString &entry, const QString &revision, const QString &variant);
+    Q_INVOKABLE void controlDownload(const QString &action);
+
+signals:
+    void repositoriesChanged();
+    void repositoryChanged();
+    void searchChanged();
+    void selectionChanged();
+    void detailChanged();
+    void runtimesChanged();
+    void runtimeChanged();
+    void workloadChanged();
+    void visibilityChanged();
+    void tabChanged();
+    void errorChanged();
+
+private:
+    using FitTarget = std::variant<ModelPackageId, InstalledPackageId>;
+    enum Role { KeyRole = Qt::UserRole + 1, LabelRole, SubtitleRole };
+
+    const ModelRepositoryInfo *currentRepository() const;
+    const ModelFitRuntime *currentRuntime() const;
+    const InstalledModelPackage *selectedInstalled() const;
+    const ModelDownloadStatus *selectedDownload() const;
+    const ModelPackage *packageForKey(const QString &key) const;
+    void track(QCoro::Task<void> task);
+    void setError(QString text);
+    void updateRows();
+    void refreshSelection();
+    void invalidateFit();
+    void startFit();
+    bool unsuitable(const QString &key) const;
+    void invalidateSnapshots(bool installed, bool downloads);
+    QCoro::Task<void> loadRepositories();
+    QCoro::Task<void> loadRuntimes();
+    QCoro::Task<void> refreshSnapshots();
+    QCoro::Task<void> fetchSearch(ModelRepositoryId repository, ModelSearchQuery query, std::stop_token stop);
+    QCoro::Task<void> fetchDetails(RepositoryModelId model, std::stop_token stop);
+    QCoro::Task<void> assess(QList<std::pair<QString, FitTarget>> targets,
+        ModelFitRequest request, std::stop_token stop);
+    QCoro::Task<void> enqueue(ModelPackageId package);
+    QCoro::Task<void> control(ModelDownloadId job, QString action);
+
+    IModelHub &hub_;
+    QTimer snapshot_timer_;
+    std::list<QCoro::Task<void>> tasks_;
+    std::stop_source search_stop_, detail_stop_, fit_stop_;
+    std::vector<ModelRepositoryInfo> repositories_;
+    std::vector<ModelFitRuntime> runtimes_;
+    std::vector<RepositoryModel> results_;
+    std::vector<InstalledModelPackage> installed_;
+    std::vector<ModelDownloadStatus> downloads_;
+    QList<QVariantMap> rows_;
+    std::optional<RepositoryModelDetails> details_;
+    QHash<QString, ModelFitEstimate> fits_;
+    QSet<QString> unsuitable_entries_;
+    std::array<QString, 3> selections_;
+    QString chosen_variant_;
+    QString repository_, cursor_, error_, search_error_, detail_error_, snapshot_error_;
+    ModelSearchQuery query_;
+    ModelFitRequest fit_request_;
+    Tab tab_ = Discover;
+    bool active_ = false, closing_ = false, repositories_loaded_ = false, runtimes_loaded_ = false;
+    bool search_busy_ = false, detail_busy_ = false, fit_busy_ = false, fit_complete_ = false;
+    bool partial_ = false, show_unsuitable_ = false, action_busy_ = false;
+    bool snapshot_busy_ = false, installed_dirty_ = true, downloads_dirty_ = true;
+    bool installed_loading_ = true, downloads_loading_ = true, installed_fit_dirty_ = false;
+};
+
+} // namespace gloriosus

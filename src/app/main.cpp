@@ -16,9 +16,11 @@
 #include "inference/inference_service.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
+#include "modelhubmodel.h"
 #include "mcpmodel.h"
 #include "tools/mcp/service.h"
 #include "models/model_service.h"
+#include "models/package_store.h"
 #include "storage/database.h"
 #include "tools/gateway.h"
 #include "tools/luau_provider.h"
@@ -382,11 +384,18 @@ int main(int argc, char **argv)
     const auto translation = gloriosus::translation::make_service(*inference, *model_service, executions, profile_timeouts);
     gloriosus::TranslateModel translate_model{*translation, events, settings};
 
+    const auto model_hub = gloriosus::make_model_hub(database_path, &events, model_service.get());
+    gloriosus::ModelHubModel hub_model{*model_hub, events};
+    try {
+        QCoro::waitFor(model_hub->restoreDownloads());
+    } catch (const std::exception &) {
+        LFLOG_WARN << "Could not restore the profile's model download jobs";
+    }
     gloriosus::MicrophoneLease microphone;
-    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper"), &microphone};
+    gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper"), &microphone, model_hub.get(), &events};
     gloriosus::TranscriptCleanup transcript_cleanup{*inference, *model_service, executions, profile_timeouts};
     gloriosus::TranscriptCleanupSettings cleanup_settings{transcript_cleanup, events, settings,
-        QDir(data).filePath("cleanup-models")};
+        QDir(data).filePath("cleanup-models"), *model_hub};
     gloriosus::TranscriptModel transcript_model{voice_model, microphone, database_path,
         QDir(data).filePath("transcripts"), transcript_cleanup, cleanup_settings};
     QQmlApplicationEngine engine;
@@ -396,6 +405,7 @@ int main(int argc, char **argv)
         {"preferencesUrl", QUrl::fromLocalFile(settings.fileName())},
         {"logModel", QVariant::fromValue(&log_model)},
         {"modelCatalog", QVariant::fromValue(&model_catalog)},
+        {"modelHubModel", QVariant::fromValue(&hub_model)},
         {"mcpModel", QVariant::fromValue(&mcp_model)},
         {"proxyModel", QVariant::fromValue(&proxy_model)},
         {"searchModel", QVariant::fromValue(&search_model)},
@@ -421,6 +431,8 @@ int main(int argc, char **argv)
     QCoro::waitFor(transcript_model.shutdown());
     QCoro::waitFor(cleanup_settings.shutdown());
     QCoro::waitFor(voice_model.shutdown());
+    QCoro::waitFor(hub_model.shutdown());
+    QCoro::waitFor(model_hub->shutdownDownloads());
     QCoro::waitFor(search_model.shutdown());
     QCoro::waitFor(proxy_model.shutdown());
     QCoro::waitFor(mcp_model.shutdown());

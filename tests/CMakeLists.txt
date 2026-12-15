@@ -86,8 +86,25 @@ target_link_libraries(network_proxy_test PRIVATE gloriosus-backend Qt6::Network 
 add_test(NAME network_proxy COMMAND network_proxy_test)
 set_tests_properties(network_proxy PROPERTIES TIMEOUT 20)
 
+qt_add_executable(model_repository_test model_repository_test.cpp)
+target_link_libraries(model_repository_test PRIVATE gloriosus-backend Qt6::Network QCoro6::Core)
+add_test(NAME model_repository COMMAND model_repository_test)
+set_tests_properties(model_repository PROPERTIES TIMEOUT 15)
+
+qt_add_executable(model_download_test model_download_test.cpp)
+target_link_libraries(model_download_test PRIVATE gloriosus-backend SQLite::SQLite3 Qt6::Network QCoro6::Core)
+add_test(NAME model_download COMMAND model_download_test)
+set_tests_properties(model_download PROPERTIES TIMEOUT 45)
+
+qt_add_executable(model_hub_desktop_test model_hub_desktop_test.cpp)
+target_link_libraries(model_hub_desktop_test PRIVATE gloriosus-ui gloriosus-uiplugin gloriosus-backend
+    QCoro6::Core Qt6::Quick Qt6::QuickControls2)
+add_test(NAME model_hub_desktop COMMAND model_hub_desktop_test)
+set_tests_properties(model_hub_desktop PROPERTIES TIMEOUT 20
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
+
 qt_add_executable(audio_test audio_test.cpp)
-target_link_libraries(audio_test PRIVATE gloriosus-audio Qt6::Network)
+target_link_libraries(audio_test PRIVATE gloriosus-audio)
 add_test(NAME audio COMMAND audio_test)
 set_tests_properties(audio PROPERTIES TIMEOUT 20)
 

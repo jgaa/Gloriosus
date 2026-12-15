@@ -2,6 +2,7 @@
 #include "proxymodel.h"
 #include "searchmodel.h"
 #include "voicemodel.h"
+#include "transcriptcleanupsettings.h"
 #include "tools/search_sources.h"
 #include "tools/web_content.h"
 #include "tools/gateway.h"
@@ -19,6 +20,7 @@
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/iinferenceservice.h>
 #include <gloriosus/logging.h>
+#include <gloriosus/pinnedmodels.h>
 
 #include <QClipboard>
 #include <QJsonArray>
@@ -160,6 +162,101 @@ QCoro::Task<void> until(auto test, std::chrono::milliseconds timeout = 800ms,
     }
     if (!test())
         throw std::runtime_error{"Timed out waiting for a chat event at line " + std::to_string(caller.line()) + "."};
+}
+
+class VoiceDownloads final : public IModelHub {
+public:
+    explicit VoiceDownloads(IEventSource &events) : events_{events} {}
+
+    QCoro::Task<std::vector<ModelRepositoryInfo>> repositories() override { co_return std::vector<ModelRepositoryInfo>{}; }
+    QCoro::Task<RepositoryModelPage> search(ModelRepositoryId, ModelSearchQuery, std::stop_token) override
+    {
+        co_return RepositoryModelPage{};
+    }
+    QCoro::Task<RepositoryModelDetails> details(RepositoryModelId, std::stop_token) override
+    {
+        co_return RepositoryModelDetails{};
+    }
+    QCoro::Task<std::vector<InstalledModelPackage>> installedPackages() override
+    {
+        co_return std::vector<InstalledModelPackage>{};
+    }
+    QCoro::Task<std::vector<ModelDownloadStatus>> downloads() override
+    {
+        co_return job ? std::vector{*job} : std::vector<ModelDownloadStatus>{};
+    }
+    QCoro::Task<ModelDownloadId> enqueueDownload(ModelPackageId package) override
+    {
+        job.emplace();
+        job->id = {QUuid::createUuid()};
+        job->package = std::move(package);
+        ++requested;
+        emit events_.eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{job->id}});
+        co_return job->id;
+    }
+    QCoro::Task<void> cancelDownload(ModelDownloadId id) override
+    {
+        expect(job && job->id == id, "Voice settings cancelled the wrong job.");
+        job->state = ModelDownloadStatus::State::Cancelled;
+        emit events_.eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{id}});
+        co_return;
+    }
+    QCoro::Task<void> pauseDownload(ModelDownloadId) override { co_return; }
+    QCoro::Task<void> resumeDownload(ModelDownloadId) override { co_return; }
+    QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() override { co_return std::vector<ModelFitRuntime>{}; }
+    QCoro::Task<ModelFitEstimate> estimateFit(std::variant<ModelPackageId, InstalledPackageId>, ModelFitRequest,
+        std::stop_token) override
+    {
+        co_return ModelFitEstimate{};
+    }
+
+    IEventSource &events_;
+    std::optional<ModelDownloadStatus> job;
+    int requested = 0;
+};
+
+QCoro::Task<void> check_voice_download_controls(IModelService &models, IInferenceService &inference,
+    execution::Registry &registry)
+{
+    QTemporaryDir directory;
+    QSettings settings(directory.filePath("voice.ini"), QSettings::IniFormat);
+    settings.setValue("voice/model", int(WhisperModel::Medium));
+    settings.setValue("voice/cleanupModel", "preset/openwhispr");
+    IEventSource events;
+    VoiceDownloads hub(events);
+    TranscriptCleanup service(inference, models, registry, {});
+    VoiceModel voice{settings, directory.filePath("whisper"), nullptr, &hub, &events};
+    TranscriptCleanupSettings cleanup{service, events, settings, directory.filePath("cleanup-models"), hub};
+
+    // Loading saved preferences must not enqueue downloads.
+    const auto catalog = co_await service.catalog();
+    co_await until([&] { return cleanup.models().size() >= 3; });
+    expect(hub.requested == 0 && voice.selectedModel() == int(WhisperModel::Medium) &&
+        cleanup.selected() == u"preset/openwhispr", "Opening Voice settings unexpectedly started or changed a download.");
+
+    voice.downloadModel();
+    co_await until([&] { return hub.requested == 1; });
+    expect(hub.job->package == whisperPackage(WhisperModel::Medium), "Whisper submitted the wrong pinned package.");
+    voice.cancelDownload();
+    co_await until([&] { return !voice.downloading(); });
+    expect(hub.job->state == ModelDownloadStatus::State::Cancelled, "Whisper Cancel did not reach the download backend.");
+
+    if (catalog.embedded_provider) {
+        co_await until([&] { return cleanup.downloadAvailable(); });
+        cleanup.downloadSelected();
+        co_await until([&] { return hub.requested == 2; });
+        expect(hub.job->package == cleanupPackage(QStringLiteral("preset/openwhispr")),
+            "Cleanup submitted the wrong pinned package.");
+        cleanup.cancelDownload();
+        co_await until([&] { return !cleanup.downloading(); });
+        expect(hub.job->state == ModelDownloadStatus::State::Cancelled,
+            "Cleanup Cancel did not reach the download backend.");
+    } else {
+        expect(!cleanup.downloadAvailable(), "Cleanup offered a download without an embedded runtime.");
+    }
+
+    co_await cleanup.shutdown();
+    co_await voice.shutdown();
 }
 
 QCoro::Task<void> send(IConversationService &service, ConversationId chat, ModelId model, QString text)
@@ -1476,6 +1573,7 @@ int main(int argc, char **argv)
         const auto ui_service = chat::make_service(inference, registry, events,
             [] { return InferenceTimeouts{303s, 80s}; }, session_log, database_path);
         inference.fail = false;
+        QCoro::waitFor(check_voice_download_controls(*models, inference, registry));
         QCoro::waitFor(check_attachment_composer(*models));
         QCoro::waitFor(check_ui(*ui_service, events, *models, inference));
         QCoro::waitFor(check_mcp_ui(database_path));

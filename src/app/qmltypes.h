@@ -5,6 +5,7 @@
 #include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
+#include "modelhubmodel.h"
 #include "mcpmodel.h"
 #include "themes.h"
 #include "proxymodel.h"
@@ -66,6 +67,13 @@ struct ModelCatalogQml {
     QML_FOREIGN(ModelCatalog)
     QML_NAMED_ELEMENT(ModelCatalog)
     QML_UNCREATABLE("The application owns the model catalog")
+};
+
+struct ModelHubModelQml {
+    Q_GADGET
+    QML_FOREIGN(ModelHubModel)
+    QML_NAMED_ELEMENT(ModelHubModel)
+    QML_UNCREATABLE("The application owns the Model Hub")
 };
 
 struct ProxyModelQml {

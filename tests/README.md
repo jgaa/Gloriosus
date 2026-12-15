@@ -2,6 +2,12 @@
 
 Run `bash tests/run-all-tests.sh` from the checkout to configure, build and run the complete CTest catalog. Set the build directory with the first argument and pass optional CMake settings after it.
 
+The `model_repository` test uses offline fixtures for Hugging Face search and package metadata, and a second in-memory repository to verify dispatch. It also tests the independent video fit adapter with a frame-count workload and runs with the embedded llama provider disabled.
+
+The `model_download` test uses a loopback artifact server for restart, range handling, verification, cancellation, coalescing and atomic publication. It also covers promotion recovery and adoption of existing specialist files. The conversation test exercises explicit Voice settings actions using an in-memory download service.
+
+The `model_hub_desktop` test opens the Hub offscreen with fake repositories, fit adapters and download jobs. It covers stale requests, provider sorts and filters, unknown and unsuitable variants, GPU and hybrid recommendations, scale and palette changes, explicit installation, restarted jobs and cancellation. It exercises Discover and Installed with no registered fit runtime. The real resident-model comparison remains in `embedded_private_inference`.
+
 ## In-process llama.cpp feasibility probe
 
 The probe covers the upstream boundary in [the local llama.cpp spec](../specs/local-llama.ai). It builds by default with the Embedded llama provider. CMake fetches the pinned llama.cpp source archive at configure time. An offline build can use a local copy of that exact source with `-DFETCHCONTENT_SOURCE_DIR_GLORIOSUS_LLAMA_UPSTREAM=/absolute/path/to/llama.cpp`.
@@ -24,7 +30,7 @@ Tested on Linux x86-64 with GCC 15.2, CMake 4.2 and a Release CPU build. llama.c
 
 - `local_llama_llama-first` and `local_llama_whisper-first` passed. Each exercises both teardown orders with a surviving engine that runs again. The tests cover JSON, SSE including the nonempty final chunk, cancellation and slot reuse, errors, shutdown and reload. The two concurrent llama contexts reproduced their separate baseline outputs while the Whisper encoder was active.
 - `local_llama_log-isolation` passed. With the optional module enabled, the build copies the pinned Whisper source into the build tree and removes its two writes to the shared GGML logger. The common runtime installs a quiet callback once. Whisper keeps its own logger and its normal inference code. The regression checks that configuring and initializing Whisper during a llama stream preserves the GGML callback and its data pointer.
-- `local_gguf_discovery` exercises passive inspection, persistent multi-model registration, overlapping file and directory sources, companion files, malformed files, rescanning, relocation, and removal without deleting weights.
+- `local_gguf_discovery` exercises passive inspection, persistent multi-model registration, overlapping file and directory sources, companion files, malformed files, rescanning, relocation, and removal without deleting weights. The synthetic fit fixture covers CPU and full GPU placements, expert tensor migration, context and slots, unified memory, incomplete metadata, and a disabled runtime.
 - `embedded_private_inference` exercises the inference gateway with memory-only requests, repeated streaming and JSON responses, independent residency groups, eviction, concurrent acquisition, cancellation, and manual unload.
 - `embedded_split_inference` uses the pinned upstream splitter to put each shard in a different directory before registering it. It runs the same inference regression and checks Linux process mappings for every registered shard.
 - `embedded_settings` exercises the native application’s Models page offscreen. It verifies the built-in provider starts empty, is absent from Add Provider, and can be configured without files. It runs without a weights fixture.

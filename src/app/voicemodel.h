@@ -2,7 +2,7 @@
 
 #include "local_transcriber.h"
 #include "microphone_recorder.h"
-#include "model_download.h"
+#include "pinnedmodeldownload.h"
 
 #include <QMediaDevices>
 #include <QSettings>
@@ -42,7 +42,8 @@ public:
     enum State { Idle, NeedsModel, WaitingForModel, RequestingPermission, Recording, Transcribing, Failed };
     Q_ENUM(State)
 
-    VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease = nullptr);
+    VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease = nullptr,
+        IModelHub *hub = nullptr, IEventSource *events = nullptr);
     QAudioDevice selectedInput() const;
     TranscriptionOptions transcriptionOptions(QString language) const;
     LocalTranscriber &localTranscriber() { return transcriber_; }
@@ -109,7 +110,7 @@ private:
     QSettings &settings_;
     QString directory_;
     LocalTranscriber transcriber_;
-    ModelDownload download_;
+    PinnedModelDownload download_;
     QMediaDevices media_;
     MicrophoneRecorder microphone_;
     MicrophoneLease *lease_;

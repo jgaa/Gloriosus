@@ -2,6 +2,7 @@
 
 #include <gloriosus/ieventsource.h>
 #include <gloriosus/logging.h>
+#include <gloriosus/pinnedmodels.h>
 
 #include <QCoreApplication>
 #include <QDir>
@@ -10,11 +11,9 @@
 #include <QSet>
 #include <QCoroFuture>
 #include <QtConcurrentRun>
-#include <qcoro/core/qcorosignal.h>
 
 #include <algorithm>
 #include <iterator>
-#include <stdexcept>
 #include <utility>
 
 namespace gloriosus {
@@ -25,23 +24,17 @@ struct Preset {
     const char *key;
     const char *label;
     TranscriptCleanupPrompt prompt;
-    ModelArtifact artifact;
+    const char *filename;
+    qint64 size;
 };
 
 const auto &presets()
 {
-    // Artifact sizes and SHA-256 values are the LFS metadata at these exact revisions.
     static const Preset values[]{
         {"preset/s1-mini", QT_TRANSLATE_NOOP("TranscriptCleanupSettings", "S1-mini by Superwhisper · Q4_K_M"),
-            TranscriptCleanupPrompt::Superwhisper,
-            {QStringLiteral("s1-mini-q4_k_m.gguf"),
-             QUrl(QStringLiteral("https://huggingface.co/superwhisper/s1-mini-GGUF/resolve/34add00a48a2e5d24e5a4ee5405a99620a3a240c/s1-mini-q4_k_m.gguf")),
-             484219808, QByteArray::fromHex("3b41ebe2502cbd03e811d5d16b022f5ab551eda58d62597d152f89535003c634")}},
+            TranscriptCleanupPrompt::Superwhisper, "s1-mini-q4_k_m.gguf", 484219808},
         {"preset/openwhispr", QT_TRANSLATE_NOOP("TranscriptCleanupSettings", "OpenWhispr Cleanup · Text Edit 2B Q4_K_M"),
-            TranscriptCleanupPrompt::OpenWhispr,
-            {QStringLiteral("openwhispr-text-edit-2b-v1-Q4_K_M.gguf"),
-             QUrl(QStringLiteral("https://huggingface.co/OpenWhispr/openwhispr-text-edit-2b-GGUF/resolve/c4bd05d030210d4da0389a15e17e991e0d932c1b/openwhispr-text-edit-2b-v1-Q4_K_M.gguf")),
-             1274396960, QByteArray::fromHex("2e5df29a27a68d005b2fc32cc65c879f36b0f3cedf1d38f2e82bc838b6723f98")}}
+            TranscriptCleanupPrompt::OpenWhispr, "openwhispr-text-edit-2b-v1-Q4_K_M.gguf", 1274396960}
     };
     return values;
 }
@@ -70,8 +63,8 @@ QString presetLabel(const Preset &preset)
 } // namespace
 
 TranscriptCleanupSettings::TranscriptCleanupSettings(TranscriptCleanup &service, IEventSource &events,
-    QSettings &settings, QString directory)
-    : service_(service), settings_(settings), directory_(std::move(directory))
+    QSettings &settings, QString directory, IModelHub &hub)
+    : service_(service), settings_(settings), directory_(std::move(directory)), download_(&hub, &events)
 {
     refresh_timer_.setSingleShot(true);
     connect(&refresh_timer_, &QTimer::timeout, this, [this] {
@@ -86,12 +79,24 @@ TranscriptCleanupSettings::TranscriptCleanupSettings(TranscriptCleanup &service,
     });
     connect(&file_watcher_, &QFileSystemWatcher::directoryChanged, this, &TranscriptCleanupSettings::refreshModels);
     connect(&file_watcher_, &QFileSystemWatcher::fileChanged, this, &TranscriptCleanupSettings::refreshModels);
-    connect(&download_, &ModelDownload::progress, this, [this](qint64 bytes, qint64 total) {
-        progress_ = total > 0 ? double(bytes) / double(total) : -1;
+    connect(&download_, &PinnedModelDownload::changed, this, [this] {
+        const auto &status = download_.status();
+        progress_ = status && status->state == ModelDownloadStatus::State::Verifying ? -1.0 :
+            (status && status->bytes_total.value_or(0) > 0
+                ? double(status->bytes_received) / double(*status->bytes_total) : 0.0);
+        error_ = download_.error();
+        if (status && status->runtime_model && status->state == ModelDownloadStatus::State::Installed) {
+            const auto key = registrationKey(selected());
+            const auto model = modelKey(*status->runtime_model);
+            if (settings_.value(key).toString() != model)
+                settings_.setValue(key, model);
+        }
+        if (!download_.active())
+            refreshModels();
         emit changed();
     });
-    connect(&download_, &ModelDownload::finished, this, &TranscriptCleanupSettings::downloadFinished);
     const auto key = selected();
+    download_.watch(cleanupPackage(key));
     LFLOG_DEBUG << "Loaded Transcript cleanup preference, selected " << !key.isEmpty()
                 << ", preset " << bool(preset(key)) << ", settings status " << int(settings_.status());
     refreshModels();
@@ -101,12 +106,7 @@ QCoro::Task<void> TranscriptCleanupSettings::shutdown()
 {
     closing_ = true;
     refresh_timer_.stop();
-    download_.cancel();
-    install_stop_.request_stop();
-    while (downloading())
-        co_await qCoro(this, &TranscriptCleanupSettings::changed);
-    if (install_task_)
-        co_await *install_task_;
+    co_await download_.shutdown();
     if (refresh_task_)
         co_await *refresh_task_;
 }
@@ -131,10 +131,10 @@ QCoro::Task<void> TranscriptCleanupSettings::refresh()
                 if (directory.exists())
                     watch.append(directory.absolutePath());
                 for (const auto &value : presets()) {
-                    const QFileInfo file(directory.filePath(value.artifact.filename));
+                    const QFileInfo file(directory.filePath(QString::fromLatin1(value.filename)));
                     if (file.exists())
                         watch.append(file.absoluteFilePath());
-                    if (file.isFile() && file.size() == value.artifact.size)
+                    if (file.isFile() && file.size() == value.size)
                         installed.insert(QString::fromLatin1(value.key));
                 }
                 return std::pair{std::move(installed), std::move(watch)};
@@ -188,13 +188,14 @@ QString TranscriptCleanupSettings::selected() const { return settings_.value(pre
 
 void TranscriptCleanupSettings::setSelected(const QString &key)
 {
-    if (closing_ || downloading() || registering_ || selected() == key)
+    if (closing_ || downloading() || registering() || selected() == key)
         return;
     if (!key.isEmpty() && !preset(key) && std::ranges::none_of(catalog_.models, [&](const auto &item) {
             return modelKey(item.id) == key;
         }))
         return;
     settings_.setValue(preference, key);
+    download_.watch(cleanupPackage(key));
     error_.clear();
     LFLOG_DEBUG << "Changed Transcript cleanup preference, preset " << bool(preset(key))
                 << ", selected " << !key.isEmpty();
@@ -205,7 +206,7 @@ bool TranscriptCleanupSettings::presetSelected() const { return preset(selected(
 
 bool TranscriptCleanupSettings::downloadAvailable() const
 {
-    return !closing_ && !registering_ && !downloading() && presetSelected() && catalog_.embedded_provider;
+    return !closing_ && !registering() && !downloading() && presetSelected() && catalog_.embedded_provider;
 }
 
 QString TranscriptCleanupSettings::status() const
@@ -215,7 +216,7 @@ QString TranscriptCleanupSettings::status() const
         return tr("Select a model to enable formatting in Transcript.");
     if (downloading())
         return progress_ < 0 ? tr("Verifying cleanup model…") : tr("Downloading cleanup model…");
-    if (registering_)
+    if (registering())
         return tr("Registering cleanup model…");
     if (ready())
         return tr("Ready to format transcripts");
@@ -224,7 +225,7 @@ QString TranscriptCleanupSettings::status() const
             return tr("Model download requires a build with embedded llama.cpp.");
         if (installed_.contains(key))
             return tr("Enable the installed model in Settings → Models or verify and register it again.");
-        return tr("Download size %1 MiB").arg(value->artifact.size / (1024 * 1024));
+        return tr("Download size %1 MiB").arg(value->size / (1024 * 1024));
     }
     return tr("The selected model is unavailable for private text generation.");
 }
@@ -235,7 +236,7 @@ std::optional<TranscriptCleanupSelection> TranscriptCleanupSettings::selection()
     if (key.isEmpty())
         return {};
     const auto *value = preset(key);
-    if (value && (!installed_.contains(key) || transfer_ == key))
+    if (value && (!installed_.contains(key) || download_.active()))
         return {};
     const auto id = value ? settings_.value(registrationKey(key)).toString() : key;
     const auto found = std::ranges::find_if(catalog_.models, [&](const auto &item) {
@@ -250,53 +251,17 @@ void TranscriptCleanupSettings::downloadSelected()
 {
     if (!downloadAvailable())
         return;
-    const auto key = selected();
-    const auto *value = preset(key);
     error_.clear();
     progress_ = 0;
-    if (download_.start(directory_, value->artifact)) {
-        transfer_ = key;
-        LFLOG_DEBUG << "Started verified cleanup model download " << value->artifact.filename.toStdString();
-        emit changed();
-    }
+    download_.start();
+}
+
+bool TranscriptCleanupSettings::registering() const
+{
+    const auto &status = download_.status();
+    return status && status->state == ModelDownloadStatus::State::Installing;
 }
 
 void TranscriptCleanupSettings::cancelDownload() { download_.cancel(); }
-
-void TranscriptCleanupSettings::downloadFinished(bool installed, QString error)
-{
-    if (closing_ || !installed) {
-        transfer_.clear();
-        error_ = std::move(error);
-        refreshModels();
-        emit changed();
-        return;
-    }
-    install_stop_ = std::stop_source{};
-    install_task_.emplace(registerDownloaded(transfer_));
-}
-
-QCoro::Task<void> TranscriptCleanupSettings::registerDownloaded(QString key)
-{
-    const auto *value = preset(key);
-    registering_ = true;
-    emit changed();
-    try {
-        const auto model = co_await service_.registerDownload(QDir(directory_).filePath(value->artifact.filename),
-            install_stop_.get_token());
-        if (!model.provider.isValid())
-            throw std::runtime_error("No cleanup model registration was returned.");
-        settings_.setValue(registrationKey(key), modelKey(model));
-        LFLOG_DEBUG << "Registered verified managed cleanup model " << value->artifact.filename.toStdString();
-    } catch (const std::exception &error) {
-        LFLOG_WARN << "Cleanup model registration failed: " << error.what();
-        if (!closing_)
-            error_ = tr("Could not register the downloaded cleanup model. See the log for details.");
-    }
-    registering_ = false;
-    transfer_.clear();
-    refreshModels();
-    emit changed();
-}
 
 } // namespace gloriosus

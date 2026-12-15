@@ -1,6 +1,7 @@
 #pragma once
 
 #include "localmodel.h"
+#include "modelpackage.h"
 
 #include <QCoroTask>
 #include <stop_token>
@@ -10,8 +11,8 @@
 namespace gloriosus {
 
 /** @brief Local inference bindings, imports and residency controls.
- *  Existing callers can use these through IModelService. The Model Hub and
- *  repository adapters use package identities and do not depend on this API.
+ *  Existing callers can use these through IModelService. Runtime bindings
+ *  refer to the profile inventory by installed package ID.
  */
 class ILocalModelService {
 public:
@@ -25,6 +26,12 @@ public:
         std::optional<ModelId> = {}, std::stop_token = {})
     {
         throw std::invalid_argument{"Local model registration is unavailable."};
+        co_return ModelId{};
+    }
+
+    /** Offer one published package to the embedded runtime. */
+    virtual QCoro::Task<ModelId> bindInstalledPackage(ProviderId, InstalledPackageId, std::stop_token = {})
+    {
         co_return ModelId{};
     }
 

@@ -55,17 +55,20 @@ endfunction()
 
 add_whisper_dependencies()
 
+add_library(gloriosus-model-artifact STATIC model_download.cpp)
+target_include_directories(gloriosus-model-artifact PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gloriosus-model-artifact PUBLIC gloriosus-api)
+
 add_library(gloriosus-audio STATIC
     local_transcriber.cpp
     microphone_recorder.cpp
-    model_download.cpp
     transcript_capture.cpp
     transcript_store.cpp
 )
 target_include_directories(gloriosus-audio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-audio
-    PUBLIC gloriosus-api Qt6::Multimedia
-    PRIVATE SQLite::SQLite3 Qt6::Concurrent Qt6::Network QCoro6::Core QCoro6::Network whisper logfault::logfault
+    PUBLIC gloriosus-api Qt6::Multimedia gloriosus-model-artifact
+    PRIVATE SQLite::SQLite3 Qt6::Concurrent QCoro6::Core whisper logfault::logfault
 )
 
 if(GLORIOSUS_LOCAL_LLAMA)

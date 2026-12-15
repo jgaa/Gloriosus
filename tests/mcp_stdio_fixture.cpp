@@ -5,8 +5,19 @@
 #include <filesystem>
 #include <iostream>
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
+
 int main()
 {
+#ifdef __linux__
+    rlimit processes{};
+    if (getrlimit(RLIMIT_NPROC, &processes) != 0 || processes.rlim_cur != 512 || processes.rlim_max != 512) {
+        std::cerr << "Missing MCP process limit.\n";
+        return 1;
+    }
+#endif
     std::string line;
     bool listed = false;
     while (std::getline(std::cin, line)) {

@@ -34,7 +34,6 @@ public:
     TranscriptCleanup(IInferenceService &inference, IModelService &models, execution::Registry &registry,
         std::function<InferenceTimeouts()> timeouts);
     QCoro::Task<TranscriptCleanupCatalog> catalog();
-    QCoro::Task<ModelId> registerDownload(QString file, std::stop_token stop);
     QCoro::Task<TranscriptCleanupResult> format(ModelId model, TranscriptCleanupPrompt prompt, QStringList blocks,
         QList<std::pair<QString, bool>> completed, bool remove_fillers, std::stop_token stop,
         StoragePolicy policy, Checkpoint checkpoint, std::function<void(int)> progress);

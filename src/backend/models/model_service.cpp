@@ -1,6 +1,7 @@
 #include "model_service.h"
 
 #include "catalog_values.h"
+#include "package_store.h"
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
 #include "gguf_discovery.h"
@@ -303,15 +304,6 @@ QCoro::Task<std::vector<ModelDescriptor>> discover(ProviderConfig config, QStrin
 }
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
-QStringList decode_files(const QString &json)
-{
-    QStringList files;
-    const auto array = QJsonDocument::fromJson(json.toUtf8()).array();
-    for (const auto &path : array)
-        files.append(path.toString());
-    return files;
-}
-
 QString encode_files(const QStringList &files)
 {
     return QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(files)).toJson(QJsonDocument::Compact));
@@ -363,6 +355,83 @@ LocalFileKeys local_file_keys(const QStringList &files)
     };
     return {hash(paths), !identities.empty() && identities.size() == paths.size()
         ? QStringLiteral("inode:") + hash(identities) : QString{}};
+}
+
+InstalledPackageId bound_package(Database &db, const ModelId &id)
+{
+    auto row = db.prepare("SELECT package_id FROM local_model WHERE provider_id = ? AND model_id = ?",
+        uuid(id.provider), id.model);
+    if (!row.next())
+        throw std::invalid_argument{"The local model is no longer registered."};
+    return {QUuid::fromString(row.text(0))};
+}
+
+void read_gguf_references(const packages::Registration &entry, LocalModelConfig &config)
+{
+    if (entry.package.layout.format != u"gguf")
+        throw std::invalid_argument{"The registered package is not GGUF."};
+    config.origin = static_cast<LocalModelConfig::Origin>(entry.package.origin);
+    config.directory = entry.directory;
+    for (const auto &file : entry.references.files) {
+        if (file.component.role == u"weights")
+            config.files.append(file.path);
+        else if (file.component.role == u"projector" && !config.projector)
+            config.projector = file.path;
+        else
+            throw std::invalid_argument{"The GGUF package has an unsupported component layout."};
+    }
+    if (config.files.empty())
+        throw std::invalid_argument{"The GGUF package has no weights."};
+}
+
+packages::References gguf_references(const LocalModelConfig &config)
+{
+    packages::References result;
+    for (const auto &path : config.files)
+        result.files.push_back({{QFileInfo(path).fileName(), QStringLiteral("weights"), {}}, path});
+    if (config.projector)
+        result.files.push_back({{QFileInfo(*config.projector).fileName(), QStringLiteral("projector"), {}},
+            *config.projector});
+    return result;
+}
+
+InstalledPackageId find_gguf_package(Database &db, ProviderId provider, const LocalModelConfig &config,
+    const LocalFileKeys &keys)
+{
+    auto row = db.prepare(R"sql(
+        SELECT p.id FROM installed_package p LEFT JOIN local_model l ON l.package_id = p.id
+        WHERE p.format = 'gguf' AND (l.provider_id IS NULL OR l.provider_id = ?)
+            AND (p.fingerprint = ? OR (SELECT json_extract(f.value, '$.path')
+                FROM json_each(p.components) f WHERE json_extract(f.value, '$.role') = 'weights'
+                ORDER BY f.key LIMIT 1) = ?
+                OR p.file_identity = NULLIF(?, ''))
+        ORDER BY l.model_id IS NULL, l.model_id, p.id LIMIT 1
+    )sql", uuid(provider), keys.fingerprint, config.files.front(), keys.identity);
+    return row.next() ? InstalledPackageId{QUuid::fromString(row.text(0))} : InstalledPackageId{};
+}
+
+void update_gguf_references(Database &db, packages::Registration &entry, const LocalModelConfig &config,
+    const LocalFileKeys &keys)
+{
+    LocalModelConfig existing;
+    read_gguf_references(entry, existing);
+    const bool paths_changed = existing.files != config.files || existing.projector != config.projector;
+    if (!paths_changed && entry.fingerprint == keys.fingerprint &&
+        entry.file_identity == keys.identity)
+        return;
+    if (paths_changed) {
+        if (existing.files.size() == config.files.size() &&
+            existing.projector.has_value() == config.projector.has_value()) {
+            auto weight = config.files.cbegin();
+            for (auto &file : entry.references.files)
+                file.path = file.component.role == u"weights" ? *weight++ : *config.projector;
+        } else {
+            entry.references = gguf_references(config);
+        }
+    }
+    entry.fingerprint = keys.fingerprint;
+    entry.file_identity = keys.identity;
+    packages::replace_references(db, entry);
 }
 
 void ensure_local_provider(Database &db, ProviderId id)
@@ -600,18 +669,23 @@ public:
     {
         co_return co_await database_task(database_path_, "list selectable models", Access::Read, [](Database &db) {
             auto rows = db.prepare(R"sql(
-                SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor, p.type
+                SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor,
+                    p.type, i.components
                 FROM model_config AS m JOIN provider_config AS p ON p.id = m.provider_id
                 LEFT JOIN model_discovery AS d USING (provider_id, model_id)
                 LEFT JOIN local_model AS l USING (provider_id, model_id)
+                LEFT JOIN installed_package AS i ON i.id = l.package_id
                 WHERE m.enabled = 1 AND p.enabled = 1 AND (m.manual = 1 OR d.model_id IS NOT NULL)
-                    AND (p.type != 'local-llama' OR l.available = 1)
+                    AND (p.type != 'local-llama' OR l.runtime_ready = 1)
                 ORDER BY p.name COLLATE NOCASE, p.id, m.model_id
             )sql");
             std::vector<ModelDescriptor> values;
             while (rows.next()) {
 #ifndef GLORIOSUS_LOCAL_LLAMA
                 if (rows.text(7) == QLatin1String(embedded_llama_type))
+                    continue;
+#else
+                if (!rows.isNull(8) && !packages::decode_references(rows.text(8)).available())
                     continue;
 #endif
                 values.push_back(read_record(rows).effective);
@@ -626,16 +700,18 @@ public:
             [provider](Database &db) {
                 auto rows = db.prepare(R"sql(
                     SELECT m.provider_id, m.model_id, m.enabled, m.manual, m.overrides, m.defaults, d.descriptor,
-                        l.available, l.residency_group, l.options
+                        l.runtime_ready, l.residency_group, l.options, i.components
                     FROM model_config AS m LEFT JOIN model_discovery AS d USING (provider_id, model_id)
                     LEFT JOIN local_model AS l USING (provider_id, model_id)
+                    LEFT JOIN installed_package AS i ON i.id = l.package_id
                     WHERE m.provider_id = ? AND (m.manual = 1 OR d.model_id IS NOT NULL) ORDER BY m.model_id
                 )sql", uuid(provider));
                 std::vector<ModelRecord> values;
                 while (rows.next()) {
                     auto record = read_record(rows);
                     if (!rows.isNull(7)) {
-                        record.effective.metadata.insert("local_available", rows.integer(7) != 0);
+                        record.effective.metadata.insert("local_available", rows.integer(7) != 0 &&
+                            packages::decode_references(rows.text(10)).available());
                         record.effective.metadata.insert("residency_group", rows.text(8));
                         record.effective.metadata.insert("local_load_options", catalog::decode_options(rows.text(9)));
                     }
@@ -680,15 +756,20 @@ public:
 #endif
         const auto remove = [id](Database &db) {
             catalog::validate(id);
-            auto local = db.prepare("SELECT fingerprint, file_identity FROM local_model WHERE provider_id = ? AND model_id = ?",
-                uuid(id.provider), id.model);
+            auto local = db.prepare(R"sql(
+                SELECT p.fingerprint, p.file_identity, p.id FROM local_model l
+                JOIN installed_package p ON p.id = l.package_id
+                WHERE l.provider_id = ? AND l.model_id = ?
+            )sql", uuid(id.provider), id.model);
             if (local.next()) {
                 for (int column : {0, 1}) {
                     const auto key = local.text(column);
                     if (!key.isEmpty())
                         db.write("INSERT OR IGNORE INTO excluded_local_model VALUES (?)", key);
                 }
+                const auto package_id = local.text(2);
                 db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?", uuid(id.provider), id.model);
+                db.write("DELETE FROM installed_package WHERE id = ?", package_id);
                 return;
             }
             db.write(R"sql(
@@ -795,94 +876,170 @@ public:
     QCoro::Task<ModelId> registerLocalModel(ProviderId provider, LocalModelConfig config,
         std::optional<ModelId> locate, std::stop_token stop) override
     {
+        return registerGGUF(provider, std::move(config), locate, {}, stop);
+    }
+
+    QCoro::Task<ModelId> bindInstalledPackage(ProviderId provider, InstalledPackageId id,
+        std::stop_token stop) override
+    {
+        auto config = co_await database_task(database_path_, "read GGUF package for binding", Access::Read,
+            [id](Database &db) {
+                const auto entry = packages::read(db, id);
+                if (!entry || !entry->references.available())
+                    throw std::invalid_argument{"The installed GGUF package is unavailable."};
+                LocalModelConfig config;
+                read_gguf_references(*entry, config);
+                return config;
+            });
+        co_return co_await registerGGUF(provider, std::move(config), {}, id, stop);
+    }
+
+    QCoro::Task<ModelId> registerGGUF(ProviderId provider, LocalModelConfig config,
+        std::optional<ModelId> locate, InstalledPackageId installed, std::stop_token stop)
+    {
         if (locate && locate->provider != provider)
             throw std::invalid_argument{"The model belongs to another provider."};
         const auto origin = config.origin;
         if ((origin == LocalModelConfig::Origin::RegisteredDirectory) != !config.directory.isEmpty())
             throw std::invalid_argument{"Invalid source for the local model registration."};
-        if (locate && !config.projector) {
-            config.projector = co_await database_task(database_path_, "read registered projector", Access::Read,
-                [id = *locate](Database &db) -> std::optional<QString> {
-                    auto row = db.prepare("SELECT projector FROM local_model WHERE provider_id = ? AND model_id = ?",
-                        uuid(id.provider), id.model);
-                    if (!row.next())
-                        throw std::invalid_argument{"The local model is no longer registered."};
-                    return row.isNull(0) ? std::nullopt : std::optional{row.text(0)};
-                });
+        std::optional<packages::Registration> previous;
+        if (locate) {
+            previous = co_await database_task(database_path_, "read package for relocation", Access::Read,
+                [id = *locate](Database &db) { return packages::read(db, bound_package(db, id)); });
+            if (!previous)
+                throw std::invalid_argument{"The local model is no longer registered."};
+            if (!config.projector) {
+                LocalModelConfig registered;
+                read_gguf_references(*previous, registered);
+                config.projector = registered.projector;
+            }
         }
+
         auto profile = local_llama::default_profile(provider);
         config.id = locate.value_or(ModelId{provider, QUuid::createUuid().toString(QUuid::WithoutBraces)});
         config.residency_group = profile.default_group;
+        auto load_overrides = std::exchange(config.load_overrides, QJsonObject{});
         profile.models.push_back(std::move(config));
         auto inspected = co_await local_llama::inspect_models(std::move(profile), {{}, stop});
-        auto result = co_await database_task(database_path_, "register local GGUF", Access::Write,
-            [model = std::move(inspected.front()), locate, stop](Database &db) mutable {
+        auto model = std::move(inspected.front());
+
+        // Commit a new package before creating any runtime binding. A failed
+        // binding can be retried against the same installed package.
+        auto package_id = previous ? previous->package.id : installed;
+        if (!previous && !installed.isValid()) {
+            package_id = co_await database_task(database_path_, "publish referenced GGUF package", Access::Write,
+                [&model, stop](Database &db) {
+                    check_scan(stop);
+                    const auto &config = model.config;
+                    auto references = gguf_references(config);
+                    const auto keys = local_file_keys(config.files);
+                    if (keys.fingerprint.isEmpty() || !references.available())
+                        throw std::runtime_error{"A registered GGUF file became inaccessible."};
+                    if (config.origin == LocalModelConfig::Origin::RegisteredDirectory) {
+                        auto excluded = db.prepare("SELECT 1 FROM excluded_local_model WHERE fingerprint IN (?, ?)",
+                            keys.fingerprint, keys.identity);
+                        if (excluded.next())
+                            return InstalledPackageId{};
+                    }
+                    const auto existing = find_gguf_package(db, config.id.provider, config, keys);
+                    if (existing.isValid())
+                        return existing;
+
+                    packages::Registration entry;
+                    entry.package.id = {QUuid::createUuid()};
+                    entry.package.name = model.descriptor.name;
+                    entry.package.layout.format = QStringLiteral("gguf");
+                    entry.package.layout.architecture = model.descriptor.metadata.value("architecture").toString();
+                    entry.package.origin = static_cast<InstalledModelPackage::Origin>(config.origin);
+                    entry.references = std::move(references);
+                    entry.directory = config.directory;
+                    entry.fingerprint = keys.fingerprint;
+                    entry.file_identity = keys.identity;
+                    packages::insert(db, entry);
+                    return entry.package.id;
+                });
+        }
+        if (!package_id.isValid())
+            co_return ModelId{};
+        if (!previous && !installed.isValid())
+            emit events_.eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{package_id}});
+
+        auto result = co_await database_task(database_path_, "bind installed GGUF package", Access::Write,
+            [model = std::move(model), load_overrides = std::move(load_overrides), package_id, locate,
+                previous = std::move(previous), stop](Database &db) mutable {
                 check_scan(stop);
                 auto &config = model.config;
-                const auto provider = uuid(config.id.provider);
                 ensure_local_provider(db, config.id.provider);
+                local_llama::resolve_load_options({}, {}, load_overrides);
+                const auto provider = uuid(config.id.provider);
+                auto entry = packages::read(db, package_id);
+                if (!entry)
+                    throw std::invalid_argument{"The installed GGUF package was removed."};
                 const auto keys = local_file_keys(config.files);
-                if (keys.fingerprint.isEmpty())
+                if (keys.fingerprint.isEmpty() || !gguf_references(config).available())
                     throw std::runtime_error{"A registered GGUF file became inaccessible."};
-                auto existing = db.prepare(R"sql(
-                    SELECT model_id, available, projector FROM local_model
-                    WHERE provider_id = ? AND (fingerprint = ? OR json_extract(files, '$[0]') = ?
-                        OR file_identity = NULLIF(?, ''))
-                    ORDER BY model_id LIMIT 1
-                )sql", provider, keys.fingerprint, config.files.front(), keys.identity);
-                const bool found = existing.next();
-                const bool directory = config.origin == LocalModelConfig::Origin::RegisteredDirectory;
-                if (directory && !locate) {
-                    auto excluded = db.prepare("SELECT 1 FROM excluded_local_model WHERE fingerprint IN (?, ?)",
-                        keys.fingerprint, keys.identity);
-                    if (excluded.next())
-                        return ModelId{};
-                }
-                if (found && locate && existing.text(0) != locate->model)
-                    throw std::invalid_argument{"Those files are registered under another model."};
-                if (found && !locate) {
-                    config.id.model = existing.text(0);
-                    if (!directory)
+
+                LocalModelConfig registered;
+                read_gguf_references(*entry, registered);
+                auto binding = db.prepare(R"sql(
+                    SELECT model_id, runtime_ready FROM local_model WHERE package_id = ? AND provider_id = ?
+                )sql", packages::key(package_id), provider);
+                const bool bound = binding.next();
+                if (locate) {
+                    const auto other = find_gguf_package(db, config.id.provider, config, keys);
+                    if (other.isValid() && other != package_id)
+                        throw std::invalid_argument{"Those files are registered under another model."};
+                    if (!bound || binding.text(0) != locate->model ||
+                        entry->reference_revision != previous->reference_revision)
+                        throw std::invalid_argument{"The local model registration changed. Locate its files again."};
+                } else {
+                    if (config.origin == LocalModelConfig::Origin::RegisteredDirectory) {
+                        auto excluded = db.prepare("SELECT 1 FROM excluded_local_model WHERE fingerprint IN (?, ?)",
+                            keys.fingerprint, keys.identity);
+                        if (excluded.next())
+                            return ModelId{};
+                    } else {
                         db.write("DELETE FROM excluded_local_model WHERE fingerprint IN (?, ?)", keys.fingerprint, keys.identity);
-                    // An overlapping directory must not replace an explicit reference.
-                    if (existing.integer(1) ||
-                        (!existing.isNull(2) && config.projector != existing.text(2)))
-                        return config.id;
-                    if (existing.isNull(2)) {
+                    }
+                    if (bound) {
+                        config.id.model = binding.text(0);
+                        // Overlapping discoveries keep existing usable references and projectors.
+                        if ((binding.integer(1) && entry->references.available()) ||
+                            (registered.projector && config.projector != registered.projector))
+                            return config.id;
+                    } else if (registered.files != config.files || registered.projector != config.projector) {
+                        throw std::invalid_argument{"The inspected files differ from the installed GGUF package."};
+                    }
+                    if (!registered.projector && config.projector) {
+                        config.projector.reset();
                         model.descriptor.metadata.remove("clip.has_vision_encoder");
                         model.descriptor.metadata.remove("clip.has_audio_encoder");
                     }
-                    db.write(R"sql(
-                        UPDATE local_model SET files = ?, fingerprint = ?, file_identity = ?, available = 1
-                        WHERE provider_id = ? AND model_id = ?
-                    )sql", encode_files(config.files), keys.fingerprint, keys.identity, provider, config.id.model);
-                } else if (locate) {
-                    db.write(R"sql(
-                        UPDATE local_model SET files = ?, projector = COALESCE(?, projector),
-                            fingerprint = ?, file_identity = ?, available = 1 WHERE provider_id = ? AND model_id = ?
-                    )sql", encode_files(config.files), config.projector, keys.fingerprint, keys.identity,
-                        provider, config.id.model);
-                    if (!db.changes())
-                        throw std::invalid_argument{"The local model is no longer registered."};
+                }
+
+                update_gguf_references(db, *entry, config, keys);
+                if (bound) {
+                    db.write("UPDATE local_model SET runtime_ready = 1 WHERE package_id = ?", packages::key(package_id));
                 } else {
                     ModelConfig record;
                     record.id = config.id;
                     record.manual = true;
                     write_model(db, record, false);
                     db.write(R"sql(
-                        INSERT INTO local_model(provider_id, model_id, files, projector, origin, directory,
-                            fingerprint, file_identity, available, residency_group, options)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-                    )sql", provider, config.id.model, encode_files(config.files), config.projector, int(config.origin),
-                        directory ? std::optional{config.directory} : std::nullopt, keys.fingerprint, keys.identity, provider,
-                        catalog::encode(config.load_overrides));
+                        INSERT INTO local_model(provider_id, model_id, package_id, runtime_ready, residency_group, options)
+                        VALUES (?, ?, ?, 1, ?, ?)
+                    )sql", provider, config.id.model, packages::key(package_id), provider,
+                        catalog::encode(load_overrides));
                 }
                 model.descriptor.id = config.id;
                 store_local_descriptor(db, model.descriptor);
                 return config.id;
             });
-        if (result.provider.isValid())
+        if (result.provider.isValid()) {
+            if (locate)
+                emit events_.eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{package_id}});
             model_changed(provider, result);
+        }
         co_return result;
     }
 
@@ -1022,49 +1179,53 @@ private:
     {
         const auto entries = co_await database_task(database_path_, "read local model references", Access::Read,
             [provider](Database &db) {
-                std::pair<std::vector<LocalModelConfig>, QStringList> result;
-                auto models = db.prepare("SELECT model_id, files, projector FROM local_model WHERE provider_id = ?", uuid(provider));
+                using BoundPackage = std::pair<ModelId, packages::Registration>;
+                std::pair<std::vector<BoundPackage>, QStringList> result;
+                auto models = db.prepare("SELECT model_id, package_id FROM local_model WHERE provider_id = ?", uuid(provider));
                 while (models.next()) {
-                    LocalModelConfig model;
-                    model.id = {provider, models.text(0)};
-                    model.files = decode_files(models.text(1));
-                    if (!models.isNull(2))
-                        model.projector = models.text(2);
-                    result.first.push_back(std::move(model));
+                    auto entry = packages::read(db, {QUuid::fromString(models.text(1))});
+                    if (entry)
+                        result.first.emplace_back(ModelId{provider, models.text(0)}, std::move(*entry));
                 }
                 auto directories = db.prepare("SELECT path FROM local_model_directory ORDER BY path");
                 while (directories.next())
                     result.second.append(directories.text(0));
                 return result;
             });
-        for (auto model : entries.first) {
+        for (const auto &[id, entry] : entries.first) {
             check_scan(stop);
-            auto profile = local_llama::default_profile(provider);
-            model.residency_group = profile.default_group;
-            profile.models.push_back(model);
             std::optional<local_llama::GgufModel> available;
             try {
+                auto profile = local_llama::default_profile(provider);
+                LocalModelConfig model;
+                read_gguf_references(entry, model);
+                model.id = id;
+                model.residency_group = profile.default_group;
+                profile.models.push_back(std::move(model));
                 auto results = co_await local_llama::inspect_models(std::move(profile), {{}, stop});
                 available = std::move(results.front());
             } catch (const std::exception &) {
                 check_scan(stop);
             }
             co_await database_task(database_path_, "update local model availability", Access::Write,
-                [model = std::move(model), available = std::move(available), stop](Database &db) {
+                [id, package_id = entry.package.id, revision = entry.reference_revision,
+                    available = std::move(available), stop](Database &db) {
                     check_scan(stop);
+                    auto current = packages::read(db, package_id);
+                    if (!current || current->reference_revision != revision)
+                        return;
                     const auto keys = available ? local_file_keys(available->config.files) : LocalFileKeys{};
-                    const bool accessible = !keys.fingerprint.isEmpty();
+                    const bool accessible = !keys.fingerprint.isEmpty() && gguf_references(available->config).available();
                     db.write(R"sql(
-                        UPDATE local_model SET available = ?, files = ?,
-                            fingerprint = CASE WHEN ? THEN ? ELSE fingerprint END,
-                            file_identity = CASE WHEN ? THEN ? ELSE file_identity END
-                        WHERE provider_id = ? AND model_id = ? AND files = ? AND projector IS ?
-                    )sql", accessible, encode_files(accessible ? available->config.files : model.files),
-                        accessible, keys.fingerprint, accessible, keys.identity, uuid(model.id.provider),
-                        model.id.model, encode_files(model.files), model.projector);
-                    if (db.changes() && available)
+                        UPDATE local_model SET runtime_ready = ?
+                        WHERE provider_id = ? AND model_id = ? AND package_id = ?
+                    )sql", accessible, uuid(id.provider), id.model, packages::key(package_id));
+                    if (db.changes() && accessible) {
+                        update_gguf_references(db, *current, available->config, keys);
                         store_local_descriptor(db, available->descriptor);
+                    }
                 });
+            emit events_.eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{entry.package.id}});
         }
         for (const auto &directory : entries.second) {
             check_scan(stop);
@@ -1256,38 +1417,25 @@ QCoro::Task<InferenceTarget> load_inference_target(QString database_path, ModelI
         if (embedded(target.provider)) {
 #ifdef GLORIOSUS_LOCAL_LLAMA
             auto row = db.prepare(R"sql(
-                SELECT l.files, l.projector, l.options, g.id, g.name, g.capacity, g.idle_seconds, g.options,
-                    l.origin, l.directory
+                SELECT l.package_id, l.options, g.id, g.name, g.capacity, g.idle_seconds, g.options
                 FROM local_model l JOIN local_residency_group g ON g.id = l.residency_group
-                WHERE l.provider_id = ? AND l.model_id = ? AND l.available = 1
+                WHERE l.provider_id = ? AND l.model_id = ? AND l.runtime_ready = 1
             )sql", uuid(model.provider), model.model);
             if (!row.next())
                 throw std::invalid_argument{"The registered GGUF model is unavailable. Rescan or locate its files."};
+            const auto entry = packages::read(db, {QUuid::fromString(row.text(0))});
+            if (!entry || (verify_local_references && !entry->references.available()))
+                throw std::invalid_argument{"A registered GGUF file is inaccessible. Rescan or locate its files."};
             LocalModelConfig local;
             local.id = model;
-            local.files = decode_files(row.text(0));
-            if (!row.isNull(1))
-                local.projector = row.text(1);
-            local.load_overrides = catalog::decode_options(row.text(2));
-            local.residency_group = {QUuid::fromString(row.text(3))};
+            read_gguf_references(*entry, local);
+            local.load_overrides = catalog::decode_options(row.text(1));
+            local.residency_group = {QUuid::fromString(row.text(2))};
             local.available = true;
-            local.origin = static_cast<LocalModelConfig::Origin>(row.integer(8));
-            if (!row.isNull(9))
-                local.directory = row.text(9);
-            if (verify_local_references) {
-                auto references = local.files;
-                if (local.projector)
-                    references.append(*local.projector);
-                for (const auto &reference : references) {
-                    QFile file(reference);
-                    if (!QFileInfo(reference).isFile() || !file.open(QIODevice::ReadOnly))
-                        throw std::invalid_argument{"A registered GGUF file is inaccessible. Rescan or locate its files."};
-                }
-            }
-            ResidencyGroup group{local.residency_group, model.provider, row.text(4), {}, static_cast<int>(row.integer(5))};
-            if (!row.isNull(6))
-                group.idle_timeout = std::chrono::seconds{row.integer(6)};
-            group.load_defaults = catalog::decode_options(row.text(7));
+            ResidencyGroup group{local.residency_group, model.provider, row.text(3), {}, static_cast<int>(row.integer(4))};
+            if (!row.isNull(5))
+                group.idle_timeout = std::chrono::seconds{row.integer(5)};
+            group.load_defaults = catalog::decode_options(row.text(6));
             target.local = std::move(local);
             target.residency_group = std::move(group);
 #else

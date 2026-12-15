@@ -1,5 +1,7 @@
 #include "voicemodel.h"
 
+#include <gloriosus/pinnedmodels.h>
+
 #include <QCoreApplication>
 #include <QDir>
 #include <QFileInfo>
@@ -17,8 +19,10 @@ QVariant languageRow(const QString &code, const QString &name)
 }
 }
 
-VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease)
-    : settings_(settings), directory_(std::move(modelDirectory)), transcriber_(directory_), lease_(lease)
+VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLease *lease,
+    IModelHub *hub, IEventSource *events)
+    : settings_(settings), directory_(std::move(modelDirectory)), transcriber_(directory_),
+      download_(hub, events), lease_(lease)
 {
     for (const auto &[code, name] : whisperLanguages())
         languages_.append(languageRow(code, name));
@@ -27,32 +31,33 @@ VoiceModel::VoiceModel(QSettings &settings, QString modelDirectory, MicrophoneLe
     connect(&microphone_, &MicrophoneRecorder::updated, this, &VoiceModel::recordingUpdated);
     connect(&microphone_, &MicrophoneRecorder::failed, this,
         [this](const QString &error) { setState(Failed, error); });
-    connect(&download_, &ModelDownload::progress, this, [this](qint64 bytes, qint64 total) {
-        progress_ = total > 0 ? double(bytes) / double(total) : -1.0;
+    connect(&download_, &PinnedModelDownload::changed, this, [this] {
+        const auto &status = download_.status();
+        progress_ = status && status->state == ModelDownloadStatus::State::Verifying ? -1.0 :
+            (status && status->bytes_total.value_or(0) > 0
+                ? double(status->bytes_received) / double(*status->bytes_total) : 0.0);
+        download_error_ = download_.error();
         emit downloadChanged();
-    });
-    connect(&download_, &ModelDownload::finished, this, [this](bool installed, QString error) {
-        const auto waiting = state_ == WaitingForModel;
-        download_from_dictation_ = false;
-        download_error_ = std::move(error);
-        emit downloadChanged();
-        if (waiting) {
-            if (installed)
-                beginCapture();
-            else
-                setState(NeedsModel);
+        if (!downloading()) {
+            download_from_dictation_ = false;
+            if (state_ == WaitingForModel) {
+                if (status && status->state == ModelDownloadStatus::State::Installed && modelInstalled())
+                    beginCapture();
+                else
+                    setState(NeedsModel);
+            }
         }
     });
+    download_.watch(whisperPackage(WhisperModel(selectedModel())));
 }
 
 QCoro::Task<void> VoiceModel::shutdown()
 {
+    download_from_dictation_ = false;
     cancel();
-    cancelDownload();
     while (inference_active_)
         co_await qCoro(this, &VoiceModel::stateChanged);
-    while (download_.active())
-        co_await qCoro(this, &VoiceModel::downloadChanged);
+    co_await download_.shutdown();
 }
 
 void VoiceModel::setPreference(const QString &key, const QVariant &value)
@@ -91,6 +96,7 @@ void VoiceModel::setSelectedModel(int index)
         return;
     download_error_.clear();
     setPreference("model", index);
+    download_.watch(whisperPackage(WhisperModel(index)));
     emit downloadChanged();
 }
 
@@ -228,7 +234,7 @@ void VoiceModel::downloadModel()
         return;
     progress_ = 0.0;
     download_error_.clear();
-    download_.start(directory_, whisperWeights(WhisperModel(selectedModel())));
+    download_.start();
     emit downloadChanged();
 }
 

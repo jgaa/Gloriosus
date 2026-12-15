@@ -11,7 +11,11 @@ namespace gloriosus {
 
 /** @brief Snapshot of a durable download. Transfer URLs and paths stay in the backend. */
 struct ModelDownloadStatus {
-    enum class State { Queued, Downloading, Paused, Verifying, Installing, Installed, Failed, Cancelled };
+    // State values also appear in the profile download journal.
+    enum class State {
+        Queued = 0, Downloading = 1, Paused = 2, Verifying = 3,
+        Installing = 4, Installed = 5, Failed = 6, Cancelled = 7
+    };
     ModelDownloadId id;
     ModelPackageId package;
     State state = State::Queued;
@@ -19,6 +23,9 @@ struct ModelDownloadStatus {
     std::optional<quint64> bytes_total;
     std::optional<InstalledPackageId> installed;
     QString error;
+    bool missing_checksums = false; ///< At least one required file has no upstream hash.
+    std::optional<ModelId> runtime_model;
+    QString binding_error;
 };
 
 /** @brief Frontend API for model acquisition and the profile's package inventory.
@@ -36,12 +43,19 @@ public:
 
     virtual QCoro::Task<std::vector<InstalledModelPackage>> installedPackages() = 0;
     virtual QCoro::Task<std::vector<ModelDownloadStatus>> downloads() = 0;
+    /** Restore interrupted profile jobs and reconcile installed files. */
+    virtual QCoro::Task<void> restoreDownloads() { co_return; }
+    /** Stop active I/O while retaining restartable jobs. */
+    virtual QCoro::Task<void> shutdownDownloads() { co_return; }
     /** @brief Enqueue a backend-resolved revision and return its durable job ID. */
     virtual QCoro::Task<ModelDownloadId> enqueueDownload(ModelPackageId package) = 0;
+    /** Pause or cancel before filesystem promotion begins. */
     virtual QCoro::Task<void> pauseDownload(ModelDownloadId job) = 0;
+    /** Continue a paused job or retry a failed job. */
     virtual QCoro::Task<void> resumeDownload(ModelDownloadId job) = 0;
     virtual QCoro::Task<void> cancelDownload(ModelDownloadId job) = 0;
 
+    /** @brief Enumerate passive fit adapters and estimate a fresh package snapshot. */
     virtual QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() = 0;
     virtual QCoro::Task<ModelFitEstimate> estimateFit(
         std::variant<ModelPackageId, InstalledPackageId> package,

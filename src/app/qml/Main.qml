@@ -18,6 +18,7 @@ ApplicationWindow {
     required property ApprovalModel approvalModel
     required property LogModel logModel
     required property ModelCatalog modelCatalog
+    property ModelHubModel modelHubModel
     required property McpModel mcpModel
     required property ProxyModel proxyModel
     required property SearchModel searchModel
@@ -515,6 +516,7 @@ ApplicationWindow {
                 id: settingsPane
                 proxyModel: window.proxyModel
                 searchModel: window.searchModel
+                modelHub: window.modelHubModel
                 translator: window.translateModel
                 voice: window.voiceModel
                 cleanupSettings: window.transcriptCleanupSettings

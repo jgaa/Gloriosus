@@ -2,7 +2,7 @@
 Depends on stages 1–4. Read agents.md, the desktop UI conventions, and
 imodelhub.h. Use existing Qt Quick theme, scaling and navigation patterns.
 
-- Add a Model Hub entry from Models, with Discover, Installed and Downloads.
+- Place Models Hub after Models in the Settings navigator, with Discover, Installed and Downloads.
   Use the existing list/detail pattern with a responsive layout. Keep QML
   declarative. C++ view models use the Hub API and backend events. Subscribe
   before fetching snapshots. Cancel superseded search and detail requests,

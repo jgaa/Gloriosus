@@ -20,6 +20,7 @@ Pane {
     property ApprovalModel approvals
     property ProxyModel proxyModel
     property SearchModel searchModel
+    property ModelHubModel modelHub
     property TranslateModel translator
     property VoiceModel voice
     property TranscriptCleanupSettings cleanupSettings
@@ -73,6 +74,7 @@ Pane {
             { id: "network-proxy", icon: "network", name: qsTr("Network proxy") },
             { id: "inference", icon: "network", name: qsTr("Inference") },
             { id: "models", icon: "models", name: qsTr("Models") },
+            { id: "hub", icon: "hub", name: qsTr("Models Hub") },
             { id: "assistants", icon: "assistants", name: qsTr("Assistants") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
@@ -81,7 +83,6 @@ Pane {
             { id: "logging", icon: "log", name: qsTr("Logging") },
             { id: "log-viewer", icon: "terminal", name: qsTr("Log viewer") },
             { id: "events", icon: "events", name: qsTr("Events") },
-            { id: "hub", icon: "hub", name: qsTr("Hub") },
             { id: "data", icon: "data", name: qsTr("Data") }
         ].filter(page => page.id !== "translate" || !!pane.translator) },
         { heading: qsTr("Tools"), pages: [
@@ -350,13 +351,15 @@ Pane {
                     sourceComponent: pane.logViewerPage
                 }
 
-                FeaturePane {
+                Loader {
                     anchors.fill: parent
                     visible: pane.section === "hub"
-                    objectName: "pane-hub"
-                    title: qsTr("Hub")
-                    description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.")
-                    uiScale: pane.uiScale
+                    active: pane.modelHub !== null
+                    sourceComponent: ModelHubPane {
+                        objectName: "pane-hub"
+                        hub: pane.modelHub
+                        uiScale: pane.uiScale
+                    }
                 }
 
                 ScrollView {

@@ -1,4 +1,5 @@
 #include "gguf_discovery.h"
+#include "llama_fit.h"
 #include "../src/backend/models/model_service.h"
 #include "../src/backend/storage/database.h"
 
@@ -66,6 +67,109 @@ QString write_fixture(const QTemporaryDir &directory, const QString &name, const
     QFile file{directory.filePath(name)};
     expect(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size(), "Could not write GGUF fixture");
     return file.fileName();
+}
+
+QByteArray fit_fixture()
+{
+    QByteArray bytes;
+    QDataStream out(&bytes, QIODevice::WriteOnly);
+    out.setByteOrder(QDataStream::LittleEndian);
+    const auto text = [&](QByteArrayView value) {
+        out << quint64(value.size());
+        out.writeRawData(value.data(), value.size());
+    };
+    const auto number = [&](QByteArrayView key, quint32 value) {
+        text(key);
+        out << quint32(4) << value;
+    };
+    out.writeRawData("GGUF", 4);
+    out << quint32(3) << quint64(4) << quint64(8);
+    text("general.architecture");
+    out << quint32(8);
+    text("qwen3moe");
+    number("qwen3moe.context_length", 1024);
+    number("qwen3moe.embedding_length", 512);
+    number("qwen3moe.feed_forward_length", 1024);
+    number("qwen3moe.attention.head_count", 8);
+    number("qwen3moe.attention.head_count_kv", 4);
+    number("qwen3moe.block_count", 2);
+    text("tokenizer.ggml.tokens");
+    out << quint32(9) << quint32(8) << quint64(1);
+    text("x");
+    const auto tensor = [&](QByteArrayView name, quint64 size, quint64 offset) {
+        text(name);
+        out << quint32(1) << size / sizeof(float) << quint32(0) << offset;
+    };
+    constexpr quint64 expert_bytes = 8 * 1024 * 1024;
+    tensor("token_embd.weight", 32, 0);
+    tensor("blk.0.attn_q.weight", 32, 32);
+    tensor("blk.1.ffn_up_exps.weight", expert_bytes, 64);
+    tensor("output.weight", 32, 64 + expert_bytes);
+    bytes.resize((bytes.size() + 31) & ~31, '\0');
+    bytes.append(QByteArray(expert_bytes + 96, '\0'));
+    return bytes;
+}
+
+QCoro::Task<void> check_fit(const QTemporaryDir &directory)
+{
+    using namespace local_llama;
+    constexpr quint64 mib = 1024 * 1024;
+    const auto file = write_fixture(directory, QStringLiteral("fit.gguf"), fit_fixture());
+    ModelFitPackage package{{"gguf", {}, {}, {{"fit.gguf", "weights", {}}}},
+        InstalledPackageId{QUuid::createUuid()}, {file}};
+    // After headroom, the full GPU estimate should fit in VRAM on its own
+    // while the host and GPU estimates together exceed the unified RAM budget below.
+    FitHardware hardware{16384 * mib, {{{"dedicated", "Fixture GPU"}, 720 * mib},
+        {{"unified", "Fixture unified GPU", true}, 720 * mib}}};
+    FitLoadDefaults defaults{true, {{"context", 512}},
+        {{"context", 1024}, {"gpu_layers", 3}, {"flash_attention", "on"}}};
+    const auto runtime = make_fit_runtime([&](auto) -> QCoro::Task<FitLoadDefaults> {
+        co_return FitLoadDefaults{defaults};
+    },
+        [&] { return hardware; });
+    const auto assess = [&](QString device, QJsonObject workload = {}) {
+        return runtime->estimateFit(package, {{}, std::move(device), std::move(workload)}, {});
+    };
+    const auto cpu = co_await assess("cpu");
+    expect(cpu.ram.status == ModelFitStatus::Fits && cpu.vram.status == ModelFitStatus::Unavailable &&
+        cpu.workload.value("context") == 1024, "CPU placement or load default precedence was lost.");
+    const auto gpu = co_await assess("dedicated");
+    expect(gpu.vram.status == ModelFitStatus::Fits && gpu.gpu_host_ram,
+        "Full GPU placement did not fit the fixture's dedicated VRAM budget.");
+    expect(gpu.hybrid && gpu.hybrid->cpu_experts && gpu.hybrid->gpu_layers == 3 &&
+        gpu.vram.required_bytes.value() - gpu.hybrid->vram.required_bytes.value() == 8 * mib &&
+        gpu.hybrid->ram.required_bytes.value() >= gpu.gpu_host_ram->required_bytes.value() + 8 * mib,
+        "CPU expert placement did not move the measured expert tensor into RAM.");
+    const QJsonObject long_context{{"context", 4096}};
+    const QJsonObject more_slots_workload{{"slots", 3}};
+    const auto larger = co_await assess("dedicated", long_context);
+    const auto more_slots = co_await assess("dedicated", more_slots_workload);
+    expect(larger.ram.required_bytes > gpu.ram.required_bytes && larger.vram.required_bytes > gpu.vram.required_bytes &&
+        more_slots.ram.required_bytes > gpu.ram.required_bytes,
+        "Context size and slot alignment did not affect KV cache memory.");
+
+    hardware.ram_bytes = 2320 * mib;
+    const auto shared = co_await assess("unified");
+    expect(shared.gpu_shared_memory && shared.gpu_shared_memory->status == ModelFitStatus::Exceeds &&
+        shared.gpu_shared_memory->budget_bytes == 272 * mib &&
+        shared.gpu_host_ram->status == ModelFitStatus::Fits && shared.vram.status == ModelFitStatus::Fits &&
+        !shared.out_of_scope, "The unified plan did not enforce its coupled memory limit.");
+    hardware.ram_bytes = *cpu.ram.required_bytes + 2048 * mib + mib;
+    const auto tight = co_await assess("cpu");
+    expect(tight.ram.status == ModelFitStatus::Tight, "Expected CPU fit to be tight near the memory limit.");
+    hardware.ram_bytes = 2048 * mib;
+    const auto exceeds = co_await assess("cpu");
+    expect(exceeds.ram.status == ModelFitStatus::Exceeds && exceeds.out_of_scope, "CPU-only lower bound was lost.");
+
+    ModelFitPackage remote{{"gguf", "qwen3moe", {}, {{"remote.gguf", "weights", 100 * mib}}}, {}, {}};
+    const ModelFitRequest gpu_request{{}, "dedicated", {}};
+    const auto unknown = co_await runtime->estimateFit(remote, gpu_request, {});
+    expect(unknown.ram.status == ModelFitStatus::Unknown && unknown.ram.known_bytes == 100 * mib &&
+        !unknown.ram.required_bytes && !unknown.out_of_scope, "Remote file sizes were treated as a full estimate.");
+    defaults.enabled = false;
+    const auto disabled = co_await assess("cpu");
+    expect(disabled.ram.status == ModelFitStatus::Unavailable && !disabled.out_of_scope,
+        "Disabled llama.cpp returned a fit result.");
 }
 
 QCoro::Task<void> expect_failure(LocalModelConfig model, ExecutionContext context = {})
@@ -236,6 +340,7 @@ int main(int argc, char **argv)
         const QTemporaryDir directory;
         expect(directory.isValid(), "Could not create GGUF fixture directory");
         QCoro::waitFor(check_discovery(directory));
+        QCoro::waitFor(check_fit(directory));
         QCoro::waitFor(check_registry(directory));
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
