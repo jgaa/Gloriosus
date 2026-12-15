@@ -44,6 +44,8 @@ If `.agents-local.md` exists in the repository root, read it and follow its inst
 ## Skill
 Use the qt-qml-desktop skill under `.agents/skills` when changing the desktop UI. Keep QML views declarative and preserve the selected route across compact and expanded navigation.
 
+Models Hub Discover uses full-width model cards and on-demand details as specified in `specs/model-hub-5.ai`. Exempt it from the list-detail convention below.
+
 For pages that manage a collection of items, use the MCP Servers list-detail pattern unless the user asks for a different layout. Put the item list and add action on the left and the selected item's details or editor on the right. Show a short empty-state message in the detail pane when no item is selected. Reuse the shared sidebar components where applicable.
 
 All new or changed UI components must support the app themes, Auto/Light/Dark modes, and UI scale.

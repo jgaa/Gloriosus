@@ -1,34 +1,140 @@
-# Model Hub 5 — desktop Model Hub
-Depends on stages 1–4. Read agents.md, the desktop UI conventions, and
-imodelhub.h. Use existing Qt Quick theme, scaling and navigation patterns.
+# Model Hub 5 — desktop discovery redesign
 
-- Place Models Hub after Models in the Settings navigator, with Discover, Installed and Downloads.
-  Use the existing list/detail pattern with a responsive layout. Keep QML
-  declarative. C++ view models use the Hub API and backend events. Subscribe
-  before fetching snapshots. Cancel superseded search and detail requests,
-  reject stale completions and keep downloads running when the page closes.
-- Discover opens on a repository and shows search, capability/modality, MoE,
-  uncensored and abliterated filters, and minimum downloads. Show supported
-  sorts with provider meanings, including release or repository creation,
-  updated, trending, downloads and likes. Indicate local or partial coverage.
-  Display publisher, available metrics and evidence where useful.
-- Group quantizations within one entry. Use Small, Balanced and Large labels
-  when variant data supports them. Show one recommended candidate with an
-  expandable list. Prefer full GPU when suitable, then fitting hybrid or CPU
-  options. Allow users to change the runtime/device and workload assumptions,
-  including context for llama.cpp. Show file totals before explicit install.
-- Use distinct RAM and VRAM icons with accessible text for the selected
-  variant. Explain plan, budget, workload and confidence in the details.
-  Render hybrid as its own feasible placement. Hide clearly unsuitable results
-  by default and provide an override. Unknown fit remains visible and marked.
-  Never change badges or recommendations because another model loaded.
-- Display verified installed packages independently of which providers use
-  them. Preserve native import and existing specialist Settings workflows.
-  Show job progress, pause/resume/cancel/retry and remaining size or ETA when
-  known. Installing a model never starts inference or changes the chat selection.
+Update the existing Settings → Models Hub page after Models. Read agents.md,
+the desktop UI skill, src/app/qml/ModelHubPane.qml and its C++ view model.
+Use the implemented Hub services and shared types. Read only this Hub stage.
+Keep Discover, Installed and Downloads, native import and Voice settings flows.
 
-Acceptance: Exercise browse, filtering, details, install, restart and abort
-with fake services. Verify unsupported sort fields and unknown fit states,
-selection across accessibility/scale/theme changes, and unchanged fit with
-resident models. Check that the Hub can browse and display installed packages
-in a build without embedded llama.cpp.
+## Discover
+
+- Override the MCP Servers list/detail convention here. Give the results the
+  full content width. At approximately 1100 × 900 logical pixels, aim to show
+  the search controls and at least three complete compact results at normal
+  scale. Use a virtualized vertical list of wide cards. At narrow widths wrap
+  controls and move actions below the description. Avoid horizontal scrolling.
+- Top row: compact tab navigation and a hardware button summarizing selected
+  device and RAM/VRAM capacities when known. Second row: prominent search
+  field (Enter or Search), repository, sort and Filters with active count.
+  Below, show removable active rules, Reset and Show unsuitable. Keep filters
+  reachable in narrow layouts. Default focus goes to search on entering Discover.
+- Each card has a publisher icon or local monogram, prominent model name,
+  quieter publisher, concise description if available, and a few meaningful
+  badges (e.g. 35B · 3B active, MoE, Vision, Tools). Show compact downloads
+  and likes with icons and an updated date. Tooltips give exact numbers,
+  download window and evidence. Omit missing facts. Avoid external image
+  fetches solely for decoration. Never display raw Markdown as a description.
+- Align the recommended variant, total size, separate RAM and VRAM icons
+  and primary Download action consistently. Let users expand alternatives
+  without losing their place. Keep installed/downloading states actionable.
+  Show actual size before enqueueing the exact revision and variant.
+- Open a card's details in place or as a full-width subpage. Back/Escape
+  restores search, filters, scroll position and keyboard focus. Child actions
+  do not also activate the card. Show capabilities, evidence, description,
+  dates, variants and their fit. Collapse Technical details (revision, exact
+  parameter counts) and Repository files (count, shards, auxiliary files).
+  Render long file lists lazily only when expanded.
+- Use app typography, palette roles, subtle borders, shared radius, consistent
+  padding and scaled spacing. Support light/dark/auto, keyboard navigation,
+  visible focus, screen readers and translated labels. Avoid large form fields
+  on the results surface. Distinguish loading, offline/error with Retry, empty
+  results with Reset, and partial results with Load more when possible.
+
+## Relevance and filters
+
+- On first entry and Reset, require Text → Text and ignore every other
+  capability. Show unsuitable defaults off. No implicit format, publisher,
+  architecture or alignment restriction. Keep edits across tab navigation.
+  Clear all removes even Text → Text, enabling image, video and speech searches.
+  Removing a chip sets its rule to Ignored. Never silently restore a removed
+  default on search, paging, repository change or return from details.
+- Text → Text means Generate can accept a text prompt alone and produce text
+  in ONE advertised combination. Text must be explicitly accepted and no
+  additional input may be mandatory for that combination. Additional optional
+  inputs, outputs, features and separate operations are welcome. Never combine
+  evidence from different modes. A text-output tag alone is insufficient.
+  An image-required captioner fails. A vision model with a text-only chat
+  mode passes. Treat missing evidence as unknown. Do not blanket-exclude
+  multimodal families or infer text-only support from a name.
+- Use one compound rule in ModelSearchQuery::capabilities. Check the existing
+  matches_modalities and remote_pipeline logic in hugging_face_metadata.cpp.
+  Simple membership also matches mandatory Image + Text. Express text-alone
+  semantics explicitly in the shared query/matcher if needed, preserving
+  ordinary input-presence filters. Push down only predicates that preserve
+  all valid matches, then refine locally. Never restrict to a single pipeline
+  tag when other tags can satisfy the query.
+- Filters opens a compact popover or drawer. Group input/output modes,
+  operations and features (including tools, reasoning, structured output,
+  vision and audio). Each capability row has three adjacent, directly
+  selectable icon buttons in order: checkmark Require, minus Ignored,
+  crossed circle Deny. Use labeled column headers, rounded selected segment,
+  shape and contrast independent of color, hover/focus tooltips and accessible
+  names including capability and state. Exactly one selection per row.
+  Support Tab between rows, arrows within a row and Space to select.
+- Map Require / Ignored / Deny to Require / Any / Exclude. Require needs
+  positive evidence. Ignored adds no predicate. Deny excludes positive
+  matches, leaving unknowns visibly uncertain. Combine active rows with AND.
+  Show required and denied chips with distinct icons and accessible labels.
+  Apply commits all draft changes in one search. Cancel discards them.
+- Retain MoE/dense, independent uncensored and abliterated choices, minimum
+  downloads, format and operation controls. Show source-supported sorts for
+  relevance, release, creation, update, trending, downloads and likes. Preserve
+  metric meanings and label sorting limited to retrieved results.
+- With Show unsuitable off, omit confirmed zero-installable-variant entries,
+  incompatible entries and those whose every viable variant demonstrably
+  exceeds the selected machine's budgets. Keep entries with a viable hybrid
+  plan. Show unsuitable reveals excluded entries with reasons and disables
+  impossible downloads. It does not relax explicit capability filters.
+  Unknown fit stays visible with a question mark. Missing details, gated
+  access and request errors are distinct from confirmed incompatibility.
+- Use listing metadata first. Fetch additional details and estimates for
+  visible/nearby results with bounded concurrency, caching and cancellation.
+  Never download weights for discovery. Refill filtered pages within request
+  limits, preserve the scroll anchor and reject stale search/detail/fit replies.
+  Avoid eager per-result fan-out and empty pages with no way to continue.
+
+## Open in Browser
+
+- Provide an external-link icon and “Open in Browser” button in model details,
+  including unsuitable entries, plus a compact card shortcut when space allows.
+  Omit both when the repository has no safe canonical model page.
+- Let the repository adapter supply an optional validated HTTPS model page
+  through RepositoryModel and the C++ view model. For Hugging Face use
+  https://huggingface.co/{owner}/{model} with validated, individually encoded
+  path segments. Support valid single-segment IDs. Keep URL construction out
+  of QML. Restrict to the repository's approved web origin. Reject credentials,
+  traversal, unexpected schemes/hosts and malformed IDs. Never use a model
+  card link, API endpoint, signed file URL, token or local path.
+- Open only on explicit activation through the system browser (Qt desktop
+  services and Flatpak portal). Report launch failure inline. Preserve view
+  state. No embedded web view or automatic navigation.
+
+## Fit and lifecycle
+
+- Hardware button opens runtime/device and workload settings. Keep context
+  readily accessible for llama.cpp. Tuck slots, GPU layers, flash attention
+  and other runtime-specific tuning under Advanced. Use runtime descriptors.
+- Estimate per variant, favoring suitable full GPU, then hybrid or CPU plans.
+  Group variants as Small/Balanced/Large where supported. Explain budgets,
+  effective settings, uncertainty and hybrid placement in accessible tooltips.
+  Use stable capacities with headroom. Current loads and live free memory
+  never affect fit, ranking or visibility. Count all MoE weights.
+- Keep QML declarative. Subscribe before snapshots. Keep downloads alive
+  across navigation. Installed shows verified packages across runtimes.
+  Downloads shows progress, pause/resume/cancel/retry and size or ETA when
+  known. Installing leaves chat selection and model loading under user control.
+
+## Acceptance
+
+- Fixture search includes text-only, text plus optional vision, mandatory
+  image captioning, image generation, TTS, transcription and unknown claims.
+  Verify default and cleared results, independently denying vision, requiring
+  tools while denying reasoning, unknowns, chip removal and Reset.
+- Verify zero variants, one viable variant among oversized choices, hybrid
+  MoE, unknown estimates, offline retry, stale replies and bounded pagination.
+  Recheck with another model loaded and in a build without embedded llama.
+- Test browser action with an injected launcher, exact Hugging Face page,
+  missing page, hostile ID, failed launch and no activation on card selection.
+- Exercise browse → details → back, install, restart and abort. Verify keyboard
+  and screen-reader states for every segment. Review screenshots at 1100 × 900
+  and narrow widths, both palettes and increased scale. Run project QML lint
+  and relevant tests. Follow agents.md for test registration.
