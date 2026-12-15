@@ -29,11 +29,15 @@
 #include "tools/web.h"
 
 #include <QCommandLineParser>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFontInfo>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QLockFile>
 #include <QQmlApplicationEngine>
 #include <QtQml/QQmlExtensionPlugin>
 #include <QQuickStyle>
@@ -42,6 +46,7 @@
 #include <QStandardPaths>
 #include <QTemporaryFile>
 #include <QUrl>
+#include <QWindow>
 
 #include <gloriosus/logging.h>
 
@@ -241,6 +246,33 @@ int main(int argc, char **argv)
             return fail("Cannot write to " + directory + ": " + probe.errorString());
     }
 
+    // Hold ownership until all profile services have finished shutting down.
+    const QDir profileData(data);
+    QLockFile instanceLock(profileData.filePath(".gloriosus.lock"));
+    instanceLock.setStaleLockTime(0);
+    const auto profileHash = QCryptographicHash::hash(profileData.canonicalPath().toUtf8(),
+        QCryptographicHash::Sha256).toHex().left(32);
+    const auto endpoint = QStringLiteral("gloriosus-") + QString::fromLatin1(profileHash);
+    if (!instanceLock.tryLock(0)) {
+        if (instanceLock.error() != QLockFile::LockFailedError)
+            return fail("Cannot lock the Gloriosus profile. Check directory permissions.");
+
+        QLocalSocket existing;
+        existing.connectToServer(endpoint);
+        if (!existing.waitForConnected(1000))
+            return fail("Gloriosus is already using this profile but could not be activated.");
+        return 0;
+    }
+
+    QLocalServer activation;
+    activation.setSocketOptions(QLocalServer::UserAccessOption);
+    // Only the lock owner may clean up a socket left behind by a crash.
+    if (!activation.listen(endpoint)) {
+        if (activation.serverError() != QAbstractSocket::AddressInUseError ||
+            !QLocalServer::removeServer(endpoint) || !activation.listen(endpoint))
+            return fail("Cannot listen for Gloriosus activation requests: " + activation.errorString());
+    }
+
     QSettings settings(QDir(config).filePath("preferences.ini"), QSettings::IniFormat);
     settings.setFallbacksEnabled(false);
     const auto console_level = parse_log_level(settings.value("logging/consoleLevel", "info").toString())
@@ -390,7 +422,7 @@ int main(int argc, char **argv)
     try {
         QCoro::waitFor(model_hub->restoreDownloads());
     } catch (const std::exception &) {
-        LFLOG_WARN << "Could not restore the profile's model download jobs";
+        LFLOG_ERROR << "Could not restore the profile's model download jobs";
     }
     gloriosus::MicrophoneLease microphone;
     gloriosus::VoiceModel voice_model{settings, QDir(data).filePath("whisper"), &microphone, model_hub.get(), &events};
@@ -426,9 +458,27 @@ int main(int argc, char **argv)
     });
     engine.loadFromModule("Gloriosus", "Main");
     const auto loaded = !engine.rootObjects().isEmpty();
-    if (loaded)
+    if (loaded) {
         LFLOG_DEBUG << "Application window loaded";
+        if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().first())) {
+            const auto activate = [&activation, window] {
+                if (!activation.hasPendingConnections())
+                    return;
+                while (auto *socket = activation.nextPendingConnection())
+                    socket->deleteLater();
+                LFLOG_DEBUG << "Activating the existing window after a second launch";
+                if (window->windowState() == Qt::WindowMinimized)
+                    window->setWindowStates(window->windowStates() & ~Qt::WindowMinimized);
+                window->setVisible(true);
+                window->raise();
+                window->requestActivate();
+            };
+            QObject::connect(&activation, &QLocalServer::newConnection, window, activate);
+            activate(); // A second launch may have arrived during startup.
+        }
+    }
     const auto exit_code = loaded ? app.exec() : fail("Cannot load the application window.");
+    activation.close();
     QCoro::waitFor(translate_model.shutdown());
     QCoro::waitFor(transcript_model.shutdown());
     QCoro::waitFor(cleanup_settings.shutdown());

@@ -24,7 +24,7 @@ void expect(bool condition, const char *description)
         throw std::runtime_error{description};
 }
 
-QByteArray fixture(QByteArray arch, std::optional<quint16> shard = {})
+QByteArray fixture(QByteArray arch, std::optional<quint16> shard = {}, QByteArrayView tensor = {})
 {
     QByteArray bytes;
     QDataStream out(&bytes, QIODevice::WriteOnly);
@@ -55,7 +55,10 @@ QByteArray fixture(QByteArray arch, std::optional<quint16> shard = {})
         text("split.tensors.count");
         out << quint32(5) << qint32(2);
     }
-    text(shard == 1 ? "weights-two" : "weights-one");
+    if (tensor.empty())
+        text(shard == 1 ? "weights-two" : "weights-one");
+    else
+        text(tensor);
     out << quint32(1) << quint64(1) << quint32(0) << quint64(0);
     bytes.resize((bytes.size() + 31) & ~31, '\0');
     bytes.append(QByteArray(4, '\0'));
@@ -163,9 +166,29 @@ QCoro::Task<void> check_fit(const QTemporaryDir &directory)
 
     ModelFitPackage remote{{"gguf", "qwen3moe", {}, {{"remote.gguf", "weights", 100 * mib}}}, {}, {}};
     const ModelFitRequest gpu_request{{}, "dedicated", {}};
+    hardware.ram_bytes = 16384 * mib;
+    const auto preliminary = co_await runtime->estimateFit(remote, gpu_request, {});
+    expect(preliminary.ram.status == ModelFitStatus::Fits && preliminary.ram.known_bytes == 100 * mib &&
+        preliminary.ram.required_bytes > preliminary.ram.known_bytes &&
+        preliminary.compatibility == Support::Unknown && !preliminary.out_of_scope,
+        "Expected a preliminary workload estimate without confirmation of compatibility.");
+    const QJsonObject custom{{"ram_budget_gib", 0.5}, {"vram_budget_gib", 0.25}};
+    const auto custom_fit = co_await assess("dedicated", custom);
+    expect(custom_fit.ram.budget_bytes == 512 * mib && custom_fit.vram.budget_bytes == 256 * mib,
+        "Explicit budgets must replace headroom for inspected packages.");
+    const ModelFitRequest limited{{}, "dedicated", custom};
+    const auto limited_fit = co_await runtime->estimateFit(remote, limited, {});
+    expect(limited_fit.ram.budget_bytes == 512 * mib && limited_fit.vram.budget_bytes == 256 * mib &&
+        limited_fit.ram.status == ModelFitStatus::Exceeds && !limited_fit.out_of_scope,
+        "A preliminary estimate must use custom budgets without rejecting a model.");
+    const QJsonObject oversized{{"ram_budget_gib", 32}, {"vram_budget_gib", 2}};
+    const auto capped = co_await assess("dedicated", oversized);
+    expect(capped.ram.budget_bytes == hardware.ram_bytes && capped.vram.budget_bytes == 720 * mib,
+        "An override exceeded physical capacity.");
+    remote.layout.files.push_back({"second.gguf", "weights", {}});
     const auto unknown = co_await runtime->estimateFit(remote, gpu_request, {});
-    expect(unknown.ram.status == ModelFitStatus::Unknown && unknown.ram.known_bytes == 100 * mib &&
-        !unknown.ram.required_bytes && !unknown.out_of_scope, "Remote file sizes were treated as a full estimate.");
+    expect(unknown.ram.status == ModelFitStatus::Unknown && !unknown.ram.known_bytes &&
+        !unknown.ram.required_bytes && !unknown.out_of_scope, "Incomplete manifest was treated as a full estimate.");
     defaults.enabled = false;
     const auto disabled = co_await assess("cpu");
     expect(disabled.ram.status == ModelFitStatus::Unavailable && !disabled.out_of_scope,
@@ -224,6 +247,14 @@ QCoro::Task<void> check_discovery(const QTemporaryDir &directory)
     co_await expect_failure(projector);
 
     auto bad = model;
+    bad.files = {write_fixture(directory, QStringLiteral("renamed.gguf"),
+        fixture("qwen4exp", {}, "blk.40.nextn.eh_proj.weight"))};
+    co_await expect_failure(bad);
+    expect(gloriosus::local_llama::inspect_memory(bad, {}).incompatible,
+        "MTP-only GGUF was considered a usable model");
+    bad.files = {write_fixture(directory, QStringLiteral("base.gguf"),
+        fixture("qwen4exp", {}, "blk.0.hc_attn_norm.weight"))};
+    gloriosus::local_llama::validate_model_for_load(bad, {});
     auto broken = fixture("llama");
     broken.chop(1);
     bad.files = {write_fixture(directory, QStringLiteral("truncated.gguf"), broken)};

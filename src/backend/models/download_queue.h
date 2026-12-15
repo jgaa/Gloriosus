@@ -28,6 +28,7 @@ public:
     QCoro::Task<void> shutdown();
     QCoro::Task<std::vector<ModelDownloadStatus>> snapshots();
     QCoro::Task<ModelDownloadId> enqueue(ModelPackageId package);
+    QCoro::Task<void> remove(InstalledPackageId package);
     QCoro::Task<void> control(ModelDownloadId job, ModelDownloadStatus::State state);
 
 private:

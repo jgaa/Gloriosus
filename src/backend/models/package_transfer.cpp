@@ -185,7 +185,7 @@ void atomic_rename(const QString &from, const QString &to)
     std::filesystem::rename(std::filesystem::path(from.toStdU16String()),
         std::filesystem::path(to.toStdU16String()), error);
     if (error) {
-        LFLOG_TRACE << "Package promotion failed, filesystem error " << error.value();
+        LFLOG_ERROR << "Package promotion failed, filesystem error " << error.value();
         throw TransferError{"Cannot move the verified model into its install folder."};
     }
     const auto target_parent = QFileInfo(to).absolutePath();
@@ -229,14 +229,22 @@ QCoro::Task<TransferResult> receive(QNetworkAccessManager &network, const QUrl &
     QUrl target = initial;
     for (int hop = 0; hop <= 5; ++hop) {
         check_stop(stop);
+        // Signed URLs can grant temporary access. Keep full URLs at trace level only.
+        LFLOG_TRACE << "Model transfer hop=" << hop << " url=" << target.toEncoded().toStdString();
         const auto authorization = policy ? policy(initial, target)
             : ((target.scheme() == u"https" && same_origin(initial, target))
                 ? std::optional<QByteArray>{QByteArray{}} : std::nullopt);
-        require(authorization.has_value() && target.isValid() && !target.host().isEmpty() &&
+        const bool allowed = authorization.has_value() && target.isValid() && !target.host().isEmpty() &&
             target.userInfo().isEmpty() && !target.hasFragment() &&
             (target.scheme() == u"https" || (target.scheme() == u"http" &&
-                (target.host() == u"127.0.0.1" || target.host() == u"::1"))),
-            "The repository blocked the model transfer destination.");
+                (target.host() == u"127.0.0.1" || target.host() == u"::1")));
+        if (!allowed) {
+            LFLOG_ERROR << "Blocked model transfer hop=" << hop << " host=" << target.host().toStdString()
+                        << " scheme=" << target.scheme().toStdString() << " port=" << target.port(443)
+                        << " policyAccepted=" << authorization.has_value();
+            throw TransferError{"The repository blocked the model transfer destination."};
+        }
+        LFLOG_DEBUG << "Model transfer hop=" << hop << " host=" << target.host().toStdString();
 
         QNetworkRequest request(target);
         request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
@@ -334,7 +342,7 @@ QCoro::Task<TransferResult> receive(QNetworkAccessManager &network, const QUrl &
             co_return TransferResult::Restart;
         }
         if (reply->error() != QNetworkReply::NoError || !accepted) {
-            LFLOG_TRACE << "Model transfer failed, HTTP " << status << ", Qt Network " << int(reply->error());
+            LFLOG_ERROR << "Model transfer failed, HTTP " << status << ", Qt Network " << int(reply->error());
             throw TransferError{"Model transfer interrupted. Retry to resume."};
         }
         require(received > 0 && (expected < 0 || received == expected), "The model download ended early.");
@@ -456,6 +464,7 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
         if (QFileInfo::exists(final_file)) {
             progress(State::Verifying, received, total);
             if (!identity.isEmpty() && verified_file(final_file, file, digests, stop)) {
+                LFLOG_DEBUG << "Reusing verified model component, bytes=" << *file.bytes;
                 received += *file.bytes;
                 continue;
             }
@@ -506,6 +515,7 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
         progress(State::Verifying, received + quint64(partial.size()), total);
         const auto size = partial.size();
         require(size > 0, "The model server returned an empty file.");
+        LFLOG_DEBUG << "Verifying model component, bytes=" << size << " expected=" << expected;
         const bool verified = verifyModelArtifact(partial, {file.relative_path, {}, expected, digests.sha256,
             digests.git_blob_sha1}, stop);
         check_stop(stop);
@@ -586,11 +596,32 @@ void promotePackage(const TransferPaths &paths, const VerifiedTransfer &verified
     }
 }
 
+void removeInstalledFiles(const TransferPaths &paths, const ModelPackageLayout &layout)
+{
+    const auto base = promoted(paths, false);
+    QStringList files;
+    for (const auto &member : layout.files)
+        files.append(checked_path(base, member.relative_path, false, false));
+
+    // Remove only registered components. Other files in the folder belong to the user.
+    for (const auto &file : files) {
+        if (QFileInfo::exists(file))
+            require(QFile::remove(file), "Cannot delete a downloaded model file.");
+        if (paths.specialist_folder.isEmpty()) {
+            auto parent = QFileInfo(file).absolutePath();
+            while (parent != base && parent.startsWith(base + u'/') && QDir().rmdir(parent))
+                parent = QFileInfo(parent).absolutePath();
+        }
+    }
+    if (paths.specialist_folder.isEmpty())
+        QDir().rmdir(base);
+}
+
 void discardStaging(const TransferPaths &paths)
 {
     const auto directory = scratch(paths, false);
     if (QFileInfo::exists(directory) && !QDir(directory).removeRecursively())
-        LFLOG_TRACE << "Could not remove a model download staging directory";
+        LFLOG_ERROR << "Could not remove a model download staging directory";
 }
 
 } // namespace gloriosus::packages

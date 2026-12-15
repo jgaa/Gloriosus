@@ -4,6 +4,7 @@
 #include "download_queue.h"
 
 #include "../storage/database_task.h"
+#include <gloriosus/logging.h>
 
 #ifdef GLORIOSUS_LOCAL_LLAMA
 #include "catalog_values.h"
@@ -17,6 +18,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <deque>
 
 namespace gloriosus::packages {
 namespace {
@@ -341,12 +343,18 @@ public:
         const auto adapter = repository(id.repository);
         auto result = co_await adapter->details(id, cancellation);
         if (!cancellation.stop_requested() && result.model.id == id) {
-            // Fits for the open entry can share immutable package metadata.
-            // Downloads still resolve the manifest afresh.
-            fit_packages_ = result.packages;
-            std::erase_if(fit_packages_, [&id, &result](const auto &package) {
+            // Concurrent previews must not evict each other's variants. Keep
+            // recent manifests grouped by repository entry. Downloads still
+            // resolve their exact manifest independently.
+            auto packages = result.packages;
+            std::erase_if(packages, [&id, &result](const auto &package) {
                 return package.id.model != id || package.id.revision != result.revision || result.revision.isEmpty();
             });
+            std::erase_if(fit_packages_, [&id](const auto &group) { return group.front().id.model == id; });
+            if (!packages.empty())
+                fit_packages_.push_front(std::move(packages));
+            if (fit_packages_.size() > 32)
+                fit_packages_.pop_back();
         }
         co_return result;
     }
@@ -361,6 +369,10 @@ public:
     QCoro::Task<void> resumeDownload(ModelDownloadId job) override
     {
         return download_queue_.control(job, ModelDownloadStatus::State::Queued);
+    }
+    QCoro::Task<void> deleteDownload(InstalledPackageId package) override
+    {
+        return download_queue_.remove(package);
     }
     QCoro::Task<void> cancelDownload(ModelDownloadId job) override
     {
@@ -381,10 +393,14 @@ public:
 
         std::optional<ModelFitPackage> input;
         if (const auto *remote = std::get_if<ModelPackageId>(&package)) {
-            const auto found = std::ranges::find(fit_packages_, *remote, &ModelPackage::id);
-            if (found != fit_packages_.end()) {
-                input = ModelFitPackage{found->layout, {}, {}};
-            } else {
+            for (const auto &group : fit_packages_) {
+                const auto found = std::ranges::find(group, *remote, &ModelPackage::id);
+                if (found != group.end()) {
+                    input = ModelFitPackage{found->layout, {}, {}};
+                    break;
+                }
+            }
+            if (!input) {
                 const auto adapter = repository(remote->model.repository);
                 auto manifest = co_await adapter->resolveDownload(*remote, cancellation);
                 if (manifest.package.id != *remote)
@@ -407,8 +423,10 @@ private:
         const auto entry = std::ranges::find_if(adapters_, [id](const auto &candidate) {
             return candidate.first == id;
         });
-        if (entry == adapters_.end())
+        if (entry == adapters_.end()) {
+            LFLOG_ERROR << "Unknown model repository " << id.value.toString().toStdString();
             throw std::invalid_argument{"Unknown model repository."};
+        }
         return entry->second;
     }
 
@@ -416,7 +434,7 @@ private:
     std::vector<std::pair<ModelRepositoryId, std::shared_ptr<IModelRepository>>> adapters_;
     std::vector<std::pair<QString, std::unique_ptr<ILocalModelRuntime>>> runtimes_;
     packages::DownloadQueue download_queue_;
-    std::vector<ModelPackage> fit_packages_;
+    std::deque<std::vector<ModelPackage>> fit_packages_;
 };
 
 } // namespace

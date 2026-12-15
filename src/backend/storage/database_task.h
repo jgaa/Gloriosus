@@ -21,9 +21,9 @@ namespace gloriosus::storage {
 inline void check(const char *operation, const char *stage, int code, int expected = SQLITE_OK)
 {
     if (code != expected) {
-        LFLOG_TRACE << "SQLite backend storage: " << operation << ", " << stage
+        LFLOG_ERROR << "SQLite backend storage: " << operation << ", " << stage
                     << " expected SQLite code " << expected << ", observed " << code;
-        throw std::runtime_error{"The profile database could not be accessed. See trace logs for details."};
+        throw std::runtime_error{"The profile database could not be accessed. See logs for details."};
     }
 }
 
@@ -94,7 +94,7 @@ public:
         const QByteArray bytes(reinterpret_cast<const char *>(data), length);
         const auto value = QString::fromUtf8(bytes);
         if (!data || value.toUtf8() != bytes) {
-            LFLOG_TRACE << "SQLite backend storage: " << operation_ << ", invalid text in result column " << column;
+            LFLOG_ERROR << "SQLite backend storage: " << operation_ << ", invalid text in result column " << column;
             throw std::runtime_error{"Invalid profile database text."};
         }
         return value;
@@ -192,6 +192,7 @@ QCoro::Task<std::invoke_result_t<Function, Database &>> database_task(
                 }
                 promise.addResult(std::move(value));
             } catch (...) {
+                LFLOG_ERROR << "Database operation failed: " << operation;
                 promise.setException(std::current_exception());
             }
             promise.finish();

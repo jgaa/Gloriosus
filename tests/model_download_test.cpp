@@ -260,6 +260,15 @@ QCoro::Task<void> restart_case(FileServer::Mode mode, bool metadata_changed)
         installed[0].id == *done.installed && installed[0].available && installed[0].layout.files.size() == 2 &&
         installed[0].layout.files[0].relative_path == u"shards/weights" &&
         installed[0].layout.files[1].relative_path == u"config", "Publication lost a component or checksum status.");
+    const auto folder = profile.directory.filePath("model-packages/installed/" + job.value.toString(QUuid::WithoutBraces));
+    QFile unrelated(folder + "/keep.txt");
+    require(unrelated.open(QIODevice::WriteOnly), "Could not create unrelated file.");
+    unrelated.close();
+    co_await hub->deleteDownload(*done.installed);
+    require(!QFileInfo::exists(folder + "/shards/weights") && !QFileInfo::exists(folder + "/config") &&
+        unrelated.exists(), "Deletion did not respect package ownership.");
+    require((co_await hub->installedPackages()).empty() && (co_await hub->downloads()).empty(),
+        "Deleted download remained in the inventory or journal.");
 }
 
 QCoro::Task<void> error_cases()

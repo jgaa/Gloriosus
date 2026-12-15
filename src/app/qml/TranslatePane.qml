@@ -55,13 +55,14 @@ Pane {
     contentItem: ScrollView {
         id: viewport
         contentWidth: availableWidth
-        contentHeight: body.height
+        implicitHeight: body.implicitHeight + topPadding + bottomPadding
+        contentHeight: Math.max(availableHeight, body.implicitHeight)
         clip: true
 
         ColumnLayout {
             id: body
             width: viewport.availableWidth
-            height: Math.max(viewport.availableHeight, implicitHeight)
+            height: viewport.contentHeight
             spacing: 8 * page.uiScale
 
             RowLayout {

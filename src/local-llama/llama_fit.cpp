@@ -15,6 +15,7 @@
 #include <QtConcurrentRun>
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <limits>
 #include <stdexcept>
@@ -100,8 +101,19 @@ FitHardware read_hardware()
     return result;
 }
 
-Bytes budget(Bytes total, quint64 headroom)
+constexpr quint64 gib = 1024 * mib;
+constexpr double max_budget_gib = double(std::numeric_limits<quint64>::max() / gib);
+
+Bytes budget(Bytes total, quint64 headroom, const QJsonValue &override_gib)
 {
+    // An override is already a usable budget. Do not reserve headroom twice.
+    if (!override_gib.isUndefined()) {
+        const auto value = override_gib.toDouble();
+        if (!std::isfinite(value) || value < 1.0 / gib || value > max_budget_gib)
+            throw std::invalid_argument{"Invalid memory budget."};
+        const auto bytes = quint64(value * gib);
+        return total ? std::min(bytes, *total) : bytes;
+    }
     if (!total)
         return std::nullopt;
     return *total - std::min(*total, headroom);
@@ -269,6 +281,48 @@ bool over(quint64 bytes, Bytes limit)
     return limit && bytes > *limit;
 }
 
+// A manifest gives the resident weight scale, but no tensor geometry. Keep
+// compatibility unknown and never reject a package based on these allowances.
+void estimate_manifest(ModelFitEstimate &result, quint64 weights, QStringView architecture,
+    quint64 context, int slot_count, bool flash, Bytes ram, Bytes vram, bool gpu, bool shared)
+{
+    // Allow for alignment, graph buffers, output and a per-slot workspace.
+    // Approximate KV + attention scratch per token, with a larger allowance
+    // for unknown geometry. Context is shared, not multiplied by slot count.
+    const auto tokens = context ? context : 4096;
+    if (!context)
+        result.workload.insert("assumed_context", int(tokens));
+    const auto cache_kib = known_attention(architecture) ? 256 : 512;
+    const auto cache = multiply(tokens, (cache_kib + (flash ? 0 : 128)) * 1024);
+    const auto workspace = add(512 * mib, multiply(slot_count, 64 * mib));
+    const auto resident = add(weights, weights / 16);
+    const auto demand = add(resident, cache);
+    result.ram = classify(add(demand, workspace), ram, weights);
+    if (!gpu) {
+        result.vram.status = ModelFitStatus::Unavailable;
+        return;
+    }
+    const auto host = add(workspace, weights / 16);
+    result.gpu_host_ram = classify(host, ram);
+    result.vram = classify(add(demand, workspace), vram);
+    if (shared)
+        result.gpu_shared_memory = classify(add(host, *result.vram.required_bytes), ram);
+    if (!ram || !vram || *vram <= workspace || *ram <= workspace)
+        return;
+
+    // Estimate a split by usable capacity. Never discount inactive experts.
+    // Only inspected tensors can establish actual layer/expert boundaries.
+    const auto fraction = double(*vram - workspace) / (double(*vram - workspace) + (*ram - workspace));
+    const auto moved = std::min(*vram - workspace, multiply(demand / 1024, quint64(fraction * 1024)));
+    if (!moved || moved >= demand)
+        return;
+    const auto cpu_part = add(workspace, demand - moved);
+    const auto gpu_part = add(workspace, moved);
+    result.hybrid = ModelFitEstimate::Hybrid{classify(cpu_part, ram), classify(gpu_part, vram),
+        label("Approximate split, layer placement unverified"),
+        shared ? std::optional{classify(add(cpu_part, gpu_part), ram)} : std::nullopt, {}, false};
+}
+
 ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest request,
     const FitLoadDefaults &defaults, const FitHardware &hardware, std::stop_token cancellation)
 {
@@ -286,6 +340,9 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
         !compatible_layout(package.layout))
         return unavailable(Support::Unsupported);
 
+    // Fit-only options must never reach the model loader.
+    const auto ram_override = request.workload.take("ram_budget_gib");
+    const auto vram_override = request.workload.take("vram_budget_gib");
     auto overrides = defaults.model;
     for (auto it = request.workload.begin(); it != request.workload.end(); ++it)
         overrides.insert(it.key(), it.value());
@@ -306,11 +363,16 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
     result.device = gpu_available ? gpu->device.key
         : request.device.isEmpty() ? QString::fromLatin1(cpu_key) : request.device;
 
-    const auto ram_budget = budget(hardware.ram_bytes, 2048 * mib);
-    auto vram_budget = gpu_available ? budget(gpu->total_bytes, 512 * mib) : std::nullopt;
+    const auto ram_budget = budget(hardware.ram_bytes, 2048 * mib, ram_override);
+    auto vram_budget = gpu_available ? budget(gpu->total_bytes, 512 * mib, vram_override) : std::nullopt;
     const bool shared = gpu_available && gpu->device.shared_memory;
     if (shared && ram_budget && vram_budget)
         vram_budget = std::min(*ram_budget, *vram_budget);
+
+    if (!ram_override.isUndefined() && ram_budget)
+        result.workload.insert("ram_budget_gib", double(*ram_budget) / gib);
+    if (!vram_override.isUndefined() && vram_budget)
+        result.workload.insert("vram_budget_gib", double(*vram_budget) / gib);
 
     const auto metadata = inspect(package, cancellation);
     if (cancellation.stop_requested())
@@ -329,6 +391,12 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
     if (!memory) {
         const auto known = metadata ? Bytes{add(metadata->tensor_bytes, metadata->projector_bytes)}
             : package.installed ? std::nullopt : manifest_size(package.layout);
+        if (known && *known && !package.installed && context <= 1'048'576) {
+            estimate_manifest(result, *known, architecture, context, slot_count,
+                params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED, ram_budget, vram_budget,
+                gpu_available, shared);
+            return result;
+        }
         result.ram = classify({}, ram_budget, known);
         result.vram = classify({}, vram_budget);
         if (!gpu_available)
@@ -433,6 +501,13 @@ public:
             {"flash_attention", label("Flash attention"), {},
                 {{"type", "string"}, {"enum", QJsonArray{"auto", "on", "off"}}}, QJsonValue{"auto"}, {}, Support::Supported}
         };
+        const QJsonObject budget_schema{{"type", "number"}, {"minimum", 1.0 / gib}, {"maximum", max_budget_gib}};
+        result.workload_parameters.push_back({"ram_budget_gib", label("RAM budget (GiB)"),
+            label("Leave blank for automatic headroom. Limited to physical RAM."), budget_schema, {}, {}, Support::Supported});
+        if (!hardware.gpus.empty())
+            result.workload_parameters.push_back({"vram_budget_gib", label("VRAM budget (GiB)"),
+                label("Leave blank for automatic headroom. Limited to device and shared memory capacity."),
+                budget_schema, {}, {}, Support::Supported});
         co_return result;
     }
 

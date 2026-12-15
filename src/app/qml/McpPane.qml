@@ -328,10 +328,15 @@ Pane {
         title: qsTr("Delete MCP server?")
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.mcp.remove(serverMenu.targetKey)
-        contentItem: Label {
-            text: qsTr("Remove %1 and its saved tool settings?").arg(serverMenu.targetName)
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
+        contentItem: Item {
+            implicitHeight: confirmDeleteMessage.implicitHeight
+            Label {
+                id: confirmDeleteMessage
+                width: confirmDelete.availableWidth
+                text: qsTr("Remove %1 and its saved tool settings?").arg(serverMenu.targetName)
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 #include "../storage/database_task.h"
 
 #include <gloriosus/ieventsource.h>
+#include <gloriosus/logging.h>
 #include <gloriosus/imodelservice.h>
 #include <gloriosus/pinnedmodels.h>
 
@@ -79,6 +80,35 @@ QCoro::Task<ModelId> bind_package(IModelService &models, InstalledPackageId inst
     co_return co_await models.bindInstalledPackage(provider->id, installed, stop);
 }
 
+struct DownloadProfile {
+    std::shared_ptr<QLockFile> lock;
+    std::vector<ModelPackageId> legacy;
+};
+
+DownloadProfile scanProfile(const QString &profile)
+{
+    auto lock = std::make_shared<QLockFile>(QDir(profile).filePath(QStringLiteral(".model-downloads.lock")));
+    lock->setStaleLockTime(0);
+    if (!lock->tryLock(0)) {
+        LFLOG_ERROR << "Cannot acquire profile download lock, QLockFile error " << int(lock->error());
+        throw std::runtime_error{"Another process owns model downloads for this profile."};
+    }
+    std::vector<ModelPackageId> legacy;
+    const std::vector ids{whisperPackage(WhisperModel::Small), whisperPackage(WhisperModel::Medium),
+        whisperPackage(WhisperModel::Large), cleanupPackage(QStringLiteral("preset/s1-mini")),
+        cleanupPackage(QStringLiteral("preset/openwhispr"))};
+    for (const auto &id : ids) {
+        const auto pinned = pinnedTransfer(id);
+        const auto &member = pinned->manifest.package.layout.files.front();
+        const auto folder = QDir(profile).filePath(pinned->folder);
+        const QFileInfo file(QDir(folder).filePath(member.relative_path));
+        if (!QFileInfo(folder).isSymLink() && !file.isSymLink() && file.isFile() &&
+            quint64(file.size()) == *member.bytes)
+            legacy.push_back(id);
+    }
+    return {std::move(lock), std::move(legacy)};
+}
+
 } // namespace
 
 DownloadQueue::DownloadQueue(QString database, Repository repository, IEventSource *events, IModelService *models)
@@ -106,27 +136,9 @@ QCoro::Task<void> DownloadQueue::restore()
 
 QCoro::Task<void> DownloadQueue::restoreJobs()
 {
-    const auto profile = QFileInfo(database_).absolutePath();
-    auto [lock, legacy] = co_await QtConcurrent::run([profile] {
-        auto result = std::make_shared<QLockFile>(QDir(profile).filePath(QStringLiteral(".model-downloads.lock")));
-        result->setStaleLockTime(0);
-        if (!result->tryLock(0))
-            throw std::runtime_error{"Another process owns model downloads for this profile."};
-        std::vector<ModelPackageId> legacy;
-        const std::vector ids{whisperPackage(WhisperModel::Small), whisperPackage(WhisperModel::Medium),
-            whisperPackage(WhisperModel::Large), cleanupPackage(QStringLiteral("preset/s1-mini")),
-            cleanupPackage(QStringLiteral("preset/openwhispr"))};
-        for (const auto &id : ids) {
-            const auto pinned = pinnedTransfer(id);
-            const auto &member = pinned->manifest.package.layout.files.front();
-            const auto folder = QDir(profile).filePath(pinned->folder);
-            const QFileInfo file(QDir(folder).filePath(member.relative_path));
-            if (!QFileInfo(folder).isSymLink() && !file.isSymLink() && file.isFile() &&
-                quint64(file.size()) == *member.bytes)
-                legacy.push_back(id);
-        }
-        return std::pair{std::move(result), std::move(legacy)};
-    });
+    LFLOG_DEBUG << "Restoring model download jobs";
+    const auto scan = QtConcurrent::run(scanProfile, QFileInfo(database_).absolutePath());
+    auto profile = co_await scan;
     // The lock is used for the lifetime of the queue, including restart reconciliation.
     auto rows = co_await database_task(database_, "restore download jobs", Access::Read, [](Database &db) {
         std::vector<Job> jobs;
@@ -136,14 +148,15 @@ QCoro::Task<void> DownloadQueue::restoreJobs()
                 bool(query.integer(13)), bool(query.integer(14)), query.integer64(17)});
         return jobs;
     });
-    profile_lock_ = std::move(lock);
+    LFLOG_DEBUG << "Restored model download rows: " << rows.size();
+    profile_lock_ = std::move(profile.lock);
     for (auto &job : rows) {
         if (transferring(job.status.state) || job.status.state == State::Installing)
             job.status.state = State::Queued;
         job.discard = job.status.state == State::Cancelled || job.status.state == State::Installed;
         jobs_.emplace(job.status.id.value, std::move(job));
     }
-    for (auto &id : legacy) {
+    for (auto &id : profile.legacy) {
         if (std::ranges::none_of(jobs_, [&](const auto &entry) { return entry.second.status.package == id; })) {
             auto job = co_await createJob(std::move(id), true);
             jobs_.emplace(job.status.id.value, std::move(job));
@@ -160,7 +173,7 @@ QCoro::Task<void> DownloadQueue::shutdown()
         try {
             co_await *restore_task_;
         } catch (const std::exception &) {
-            LFLOG_TRACE << "Model download journal was unavailable at shutdown";
+            LFLOG_ERROR << "Model download journal was unavailable at shutdown";
         }
     }
     if (pump_task_)
@@ -190,6 +203,8 @@ void DownloadQueue::changed(const Job &job)
 
 QCoro::Task<void> DownloadQueue::persist(Job &job, std::optional<State> checkpoint)
 {
+    LFLOG_TRACE << "Checkpoint model download " << uuid(job.status.id.value).toStdString()
+                << " state=" << int(checkpoint.value_or(job.status.state));
     const auto sequence = ++job.sequence;
     auto status = job.status;
     if (checkpoint)
@@ -213,6 +228,8 @@ QCoro::Task<void> DownloadQueue::persist(Job &job, std::optional<State> checkpoi
 
 QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package, bool existing_only)
 {
+    LFLOG_DEBUG << "Creating or locating model download, model=" << qHash(package.model.entry)
+                << " variant=" << qHash(package.variant);
     co_return co_await database_task(database_, "enqueue model download", Access::Write, [package, existing_only](Database &db) {
         auto pending = db.prepare(R"sql(
             SELECT id FROM model_download_job WHERE repository = ? AND entry = ? AND revision = ?
@@ -243,20 +260,28 @@ QCoro::Task<DownloadQueue::Job> DownloadQueue::createJob(ModelPackageId package,
 
 QCoro::Task<ModelDownloadId> DownloadQueue::enqueue(ModelPackageId package)
 {
+    LFLOG_DEBUG << "Enqueue model download for repository " << uuid(package.model.repository.value).toStdString();
     co_await restore();
     if (closing_ || !package.model.repository.isValid() || package.model.entry.isEmpty() ||
         package.model.entry.size() > 1024 || package.revision.isEmpty() || package.revision.size() > 256 ||
-        package.variant.isEmpty() || package.variant.size() > 1024)
+        package.variant.isEmpty() || package.variant.size() > 1024) {
+        LFLOG_ERROR << "Rejected model download: closing=" << closing_ << " valid repository="
+                    << package.model.repository.isValid() << " entry length=" << package.model.entry.size()
+                    << " revision length=" << package.revision.size() << " variant length=" << package.variant.size();
         throw std::invalid_argument{"Invalid model package identity."};
+    }
     if (package.model.repository == pinned_model_repository) {
-        if (!pinnedTransfer(package))
+        if (!pinnedTransfer(package)) {
+            LFLOG_ERROR << "Cannot enqueue unknown built-in model package";
             throw std::invalid_argument{"Unknown built-in model package."};
+        }
     } else {
         repository_(package.model.repository);
     }
 
     auto job = co_await createJob(std::move(package), false);
     const auto id = job.status.id;
+    LFLOG_DEBUG << "Queue model download job " << uuid(id.value).toStdString();
     auto [existing, inserted] = jobs_.try_emplace(id.value, std::move(job));
     if (existing->second.existing_only) {
         existing->second.existing_only = false;
@@ -270,12 +295,89 @@ QCoro::Task<ModelDownloadId> DownloadQueue::enqueue(ModelPackageId package)
     co_return id;
 }
 
+QCoro::Task<void> DownloadQueue::remove(InstalledPackageId package)
+{
+    co_await restore();
+    LFLOG_DEBUG << "Delete managed model package " << key(package).toStdString();
+    const auto found = std::ranges::find_if(jobs_, [package](const auto &item) {
+        return item.second.status.installed == package && item.second.status.state == State::Installed;
+    });
+    if (closing_ || found == jobs_.end())
+        throw std::invalid_argument{"Select a completed model download."};
+    const auto job = found->second.status;
+    const auto find_binding = [package](Database &db) -> std::optional<ModelId> {
+        auto row = db.prepare("SELECT provider_id, model_id FROM local_model WHERE package_id = ?", key(package));
+        if (row.next())
+            return ModelId{{QUuid{row.text(0)}}, row.text(1)};
+        return std::nullopt;
+    };
+    const auto binding = co_await database_task(database_, "find downloaded model binding", Access::Read, find_binding);
+    if (binding) {
+        if (!models_)
+            throw std::runtime_error{"Cannot unload the downloaded model."};
+        co_await models_->setLocalModelLoaded(*binding, false);
+    }
+
+    if (closing_)
+        throw std::runtime_error{"Download queue is shutting down."};
+    const auto erase = [package, job, binding, find_binding, root = store_.root(),
+                        profile = QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath()](Database &db) {
+        const auto entry = read(db, package);
+        if (!entry || entry->package.origin != InstalledModelPackage::Origin::ManagedDownload ||
+            entry->package.source != job.package || find_binding(db) != binding || profile.isEmpty())
+            throw std::invalid_argument{"The installed package changed before deletion."};
+
+        TransferPaths paths{root, profile, job.id, {}};
+        if (const auto pin = pinnedTransfer(job.package)) {
+            paths.specialist_folder = pin->folder;
+            if (entry->references.files.size() != 1 || entry->references.files.front().component.relative_path !=
+                pin->manifest.package.layout.files.front().relative_path)
+                throw std::invalid_argument{"Unexpected built-in model path."};
+        }
+        const auto directory = paths.specialist_folder.isEmpty()
+            ? QDir(profile).filePath(QFileInfo(root).fileName() + u'/' + installDirectory(paths))
+            : QDir(profile).filePath(paths.specialist_folder);
+        for (const auto &file : entry->references.files) {
+            if (file.path != QDir(directory).filePath(file.component.relative_path))
+                throw std::invalid_argument{"Model files have moved outside the download location."};
+            auto shared = db.prepare(R"sql(
+                SELECT 1 FROM installed_package p, json_each(p.components) f
+                WHERE p.id != ? AND json_extract(f.value, '$.path') = ? LIMIT 1
+            )sql", key(package), file.path);
+            if (shared.next())
+                throw std::runtime_error{"Another package uses this model file."};
+        }
+        db.write("DELETE FROM model_download_job WHERE installed = ? AND state = ?", key(package), int(State::Installed));
+        if (!db.changes())
+            throw std::runtime_error{"The completed download is no longer available."};
+        if (binding)
+            db.write("DELETE FROM model_config WHERE provider_id = ? AND model_id = ?",
+                uuid(binding->provider.value), binding->model);
+        db.write("DELETE FROM installed_package WHERE id = ?", key(package));
+        removeInstalledFiles(paths, entry->package.layout);
+    };
+    co_await database_task(database_, "delete downloaded model", Access::Write, erase);
+    std::erase_if(jobs_, [package](const auto &item) {
+        return item.second.status.installed == package && item.second.status.state == State::Installed;
+    });
+    if (events_) {
+        emit events_->eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{package}});
+        emit events_->eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{job.id}});
+        if (binding)
+            emit events_->eventReceived(BackendEvent{BackendEvent::ModelsChanged{binding->provider, *binding}});
+    }
+    LFLOG_DEBUG << "Deleted managed model package " << key(package).toStdString();
+}
+
 QCoro::Task<void> DownloadQueue::control(ModelDownloadId id, State next)
 {
     co_await restore();
+    LFLOG_DEBUG << "Request download state " << int(next) << " for job " << uuid(id.value).toStdString();
     const auto found = jobs_.find(id.value);
-    if (found == jobs_.end())
+    if (found == jobs_.end()) {
+        LFLOG_ERROR << "Unknown download job " << uuid(id.value).toStdString();
         throw std::invalid_argument{"Unknown model download."};
+    }
     auto &job = found->second;
     const auto state = job.status.state;
     if (closing_ || state == State::Installing || state == State::Installed || state == State::Cancelled ||
@@ -317,13 +419,19 @@ QCoro::Task<void> DownloadQueue::pump()
             co_return;
         auto &job = candidate->second;
         if (std::exchange(job.discard, false)) {
+            // Deletion can erase a completed job while staging cleanup is suspended.
+            const bool completed = job.status.state == State::Installed;
             const TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(),
                 job.status.id, {}};
             try {
-                co_await QtConcurrent::run([paths] { discardStaging(paths); });
+                LFLOG_DEBUG << "Discard staging for job " << uuid(job.status.id.value).toStdString();
+                const auto discard = QtConcurrent::run([paths] { discardStaging(paths); });
+                co_await discard;
             } catch (const std::exception &) {
-                LFLOG_TRACE << "Could not safely remove the download staging directory";
+                LFLOG_ERROR << "Could not safely remove the download staging directory";
             }
+            if (completed)
+                continue;
         }
         if (closing_ || job.status.state != State::Queued)
             continue;
@@ -337,9 +445,9 @@ QCoro::Task<void> DownloadQueue::pump()
             if (adopting && !job.existing_only && !stop_.stop_requested() && !job.commit_started) {
                 job.status.state = State::Queued;
             } else if (!stop_.stop_requested() || (!closing_ && job.status.state == State::Installing)) {
+                const auto failed_state = job.status.state;
                 job.status.state = State::Failed;
                 // Network errors and untrusted repository messages may include URLs.
-                LFLOG_DEBUG << "Model download job failed";
                 job.status.error = job.status.installed
                     ? tr("The package was installed, but the job could not be finalized.")
                     : tr("Could not complete the model download. Retry to resume.");
@@ -348,6 +456,11 @@ QCoro::Task<void> DownloadQueue::pump()
                     job.status.error = tr(transfer->what());
                 else if (dynamic_cast<const std::invalid_argument *>(&error))
                     job.status.error = tr("The repository could not resolve the requested package.");
+                LFLOG_ERROR << "Model download " << uuid(job.status.id.value).toStdString()
+                            << " failed in state " << int(failed_state) << " after " << job.status.bytes_received
+                            << " bytes: " << job.status.error.toStdString();
+            } else {
+                LFLOG_TRACE << "Stopped model download " << uuid(job.status.id.value).toStdString();
             }
         }
         accept_progress_ = false;
@@ -356,7 +469,7 @@ QCoro::Task<void> DownloadQueue::pump()
             try {
                 co_await persist(job);
             } catch (const std::exception &) {
-                LFLOG_WARN << "Could not save the model download failure";
+                LFLOG_ERROR << "Could not save the model download failure";
             }
             changed(job);
         }
@@ -372,7 +485,9 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
     const TransferPaths paths{store_.root(), QFileInfo(QFileInfo(database_).absolutePath()).canonicalFilePath(),
         id, pinned ? pinned->folder : QString{}};
 
-    auto verified = co_await QtConcurrent::run([paths, package, stop] { return recoverPackage(paths, package, stop); });
+    LFLOG_DEBUG << "Checking for recoverable model package, job=" << uuid(id.value).toStdString();
+    const auto recovery = QtConcurrent::run([paths, package, stop] { return recoverPackage(paths, package, stop); });
+    auto verified = co_await recovery;
     if (stop.stop_requested())
         co_return;
     if (!verified) {
@@ -380,6 +495,7 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         job.status.bytes_received = 0;
         job.status.bytes_total.reset();
         changed(job);
+        LFLOG_DEBUG << "Resolving model download manifest, job=" << uuid(id.value).toStdString();
         ModelDownloadManifest manifest;
         IModelRepository::DownloadPolicy policy;
         if (pinned) {
@@ -397,12 +513,16 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         job.status.missing_checksums = std::ranges::any_of(manifest.sources, [](const auto &source) {
             return source.sha256.isEmpty() && source.git_blob_sha1.isEmpty();
         });
+        LFLOG_DEBUG << "Starting transfer, job=" << uuid(id.value).toStdString() << " components=" << manifest.sources.size();
         accept_progress_ = true;
         const auto progress = [this, id](State state, quint64 bytes, std::optional<quint64> total) {
             QMetaObject::invokeMethod(this, [this, id, state, bytes, total] {
                 if (!accept_progress_ || active_ != id)
                     return;
                 auto &job = jobs_.at(id.value);
+                if (job.status.state != state) {
+                    LFLOG_DEBUG << "Model download " << uuid(id.value).toStdString() << " entered state " << int(state);
+                }
                 job.status.state = state;
                 job.status.bytes_received = bytes;
                 job.status.bytes_total = total;
@@ -431,8 +551,11 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
     job.commit_started = true;
     co_await persist(job);
     changed(job);
-    co_await QtConcurrent::run([paths, &verified] { promotePackage(paths, *verified); });
+    LFLOG_DEBUG << "Promoting verified package, job=" << uuid(id.value).toStdString();
+    const auto promotion = QtConcurrent::run([paths, &verified] { promotePackage(paths, *verified); });
+    co_await promotion;
     const auto format = verified->package.layout.format;
+    LFLOG_DEBUG << "Publishing model package, job=" << uuid(id.value).toStdString();
     const auto installed = co_await store_.publishManaged(std::move(verified->package),
         pinned ? paths.specialist_folder : installDirectory(paths), bool(pinned));
     job.status.installed = installed;
@@ -442,12 +565,13 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
     job.status.runtime_model.reset();
     if (models_ && format == u"gguf") {
         try {
+            LFLOG_DEBUG << "Registering installed model, job=" << uuid(id.value).toStdString();
             const auto model = co_await bind_package(*models_, installed, stop);
             if (model.provider.isValid())
                 job.status.runtime_model = model;
         } catch (const std::exception &) {
             job.status.binding_error = tr("The package was installed, but the embedded runtime could not register it.");
-            LFLOG_DEBUG << "Embedded runtime could not bind a verified installed package";
+            LFLOG_ERROR << "Embedded runtime could not bind a verified installed package";
         }
     }
     // Leave the Installing checkpoint on shutdown if the runtime offer was interrupted.
@@ -455,7 +579,7 @@ QCoro::Task<void> DownloadQueue::run(Job &job)
         co_return;
     co_await persist(job, State::Installed);
     job.status.state = State::Installed;
-    LFLOG_DEBUG << "Published a verified model package from a durable download job";
+    LFLOG_DEBUG << "Published a verified model package from job " << uuid(id.value).toStdString();
     job.discard = true;
     changed(job);
 }

@@ -73,6 +73,7 @@ public:
     Q_INVOKABLE void setActive(bool active);
     Q_INVOKABLE void setTab(int tab);
     Q_INVOKABLE void setRepository(const QString &key);
+    Q_INVOKABLE QString sizeRangeError(const QString &minimum, const QString &maximum) const;
     Q_INVOKABLE void search(const QVariantMap &filters);
     Q_INVOKABLE void retrySearch();
     Q_INVOKABLE void preview(const QString &entry, bool wanted);
@@ -84,6 +85,8 @@ public:
     Q_INVOKABLE void setDevice(const QString &key);
     Q_INVOKABLE void setWorkload(const QString &key, const QVariant &value);
     Q_INVOKABLE void install(const QString &entry, const QString &revision, const QString &variant);
+    Q_INVOKABLE void controlCardDownload(const QString &target, const QString &action);
+    Q_INVOKABLE void deleteDownload(const QString &packageKey);
     Q_INVOKABLE void controlDownload(const QString &action);
 
 signals:
@@ -106,15 +109,18 @@ private:
     const ModelRepositoryInfo *currentRepository() const;
     const ModelFitRuntime *currentRuntime() const;
     const InstalledModelPackage *selectedInstalled() const;
+    void controlJob(const ModelDownloadStatus *job, const QString &action);
     const ModelDownloadStatus *selectedDownload() const;
     const ModelPackage *packageForKey(const QString &key) const;
     void track(QCoro::Task<void> task);
     void setError(QString text);
+    void displayError(QString text);
     void updateRows();
     void requestPage();
     void refillIfNeeded();
     void refreshSelection();
     void invalidateFit();
+    FitTarget fitTarget(const ModelPackageId &id) const;
     void startFit();
     bool unsuitable(const QString &key) const;
     void invalidateSnapshots(bool installed, bool downloads);
@@ -126,6 +132,7 @@ private:
     QCoro::Task<void> assess(QList<std::pair<QString, FitTarget>> targets,
         ModelFitRequest request, std::stop_token stop);
     QCoro::Task<void> enqueue(ModelPackageId package);
+    QCoro::Task<void> removeDownload(InstalledPackageId package, QString jobKey);
     QCoro::Task<void> control(ModelDownloadId job, QString action);
 
     struct Preview {
@@ -136,6 +143,7 @@ private:
     void resetPreviews(bool clear);
     void pump();
     QCoro::Task<void> inspect(RepositoryModelId id, ModelFitRequest request, std::stop_token stop);
+    QVariantMap presentation(const RepositoryModel &row) const;
     QVariantMap card(const RepositoryModel &row) const;
     QVariantMap packageAction(const ModelPackage &package) const;
     QUrl page(const QString &entry) const;
@@ -158,6 +166,8 @@ private:
     std::optional<RepositoryModelDetails> details_;
     QHash<QString, ModelFitEstimate> fits_;
     QSet<QString> unsuitable_entries_;
+    std::optional<double> min_size_gib_, max_size_gib_;
+    bool filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const;
     std::array<QString, 3> selections_;
     QString chosen_variant_;
     QString repository_, cursor_, error_, search_error_, detail_error_, snapshot_error_;

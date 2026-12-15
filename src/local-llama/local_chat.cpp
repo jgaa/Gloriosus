@@ -1,6 +1,7 @@
 #include "server-context.h"
 
 #include "local_chat.h"
+#include "gguf_discovery.h"
 #include "llama_load_parameters.h"
 #include "llama_runtime.h"
 #include <QCoroFuture>
@@ -62,6 +63,8 @@ public:
             return !static_cast<const std::stop_token *>(token)->stop_requested();
         };
         params_.load_progress_callback_user_data = &stop;
+        // A persisted registration may predate discovery checks or point to a replaced file.
+        validate_model_for_load(config, {{}, stop});
         if (!server_.load_model(params_) || stop.stop_requested())
             throw std::runtime_error{"Could not load the embedded GGUF model."};
         params_.load_progress_callback = nullptr;

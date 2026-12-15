@@ -394,6 +394,7 @@ void package_expansion()
         file("broken/Gap-00001-of-00003.gguf"), file("broken/Gap-00003-of-00003.gguf"),
         file("ambiguous/Single.Q8_0.gguf"), file("ambiguous/mmproj-f16.gguf"),
         file("ambiguous/mmproj-f32.gguf"), file("adapter_model.gguf"), file("projector.gguf"),
+        file("MTP/Model-Q5_K.gguf"), file("mtp-Model-Q4_K.gguf"),
         file("unet/diffusion_model.gguf"), file("aux/control-vector.gguf"), file("aux/model-mmproj-external.gguf"),
         file("aux/model.safetensors"), file("aux/vocab.txt"), file("aux/model_index.json")
     };
@@ -421,6 +422,16 @@ void package_expansion()
         fixture.requests.back().credential.isEmpty() && manifest.sources.size() == 3 &&
         manifest.sources[0].url.path().contains("/resolve/" + old_revision + '/') &&
         manifest.sources[0].sha256 == QByteArray(32, '\x11'), "Pinned source instructions were not preserved.");
+    const auto policy = hugging_face_download_policy("private-token");
+    const auto &origin = manifest.sources[0].url;
+    for (const auto host : {"us.aws.cdn.hf.co", "us.gcp.cdn.hf.co", "transfer.xethub-eu.hf.co",
+             "cas-server.xethub.hf.co", "cas-bridge.xethub.hf.co"}) {
+        const auto auth = policy(origin, QUrl(QStringLiteral("https://%1/file").arg(QString::fromLatin1(host))));
+        require(auth && auth->isEmpty(), "Storage redirects must be accepted without bearer credentials.");
+    }
+    require(!policy(origin, QUrl("https://us.aws.cdn.hf.co.example.org/file")) &&
+        !policy(origin, QUrl("http://us.aws.cdn.hf.co/file")) &&
+        !policy(origin, QUrl("https://us.aws.cdn.hf.co:8443/file")), "Unsafe storage redirect accepted.");
     fixture.page(listing(new_revision, original));
     fails(adapter->resolveDownload(shards.id, {}), "different model or revision");
     fixture.responses.push_back({"secret from upstream", {}, 401});

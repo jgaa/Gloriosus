@@ -46,6 +46,7 @@ QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadMan
 std::optional<VerifiedTransfer> recoverPackage(const TransferPaths &paths, const ModelPackageId &package,
     std::stop_token stop);
 void promotePackage(const TransferPaths &paths, const VerifiedTransfer &verified);
+void removeInstalledFiles(const TransferPaths &paths, const ModelPackageLayout &layout);
 void discardStaging(const TransferPaths &paths);
 QString installDirectory(const TransferPaths &paths);
 bool safePackageMember(const QString &member);

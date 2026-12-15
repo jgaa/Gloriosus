@@ -7,6 +7,7 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
+  # GGML queries GPU capacities through Vulkan. Physical RAM uses sysconf.
   - --device=dri
   - --socket=pulseaudio
   - --share=network
@@ -24,6 +25,8 @@ modules:
     buildsystem: cmake-ninja
     config-opts:
       - -DBUILD_TESTING=OFF
+      - -DGLORIOSUS_LOCAL_LLAMA=ON
+      - -DGGML_VULKAN=ON
       - -DGLORIOSUS_KDE_COLOR_SCHEME=ON
       - -DFETCHCONTENT_SOURCE_DIR_GLORIOSUS_LLAMA_UPSTREAM=/run/build/gloriosus/externals/llama.cpp
     sources:

@@ -461,7 +461,8 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         QRegularExpression::CaseInsensitiveOption};
     static const QRegularExpression auxiliary{QStringLiteral(
         "(?:^|[/._ -])(adapter|adapters|lora|loras|mmproj|projector|tokenizer|vocab|imatrix|"
-        "controlnet|control[._ -]vector|vae|unet|text[._ -]encoder|draft|embedding|clip)(?:$|[/._ -])"),
+        "controlnet|control[._ -]vector|vae|unet|text[._ -]encoder|draft|embedding|clip)(?:$|[/._ -])"
+        "|(?:^|/)mtp(?:$|[/._ -])"),
         QRegularExpression::CaseInsensitiveOption};
     static const QRegularExpression malformed_shard{QStringLiteral("-[0-9]+-of-[0-9]+$"),
         QRegularExpression::CaseInsensitiveOption};

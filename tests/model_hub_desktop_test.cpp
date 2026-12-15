@@ -133,6 +133,12 @@ public:
 
     QCoro::Task<void> pauseDownload(ModelDownloadId job) override { change(job, State::Paused); co_return; }
     QCoro::Task<void> resumeDownload(ModelDownloadId job) override { change(job, State::Downloading); co_return; }
+    QCoro::Task<void> deleteDownload(InstalledPackageId id) override
+    {
+        std::erase_if(packages, [id](const auto &row) { return row.id == id; });
+        std::erase_if(jobs, [id](const auto &row) { return row.installed == id; });
+        co_return;
+    }
     QCoro::Task<void> cancelDownload(ModelDownloadId job) override { change(job, State::Cancelled); co_return; }
 
     QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() override
@@ -314,6 +320,15 @@ QCoro::Task<void> desktop()
     after_restart.setActive(true);
     expect(after_restart.rowCount() == 2 && after_restart.runtimes().isEmpty(),
         "Discover depended on an embedded fit runtime");
+    expect(!after_restart.sizeRangeError("2", "1").isEmpty() && after_restart.sizeRangeError("", "1").isEmpty(),
+        "Size filter accepted reversed bounds or rejected an optional limit.");
+    after_restart.setShowUnsuitable(true);
+    after_restart.search({{"minSize", "1"}});
+    after_restart.preview("one", true);
+    co_await until([&] { return after_restart.rowCount() == 1; },
+        "Show unsuitable bypassed the explicit minimum package size.");
+    after_restart.preview("one", false);
+    after_restart.setShowUnsuitable(false);
     after_restart.search({{"text", "paged"}});
     expect(after_restart.canFetchMore() && !after_restart.canFetchMore(after_restart.index(0)),
         "Only the root of a paged result should offer more rows");
@@ -340,6 +355,25 @@ QCoro::Task<void> desktop()
     co_await until([&] { return after_restart.detail().value("transferring").toBool(); }, "Retry did not resume the job");
     after_restart.controlDownload("cancel");
     co_await until([&] { return after_restart.detail().value("state") == "Cancelled"; }, "Abort did not cancel the job");
+    const auto deleteKey = [&](int row) {
+        const auto role = after_restart.roleNames().key("rowCard");
+        return after_restart.data(after_restart.index(row), role).toMap().value("deleteKey").toString();
+    };
+    expect(deleteKey(0).isEmpty(), "Cancelled download offered file deletion");
+    const InstalledPackageId managed{QUuid::createUuid()};
+    restarted.jobs.front().installed = managed;
+    restarted.packages.push_back({managed, "Managed package", InstalledModelPackage::Origin::ManagedDownload,
+        restarted.jobs.front().package, layout(30), true});
+    restarted.change(restarted.jobs.front().id, State::Installed);
+    emit restarted.events.eventReceived(BackendEvent{BackendEvent::InstalledPackagesChanged{managed}});
+    co_await until([&] { return deleteKey(0) == key(managed.value); }, "Completed download has no delete action");
+    after_restart.setTab(ModelHubModel::Installed);
+    co_await until([&] { return after_restart.rowCount() == 2; }, "Missing managed installation");
+    expect(deleteKey(0).isEmpty() && deleteKey(1) == key(managed.value), "Wrong installed delete target");
+    after_restart.deleteDownload(deleteKey(1));
+    co_await until([&] { return after_restart.rowCount() == 1; }, "Deleted package remained installed");
+    after_restart.setTab(ModelHubModel::Downloads);
+    co_await until([&] { return after_restart.rowCount() == 0; }, "Deleted package remained in downloads");
     co_await after_restart.shutdown();
     co_await model.shutdown();
 }

@@ -194,6 +194,7 @@ public:
         emit events_.eventReceived(BackendEvent{BackendEvent::ModelDownloadChanged{job->id}});
         co_return job->id;
     }
+    QCoro::Task<void> deleteDownload(InstalledPackageId) override { co_return; }
     QCoro::Task<void> cancelDownload(ModelDownloadId id) override
     {
         expect(job && job->id == id, "Voice settings cancelled the wrong job.");

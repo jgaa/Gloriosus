@@ -55,6 +55,9 @@ public:
     virtual QCoro::Task<void> resumeDownload(ModelDownloadId job) = 0;
     virtual QCoro::Task<void> cancelDownload(ModelDownloadId job) = 0;
 
+    /** Delete a completed managed download and its runtime registration. */
+    virtual QCoro::Task<void> deleteDownload(InstalledPackageId package) = 0;
+
     /** @brief Enumerate passive fit adapters and estimate a fresh package snapshot. */
     virtual QCoro::Task<std::vector<ModelFitRuntime>> fitRuntimes() = 0;
     virtual QCoro::Task<ModelFitEstimate> estimateFit(

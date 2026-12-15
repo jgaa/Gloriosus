@@ -41,6 +41,9 @@ struct GgufMemoryInfo {
 // Blocking passive inspection, for callers already on a worker.
 GgufMemoryInfo inspect_memory(LocalModelConfig model, const ExecutionContext &context);
 
+// Recheck registered files on the loading worker before llama.cpp builds its graph.
+void validate_model_for_load(const LocalModelConfig &model, const ExecutionContext &context);
+
 // Blocking metadata-only classification for directory scanning workers.
 bool is_projector_file(const QString &path, const ExecutionContext &context);
 

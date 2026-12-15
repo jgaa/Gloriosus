@@ -107,7 +107,7 @@ QCoro::Task<MetadataResponse> get_metadata(QUrl url, QByteArray credential, std:
     response.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     response.link = reply->rawHeader("Link");
     if (reply->error() != QNetworkReply::NoError && response.status == 200) {
-        LFLOG_TRACE << "Hugging Face metadata: incomplete HTTP response, Qt Network error " << reply->error();
+        LFLOG_ERROR << "Hugging Face metadata: incomplete HTTP response, Qt Network error " << reply->error();
         throw std::runtime_error{"Could not retrieve complete Hugging Face metadata."};
     }
     co_return response;
@@ -293,12 +293,16 @@ public:
 
     QCoro::Task<ModelDownloadManifest> resolveDownload(ModelPackageId id, std::stop_token cancellation) override
     {
-        if (!hf::valid_revision(id.revision))
+        if (!hf::valid_revision(id.revision)) {
+            LFLOG_ERROR << "A Hugging Face package needs an immutable revision.";
             throw std::invalid_argument{"A Hugging Face package needs an immutable revision."};
+        }
         auto listing = co_await read_listing(id.model, id.revision, cancellation);
         const auto found = std::ranges::find(listing.details.packages, id, &ModelPackage::id);
-        if (found == listing.details.packages.end())
+        if (found == listing.details.packages.end()) {
+            LFLOG_ERROR << "Hugging Face package is unavailable at the requested revision.";
             throw std::invalid_argument{"Hugging Face package is unavailable at the requested revision."};
+        }
         ModelDownloadManifest manifest{std::move(*found), {}};
         for (const auto &file : manifest.package.layout.files) {
             auto url = models_url;
@@ -327,10 +331,11 @@ private:
     QCoro::Task<std::pair<QJsonDocument, QByteArray>> request_json(QUrl url, std::stop_token cancellation)
     {
         check_cancelled(cancellation);
+        LFLOG_TRACE << "Requesting Hugging Face metadata url=" << url.toEncoded().toStdString();
         auto response = co_await request_(std::move(url), credential_, cancellation);
         check_cancelled(cancellation);
         if (response.status != 200) {
-            LFLOG_TRACE << "Hugging Face metadata: expected HTTP 200, observed " << response.status;
+            LFLOG_ERROR << "Hugging Face metadata: expected HTTP 200, observed " << response.status;
             if (response.status == 401 || response.status == 403)
                 throw std::runtime_error{"Hugging Face denied access. Check the repository credential and model access."};
             if (response.status == 404)
@@ -344,7 +349,7 @@ private:
         QJsonParseError error;
         auto document = QJsonDocument::fromJson(response.body, &error);
         if (error.error != QJsonParseError::NoError) {
-            LFLOG_TRACE << "Hugging Face metadata: Qt JSON error " << error.error;
+            LFLOG_ERROR << "Hugging Face metadata: Qt JSON error " << error.error;
             throw std::runtime_error{"Hugging Face returned invalid JSON metadata."};
         }
         co_return std::pair{std::move(document), std::move(response.link)};
@@ -379,12 +384,20 @@ IModelRepository::DownloadPolicy hugging_face_download_policy(QByteArray credent
         -> std::optional<QByteArray> {
         if (!hugging_face_origin(initial) || !initial.path().contains(u"/resolve/"))
             return std::nullopt;
-        if (hugging_face_origin(target) && target.path().contains(u"/resolve/"))
-            return credential.isEmpty() ? QByteArray{} : "Bearer " + credential;
+        if (hugging_face_origin(target)) {
+            if (target.path().startsWith(u"/api/resolve-cache/models/"))
+                return QByteArray{};
+            if (target.path().contains(u"/resolve/"))
+                return credential.isEmpty() ? QByteArray{} : "Bearer " + credential;
+        }
         const auto host = target.host();
         if (target.isValid() && target.scheme() == u"https" && target.port(443) == 443 &&
             target.userInfo().isEmpty() && !target.hasFragment() &&
-            (host == u"cas-bridge.xethub.hf.co" || host == u"cdn-lfs.huggingface.co" ||
+            (host == u"us.aws.cdn.hf.co" || host == u"us.gcp.cdn.hf.co" ||
+                host == u"transfer.xethub.hf.co" || host == u"transfer.xethub-eu.hf.co" ||
+                host == u"cas-server.xethub.hf.co" || host == u"cas-server.xethub-eu.hf.co" ||
+                host == u"cas-bridge.xethub.hf.co" || host == u"cas-bridge.xethub-eu.hf.co" ||
+                host == u"cdn-lfs.huggingface.co" ||
                 host == u"cdn-lfs.hf.co" || (host.startsWith(u"cdn-lfs-") && host.endsWith(u".hf.co"))))
             return QByteArray{};
         return std::nullopt;

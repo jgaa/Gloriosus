@@ -1,5 +1,6 @@
 #include "gguf_discovery.h"
 #include "llama_runtime.h"
+#include <gloriosus/logging.h>
 
 #include <gguf.h>
 #include <common.h>
@@ -245,7 +246,20 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
 
     quint64 token_embedding = 0;
     bool has_output = false;
+    // llama.cpp accepts standalone NextN weights, but its main graph requires the trunk.
+    const auto nextn_key = architecture.toByteArray() + ".nextn_predict_layers";
+    bool needs_trunk = architecture == "qwen4exp" || unsigned_value(first.get(), nextn_key.constData()).value_or(0) > 0;
     const auto account_tensors = [&](const gguf_context *metadata) {
+        if (needs_trunk && architecture == "qwen4exp") {
+            needs_trunk = gguf_find_tensor(metadata, "blk.0.hc_attn_norm.weight") < 0;
+        } else if (needs_trunk) {
+            for (qint64 i = 0; i < gguf_get_n_tensors(metadata); ++i) {
+                if (QByteArrayView{gguf_get_tensor_name(metadata, i)}.startsWith("blk.0.")) {
+                    needs_trunk = false;
+                    break;
+                }
+            }
+        }
         if (!memory)
             return;
         static const std::regex expert{LLM_FFN_EXPS_REGEX};
@@ -308,6 +322,15 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
         }
         require(static_cast<quint64>(tensor_names.size()) == *total, "The GGUF parts disagree with the total tensor count.");
     }
+    if (needs_trunk) {
+        constexpr auto reason = "GGUF lacks base model weights. Select the full model instead of an MTP companion.";
+        LFLOG_ERROR << reason << " Model=" << model.id.model.toStdString();
+        if (memory) {
+            memory->incompatible = true;
+            return {};
+        }
+        throw std::invalid_argument{reason};
+    }
     if (memory && !has_output)
         memory->tied_output = token_embedding;
 
@@ -348,6 +371,11 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
 }
 
 } // namespace
+
+void validate_model_for_load(const LocalModelConfig &model, const ExecutionContext &context)
+{
+    inspect_model(model, {}, context);
+}
 
 bool is_projector_file(const QString &path, const ExecutionContext &context)
 {

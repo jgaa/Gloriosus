@@ -995,12 +995,16 @@ Pane {
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.chat.deleteChat(chatKey)
 
-        Label {
-            width: parent.width
-            text: pane.chat.workflow ? qsTr("Delete “%1” and its run history?").arg(deleteDialog.chatName)
-                : qsTr("Delete “%1” and its messages?").arg(deleteDialog.chatName)
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
+        contentItem: Item {
+            implicitHeight: deleteDialogMessage.implicitHeight
+            Label {
+                id: deleteDialogMessage
+                width: deleteDialog.availableWidth
+                text: pane.chat.workflow ? qsTr("Delete “%1” and its run history?").arg(deleteDialog.chatName)
+                    : qsTr("Delete “%1” and its messages?").arg(deleteDialog.chatName)
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
         }
     }
 
@@ -1015,10 +1019,14 @@ Pane {
         standardButtons: Dialog.Yes | Dialog.Cancel
         onAccepted: pane.chat.clearWorkflowHistory(workflowId)
 
-        Label {
-            width: parent.width
-            text: qsTr("Clear previous inputs and responses for this workflow?")
-            wrapMode: Text.Wrap
+        contentItem: Item {
+            implicitHeight: clearHistoryDialogMessage.implicitHeight
+            Label {
+                id: clearHistoryDialogMessage
+                width: clearHistoryDialog.availableWidth
+                text: qsTr("Clear previous inputs and responses for this workflow?")
+                wrapMode: Text.Wrap
+            }
         }
     }
 }
