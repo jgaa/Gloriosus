@@ -15,6 +15,7 @@ qt_add_qml_module(gloriosus-ui
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
     SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp voicemodel.h voicemodel.cpp
+        securitydiagnostics.h securitydiagnostics.cpp
         pinnedmodeldownload.h pinnedmodeldownload.cpp
         translatemodel.h translatemodel.cpp
         transcriptmodel.h transcriptmodel.cpp transcriptcleanupsettings.h transcriptcleanupsettings.cpp
@@ -39,6 +40,7 @@ qt_add_qml_module(gloriosus-ui
         qml/FeaturePane.qml
         qml/AboutDialog.qml
         qml/SettingsPane.qml
+        qml/SecurityPane.qml
         qml/ProxyPane.qml
         qml/SearchPane.qml
         qml/VoicePane.qml
