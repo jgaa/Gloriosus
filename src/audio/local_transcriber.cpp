@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QtConcurrentRun>
 #include <QtEndian>
 
@@ -22,14 +23,18 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <thread>
 
 namespace gloriosus {
 namespace {
 constexpr int min_samples = transcription_sample_rate / 4;
+static_assert(transcription_sample_rate == WHISPER_SAMPLE_RATE);
 
 using Stage = TranscriptionProgress::Stage;
 
@@ -47,10 +52,12 @@ struct ProgressReporter {
     }
 };
 
+thread_local bool whisper_diagnostics = false;
+
 using WhisperContext = std::unique_ptr<whisper_context, decltype(&whisper_free)>;
 
 std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact &weights,
-    bool verify_on_use, ProgressReporter &reporter)
+    const TranscriptionOptions &options, ProgressReporter &reporter, bool flash_attention = true)
 {
     const auto stop = reporter.stop;
     if (stop.stop_requested())
@@ -72,8 +79,8 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
         return {WhisperContext(nullptr, whisper_free), damaged()};
     }
     LFLOG_DEBUG << "Loading installed Whisper model " << weights.filename.toStdString()
-                << ", checksum on use " << verify_on_use;
-    if (verify_on_use && !verifyModelArtifact(file, weights, stop,
+                << ", checksum on use " << options.verify_model_on_use << ", GPU enabled " << options.use_gpu;
+    if (options.verify_model_on_use && !verifyModelArtifact(file, weights, stop,
             [&reporter](int percent) { reporter.update(Stage::VerifyingModel, percent); })) {
         if (stop.stop_requested())
             return {WhisperContext(nullptr, whisper_free), QString{}};
@@ -103,11 +110,11 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
         [](void *) {}
     };
     auto config = whisper_context_default_params();
-    config.use_gpu = false;
+    config.use_gpu = options.use_gpu;
+    config.flash_attn = flash_attention;
     QElapsedTimer load_time;
     load_time.start();
-    WhisperContext context(
-        whisper_init_with_params(&loader, config), whisper_free);
+    WhisperContext context(whisper_init_with_params(&loader, config), whisper_free);
     LFLOG_TRACE << "Whisper model initialization finished, initialized=" << bool(context)
                 << ", bytes read=" << file.pos() << ", expected size=" << weights.size
                 << ", elapsed ms=" << load_time.elapsed() << ", cancelled=" << stop.stop_requested();
@@ -122,7 +129,8 @@ std::pair<WhisperContext, QString> load(const QString &path, const ModelArtifact
 }
 
 TranscriptionResult decode(whisper_context *context, const std::vector<float> &samples,
-    const TranscriptionOptions &options, ProgressReporter &reporter, bool independent = false, int thread_limit = 8)
+    const TranscriptionOptions &options, ProgressReporter &reporter, bool independent = false,
+    int thread_limit = 8, const OfflineWhisperOptions *offline = nullptr)
 {
     auto stop = reporter.stop;
     const auto language = options.language.isEmpty() ? QByteArray("auto") : options.language.toUtf8();
@@ -136,10 +144,30 @@ TranscriptionResult decode(whisper_context *context, const std::vector<float> &s
     parameters.print_progress = false;
     parameters.print_realtime = false;
     parameters.print_special = false;
-    parameters.print_timestamps = false;
-    parameters.carry_initial_prompt = true;
-    parameters.no_context = independent;
-    const auto hints = options.known_words_and_phrases.join(QStringLiteral(", ")).left(4096).toUtf8();
+    parameters.print_timestamps = offline != nullptr;
+    parameters.carry_initial_prompt = !offline || offline->carry_initial_prompt;
+    // In the pinned library no_context clears state at call entry. The text
+    // context budget controls whether windows use prompt history within the call.
+    parameters.no_context = offline || independent;
+    if (offline) {
+        // Match the pinned CLI's single-processor defaults, including best_of during beam fallback.
+        parameters.beam_search.beam_size =
+            whisper_full_default_params(WHISPER_SAMPLING_BEAM_SEARCH).beam_search.beam_size;
+        parameters.strategy = offline->beam_search ? WHISPER_SAMPLING_BEAM_SEARCH : WHISPER_SAMPLING_GREEDY;
+        parameters.n_threads = std::max(1u, std::min(4u, std::thread::hardware_concurrency()));
+        if (!offline->decoder_context)
+            parameters.n_max_text_ctx = 0;
+        parameters.token_timestamps = offline->token_timestamps;
+        parameters.temperature = 0.0f;
+        parameters.temperature_inc = 0.2f;
+        parameters.entropy_thold = 2.4f;
+        parameters.logprob_thold = -1.0f;
+        parameters.no_speech_thold = 0.6f;
+        parameters.suppress_nst = false;
+    }
+    const auto phrases = !offline || (offline->vocabulary_hints && offline->decoder_context)
+        ? options.known_words_and_phrases.join(QStringLiteral(", ")) : QString{};
+    const auto hints = (offline ? phrases : phrases.left(4096)).toUtf8();
     parameters.initial_prompt = hints.isEmpty() ? nullptr : hints.constData();
     parameters.progress_callback = [](whisper_context *, whisper_state *, int percent, void *state) {
         if (percent > 0)
@@ -150,13 +178,41 @@ TranscriptionResult decode(whisper_context *context, const std::vector<float> &s
         return static_cast<std::stop_token *>(state)->stop_requested();
     };
     parameters.abort_callback_user_data = &stop;
-    LFLOG_DEBUG << "Starting local Whisper inference, samples=" << samples.size()
-                << ", threads=" << parameters.n_threads << ", independent range=" << independent;
+    if (offline) {
+        parameters.encoder_begin_callback = [](whisper_context *, whisper_state *, void *state) {
+            return !static_cast<std::stop_token *>(state)->stop_requested();
+        };
+        parameters.encoder_begin_callback_user_data = &stop;
+        LFLOG_DEBUG << "Offline Whisper parameters, language=" << language.constData()
+                    << ", samples=" << samples.size()
+                    << ", audio seconds=" << double(samples.size()) / transcription_sample_rate
+                    << ", threads=" << parameters.n_threads
+                    << ", beam search=" << offline->beam_search
+                    << ", beam size=" << parameters.beam_search.beam_size << ", best of=" << parameters.greedy.best_of
+                    << ", temperature=" << parameters.temperature << ", fallback step=" << parameters.temperature_inc
+                    << ", entropy threshold=" << parameters.entropy_thold << ", log probability threshold=" << parameters.logprob_thold
+                    << ", no speech threshold=" << parameters.no_speech_thold << ", suppress blank=" << parameters.suppress_blank
+                    << ", suppress non-speech tokens=" << parameters.suppress_nst
+                    << ", clear context on entry=" << parameters.no_context << ", max text context=" << parameters.n_max_text_ctx
+                    << ", initial prompt present=" << !hints.isEmpty() << ", carry initial prompt=" << parameters.carry_initial_prompt
+                    << ", segment timestamps=" << !parameters.no_timestamps << ", token timestamps=" << parameters.token_timestamps
+                    << ", max segment length=" << parameters.max_len << ", single segment=" << parameters.single_segment
+                    << ", VAD=" << parameters.vad;
+    } else {
+        LFLOG_DEBUG << "Starting local Whisper inference, samples=" << samples.size()
+                    << ", threads=" << parameters.n_threads;
+    }
     QElapsedTimer inference_time;
     inference_time.start();
+    // With one processor the pinned CLI calls whisper_full, using the newly loaded context's state.
     const auto status = whisper_full(context, parameters, samples.data(), int(samples.size()));
-    LFLOG_TRACE << "Whisper inference returned status=" << status
-                << ", elapsed ms=" << inference_time.elapsed() << ", cancelled=" << stop.stop_requested();
+    if (offline) {
+        LFLOG_DEBUG << "Offline Whisper inference returned status=" << status
+                    << ", elapsed ms=" << inference_time.elapsed() << ", cancelled=" << stop.stop_requested();
+    } else {
+        LFLOG_TRACE << "Whisper inference returned status=" << status
+                    << ", elapsed ms=" << inference_time.elapsed() << ", cancelled=" << stop.stop_requested();
+    }
     if (stop.stop_requested())
         return {};
     if (status != 0) {
@@ -173,10 +229,19 @@ TranscriptionResult decode(whisper_context *context, const std::vector<float> &s
         segment.time = {milliseconds(10 * whisper_full_get_segment_t0(context, i)),
             milliseconds(10 * whisper_full_get_segment_t1(context, i))};
         segment.text = QString::fromUtf8(whisper_full_get_segment_text(context, i));
+        if (offline) {
+            LFLOG_DEBUG << "Offline Whisper segment " << i << ", start ms=" << segment.time.start.count()
+                        << ", end ms=" << segment.time.end.count();
+        }
         result.transcript.segments.push_back(std::move(segment));
     }
     reporter.update(Stage::Transcribing, 100);
-    LFLOG_DEBUG << "Local Whisper inference completed, segments=" << count;
+    if (offline) {
+        LFLOG_DEBUG << "Offline Whisper result language=" << result.transcript.language.toStdString()
+                    << ", segments=" << count;
+    } else {
+        LFLOG_DEBUG << "Local Whisper inference completed, segments=" << count;
+    }
     return result;
 }
 TranscriptionResult recognize(const QString &path, const ModelArtifact &weights,
@@ -188,7 +253,7 @@ TranscriptionResult recognize(const QString &path, const ModelArtifact &weights,
     if (samples.size() > max_dictation_samples)
         return {{}, QObject::tr("The recording exceeds the transcription limit.")};
     ProgressReporter reporter{progress, stop, {}};
-    auto [context, error] = load(path, weights, options.verify_model_on_use, reporter);
+    auto [context, error] = load(path, weights, options, reporter);
     if (!context)
         return {{}, std::move(error)};
     return decode(context.get(), samples, options, reporter);
@@ -203,30 +268,17 @@ void configureWhisperLogging()
 #ifdef GLORIOSUS_LOCAL_LLAMA
         local_llama::initialize_logging();
 #endif
-        whisper_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+        // Whisper's log callback is process-wide. Forward diagnostics only on
+        // the opted-in worker so concurrent preview and dictation stay quiet.
+        whisper_log_set([](ggml_log_level, const char *message, void *) {
+            if (whisper_diagnostics) {
+                LFLOG_DEBUG << "Whisper internal: " << message;
+            }
+        }, nullptr);
         return true;
     }();
     Q_UNUSED(logging_configured);
 
-}
-
-ModelArtifact whisperWeights(WhisperModel model)
-{
-    struct Entry {
-        const char *filename;
-        qint64 size;
-        const char *sha256;
-    };
-    // SHA-256 values are the Git LFS object IDs in ggerganov/whisper.cpp.
-    static constexpr Entry catalog[]{
-        {"ggml-small.bin", 487601967, "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b"},
-        {"ggml-medium.bin", 1533763059, "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208"},
-        {"ggml-large-v3.bin", 3095033483, "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2"}
-    };
-    const auto &entry = catalog[static_cast<int>(model)];
-    const auto filename = QString::fromLatin1(entry.filename);
-    return {filename, QUrl(QStringLiteral("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/") + filename),
-        entry.size, QByteArray::fromHex(entry.sha256)};
 }
 
 QList<std::pair<QString, QString>> whisperLanguages()
@@ -260,16 +312,14 @@ QCoro::Task<TranscriptionResult> LocalTranscriber::transcribe(WhisperModel model
     co_return co_await qCoro(future).takeResult();
 }
 
-TranscriptionRange transcriptionRange(qint64 start, qint64 total, std::optional<qint64> pause,
-    bool start_at_pause)
-{
-    constexpr qint64 second = transcription_sample_rate;
-    const auto end = total - start <= 240 * second ? total : pause.value_or(start + 180 * second);
-    return {start, end, start_at_pause ? start : std::max<qint64>(0, start - 2 * second),
-        end == total || (pause && end == *pause) ? end : std::min(total, end + 2 * second)};
-}
+namespace {
+struct PreviewRange {
+    qint64 begin;
+    qint64 end;
+    qint64 input_begin;
+};
 
-bool ownsTranscriptSegment(TranscriptionRange range, qint64 total, TimeRange &time)
+bool ownsTranscriptSegment(PreviewRange range, qint64 total, TimeRange &time)
 {
     const auto offset_ms = std::chrono::milliseconds(range.input_begin / 16);
     time.start += offset_ms;
@@ -283,42 +333,67 @@ bool ownsTranscriptSegment(TranscriptionRange range, qint64 total, TimeRange &ti
     return time.start < time.end;
 }
 
-QCoro::Task<QString> LocalTranscriber::transcribeLong(WhisperModel model, LongTranscription recording,
-    TranscriptionOptions options, std::stop_token stop, TranscriptionProgressCallback progress)
+} // namespace
+
+QCoro::Task<TranscriptionResult> LocalTranscriber::transcribeOffline(WhisperModel model, qint64 sample_count,
+    ReadTranscriptPcm read, TranscriptionOptions options, OfflineWhisperOptions offline, std::stop_token stop,
+    TranscriptionProgressCallback progress)
 {
     auto weights = whisperWeights(model);
     auto path = QDir(directory_).filePath(weights.filename);
-    auto task = QtConcurrent::run(&worker_, [path = std::move(path), weights = std::move(weights),
-        recording = std::move(recording), options = std::move(options), stop, progress = std::move(progress)] {
-        ProgressReporter loading{progress, stop, {}};
-        auto [context, error] = load(path, weights, options.verify_model_on_use, loading);
-        if (!context)
-            return error;
-        for (auto offset = recording.completed; offset < recording.total && !stop.stop_requested();) {
-            const auto range = recording.next(offset);
-            LFLOG_TRACE << "Whisper range " << range.begin << ':' << range.end
-                        << ", input " << range.input_begin << ':' << range.input_end;
-            auto samples = recording.read(range.input_begin, range.input_end);
-            // Whisper needs a minimum input window even when a short utterance was retained.
-            samples.resize(std::max(samples.size(), size_t(min_samples)), 0.0f);
-            const TranscriptionProgressCallback update = [&](TranscriptionProgress value) {
-                if (progress && value.percent >= 0)
-                    progress({Stage::Transcribing,
-                        int(100.0 * (offset + (range.end - offset) * (value.percent / 100.0))
-                            / recording.total)});
-            };
-            ProgressReporter reporter{update, stop, {}};
-            auto result = decode(context.get(), samples, options, reporter, true);
-            if (stop.stop_requested() || !result.error.isEmpty())
-                return result.error;
+    auto task = QtConcurrent::run(&worker_, [path = std::move(path), weights = std::move(weights), sample_count,
+        read = std::move(read), options = std::move(options), offline, stop,
+        progress = std::move(progress)]() -> TranscriptionResult {
+        try {
+            // Whisper pads the mel input and uses signed indices for samples and frames.
+            constexpr qint64 padding = WHISPER_CHUNK_SIZE * WHISPER_SAMPLE_RATE + WHISPER_N_FFT;
+            constexpr qint64 max_samples = std::numeric_limits<int>::max() - padding;
+            std::vector<float> samples;
+            if (sample_count <= 0)
+                return {{}, QObject::tr("The recording contains no retained audio.")};
+            if (sample_count > max_samples || quint64(sample_count + padding) > samples.max_size())
+                return {{}, QObject::tr("The recording exceeds Whisper's supported input size.")};
 
-            std::erase_if(result.transcript.segments, [&](auto &segment) {
-                return !ownsTranscriptSegment(range, recording.total, segment.time);
-            });
-            recording.checkpoint(range.end, std::move(result.transcript));
-            offset = range.end;
+            ProgressReporter reporter{progress, stop, {}};
+            if (stop.stop_requested())
+                return {};
+            LFLOG_DEBUG << "Offline Whisper " << whisper_version() << ", model=" << weights.filename.toStdString()
+                        << ", SHA-256=" << weights.sha256.toHex().toStdString()
+                        << ", model bytes=" << weights.size << ", GPU requested=" << options.use_gpu
+                        << ", flash attention=" << offline.flash_attention << ", diagnostics=" << offline.diagnostic_logging;
+            whisper_diagnostics = offline.diagnostic_logging;
+            const auto reset_logging = qScopeGuard([] { whisper_diagnostics = false; });
+            auto [context, error] = load(path, weights, options, reporter, offline.flash_attention);
+            if (!context)
+                return {{}, std::move(error)};
+
+            const auto mel_frames = (sample_count + padding - WHISPER_N_FFT) / WHISPER_HOP_LENGTH;
+            const auto mel_elements = mel_frames * whisper_model_n_mels(context.get());
+            if (mel_elements > std::numeric_limits<int>::max() || quint64(mel_elements) > samples.max_size())
+                return {{}, QObject::tr("The recording exceeds Whisper's supported input size.")};
+
+            reporter.update(Stage::Transcribing, -1);
+            samples.resize(size_t(sample_count));
+            constexpr qint64 read_samples = 30 * qint64(transcription_sample_rate);
+            for (qint64 begin = 0; begin < sample_count;) {
+                if (stop.stop_requested())
+                    return {};
+                const auto end = std::min(begin + read_samples, sample_count);
+                const auto pcm = read(begin, end);
+                if (pcm.size() != 2 * (end - begin))
+                    return {{}, QObject::tr("Could not read the complete recording.")};
+                for (qint64 i = 0; i < end - begin; ++i)
+                    samples[size_t(begin + i)] = qFromLittleEndian<qint16>(pcm.constData() + 2 * i) / 32768.0f;
+                begin = end;
+            }
+            if (stop.stop_requested())
+                return {};
+            return decode(context.get(), samples, options, reporter, false, 4, &offline);
+        } catch (const std::bad_alloc &) {
+            return {{}, QObject::tr("There is not enough memory to transcribe the complete recording.")};
+        } catch (const std::length_error &) {
+            return {{}, QObject::tr("The complete recording exceeds the available buffer size.")};
         }
-        return QString{};
     });
     co_return co_await qCoro(task).takeResult();
 }
@@ -411,7 +486,7 @@ struct TranscriptPreview::State {
                 return true;
             if (!context) {
                 setStatus(QObject::tr("Loading local preview model…"));
-                auto [loaded, error] = load(path, weights, options.verify_model_on_use, reporter);
+                auto [loaded, error] = load(path, weights, options, reporter);
                 if (!loaded) {
                     if (!stop.stop_requested())
                         setStatus(std::move(error));
@@ -432,7 +507,7 @@ struct TranscriptPreview::State {
             if (stop.stop_requested())
                 return true;
             QString text;
-            const TranscriptionRange range{owned_begin, cut, input_begin, input_end};
+            const PreviewRange range{owned_begin, cut, input_begin};
             for (const auto &segment : result.transcript.segments) {
                 auto time = segment.time;
                 if (ownsTranscriptSegment(range, input_end, time) &&

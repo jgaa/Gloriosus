@@ -1,6 +1,9 @@
 #include "server-context.h"
 
 #include "local_chat.h"
+#include "llama_fit.h"
+#include <gloriosus/logging.h>
+#include "llama_load_parameters.h"
 #include "llama_runtime.h"
 #include <QCoroFuture>
 #include <QCoroTimer>
@@ -25,6 +28,7 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto chunk_capacity = 8192;
+std::timed_mutex load_memory;
 
 struct Channel {
     std::mutex mutex;
@@ -61,6 +65,14 @@ public:
             return !static_cast<const std::stop_token *>(token)->stop_requested();
         };
         params_.load_progress_callback_user_data = &stop;
+        // A persisted registration may predate discovery checks or point to a replaced file.
+        std::unique_lock load_lock(load_memory, std::defer_lock);
+        while (!load_lock.try_lock_for(20ms))
+            if (stop.stop_requested())
+                throw std::runtime_error{"Embedded model loading was cancelled."};
+        preflight_model_load(config, options, stop);
+        if (stop.stop_requested())
+            throw std::runtime_error{"Embedded model loading was cancelled."};
         if (!server_.load_model(params_) || stop.stop_requested())
             throw std::runtime_error{"Could not load the embedded GGUF model."};
         params_.load_progress_callback = nullptr;
@@ -95,7 +107,7 @@ private:
     static common_params parameters(const LocalModelConfig &config, const LoadOptions &options)
     {
         initialize_runtime();
-        common_params params;
+        auto params = load_parameters(options);
         if (config.files.isEmpty())
             throw std::invalid_argument{"The embedded model has no registered files."};
         // Check every persisted reference before asking the loader to open or mmap it.
@@ -113,16 +125,6 @@ private:
         const auto threads = static_cast<int>(std::clamp(std::thread::hardware_concurrency(), 1u, 8u));
         params.cpuparams.n_threads = options.threads.value_or(threads);
         params.cpuparams_batch.n_threads = params.cpuparams.n_threads;
-        params.n_parallel = options.slot_count.value_or(1);
-        if (options.context)
-            params.n_ctx = *options.context;
-        if (options.gpu_layers)
-            params.n_gpu_layers = *options.gpu_layers;
-        using Flash = LoadOptions::FlashAttention;
-        if (options.flash_attention == Flash::Enabled)
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-        else if (options.flash_attention == Flash::Disabled)
-            params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
         params.cache_prompt = false;
         params.cache_ram_mib = 0;
         params.slot_prompt_similarity = 0;
@@ -433,7 +435,8 @@ QCoro::Task<std::unique_ptr<ChatLease>> ResidencyManager::acquire(LocalModelConf
                     [config, options, stop = joined->load_stop.get_token()]() -> std::shared_ptr<LoadedModel> {
                         try {
                             return std::make_shared<LoadedModel>(config, options, stop);
-                        } catch (...) {
+                        } catch (const std::exception &) {
+                            LFLOG_DEBUG << "Embedded inference load worker ended before publishing a resident model";
                             return {};
                         }
                     });

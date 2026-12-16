@@ -15,6 +15,8 @@ qt_add_qml_module(gloriosus-ui
     CLASS_NAME GloriosusQmlPlugin
     OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Gloriosus"
     SOURCES qmltypes.h chatmarkdown.cpp proxymodel.h proxymodel.cpp searchmodel.h searchmodel.cpp voicemodel.h voicemodel.cpp
+        securitydiagnostics.h securitydiagnostics.cpp
+        pinnedmodeldownload.h pinnedmodeldownload.cpp
         translatemodel.h translatemodel.cpp
         transcriptmodel.h transcriptmodel.cpp transcriptcleanupsettings.h transcriptcleanupsettings.cpp
     QML_FILES
@@ -38,6 +40,7 @@ qt_add_qml_module(gloriosus-ui
         qml/FeaturePane.qml
         qml/AboutDialog.qml
         qml/SettingsPane.qml
+        qml/SecurityPane.qml
         qml/ProxyPane.qml
         qml/SearchPane.qml
         qml/VoicePane.qml
@@ -48,6 +51,10 @@ qt_add_qml_module(gloriosus-ui
         qml/MicrophoneDialog.qml
         qml/LogPane.qml
         qml/ModelsPane.qml
+        qml/ModelHubPane.qml
+        qml/HubIcon.qml
+        qml/HubBadge.qml
+        qml/HubSelector.qml
         qml/McpPane.qml
         qml/ProviderFields.qml
         qml/ModelFields.qml
@@ -58,6 +65,19 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/chevron-right.svg
         qml/icons/copy.svg
         qml/icons/info.svg
+        qml/icons/processor.svg
+        qml/icons/search.svg
+        qml/icons/external.svg
+        qml/icons/download.svg
+        qml/icons/heart.svg
+        qml/icons/clock.svg
+        qml/icons/calendar.svg
+        qml/icons/eye.svg
+        qml/icons/shield.svg
+        qml/icons/star.svg
+        qml/icons/filters.svg
+        qml/icons/deny.svg
+        qml/icons/down.svg
         qml/icons/refresh.svg
         qml/icons/speaker.svg
         qml/icons/paste.svg
@@ -76,6 +96,8 @@ qt_add_qml_module(gloriosus-ui
         qml/icons/hub.svg
         qml/icons/tools.svg
         qml/icons/models.svg
+        qml/icons/ram.svg
+        qml/icons/vram.svg
         qml/icons/menu.svg
         qml/icons/settings.svg
         qml/icons/gear.svg

@@ -2,11 +2,13 @@
 
 #include "modelpackage.h"
 
+#include <utility>
+
 namespace gloriosus {
 
 enum class ModelSearchSort { Relevance, Released, Created, Updated, Trending, Downloads, Likes };
 
-enum class ModelSearchFilter { Operation, Modality, Feature, Architecture, Alignment, Downloads, Format };
+enum class ModelSearchFilter { Operation, Modality, Feature, Architecture, Alignment, Downloads, Format, Name };
 
 enum class ModelFilterMatch { Any, Require, Exclude };
 
@@ -16,6 +18,9 @@ struct ModelCapabilityFilter {
     std::optional<Modality> output;
     std::optional<OperationDescriptor::Feature> feature;
     ModelFilterMatch match = ModelFilterMatch::Require;
+    bool input_alone = false; ///< The specified input suffices without any other input.
+    bool any_operation = false; ///< Match this row against any single operation.
+    bool operator==(const ModelCapabilityFilter &) const = default;
 };
 
 struct ModelSearchQuery {
@@ -28,6 +33,9 @@ struct ModelSearchQuery {
     std::vector<ModelCapabilityFilter> capabilities;
     std::optional<quint64> minimum_downloads;
     QString cursor; ///< Opaque and scoped to the adapter and original query.
+    QString purpose; ///< Runtime integration purpose key.
+    QStringList discovery_formats; ///< Backend-supplied scope.
+    bool operator==(const ModelSearchQuery &) const = default;
 };
 
 struct ModelRepositoryInfo {
@@ -35,6 +43,11 @@ struct ModelRepositoryInfo {
     QString name;
     std::vector<ModelSearchSort> sort_orders;
     std::vector<ModelSearchFilter> remote_filters;
+    std::vector<ModelSearchFilter> local_filters;
+    QStringList formats; ///< Formats supported by the search filter.
+    std::vector<ModelSearchSort> retrieved_result_sorts;
+    std::vector<std::pair<ModelSearchSort, QString>> sort_labels; ///< Optional provider-specific meanings.
+    QString web_host; ///< Approved HTTPS host for canonical model pages, or empty.
 };
 
 struct RepositoryModelPage {

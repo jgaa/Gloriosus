@@ -2,6 +2,7 @@
 
 #include "conversation.h"
 #include "inference.h"
+#include "modelpackage.h"
 
 namespace gloriosus {
 
@@ -17,6 +18,8 @@ struct BackendEvent {
         std::optional<ModelId> model; ///< Absent when the provider's catalog was invalidated.
         bool configuration_changed = true; ///< Discovery observations do not change provider authority.
     };
+    struct ModelDownloadChanged { ModelDownloadId job; };
+    struct InstalledPackagesChanged { InstalledPackageId package; };
     struct ModelAvailabilityChanged { ModelId model; bool enabled; };
     struct ExecutionStarted { ExecutionId id; std::optional<ConversationId> conversation; };
     struct MessageChanged { ConversationId conversation; MessageId message; };
@@ -41,7 +44,8 @@ struct BackendEvent {
     };
     using Payload = std::variant<ConversationChanged, ConversationRemoved,
         ProvidersChanged, ModelsChanged, ExecutionStarted, MessageChanged,
-        Output, ExecutionFinished, ModelAvailabilityChanged, ApprovalsChanged, McpChanged, AssistantChanged, PersonalityChanged, DefaultAssistantChanged>;
+        Output, ExecutionFinished, ModelAvailabilityChanged, ApprovalsChanged, McpChanged, AssistantChanged, PersonalityChanged,
+        DefaultAssistantChanged, ModelDownloadChanged, InstalledPackagesChanged>;
     Payload payload;
 };
 

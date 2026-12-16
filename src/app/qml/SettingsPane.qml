@@ -20,6 +20,7 @@ Pane {
     property ApprovalModel approvals
     property ProxyModel proxyModel
     property SearchModel searchModel
+    property ModelHubModel modelHub
     property TranslateModel translator
     property VoiceModel voice
     property TranscriptCleanupSettings cleanupSettings
@@ -73,6 +74,7 @@ Pane {
             { id: "network-proxy", icon: "network", name: qsTr("Network proxy") },
             { id: "inference", icon: "network", name: qsTr("Inference") },
             { id: "models", icon: "models", name: qsTr("Models") },
+            { id: "hub", icon: "hub", name: qsTr("Models Hub") },
             { id: "assistants", icon: "assistants", name: qsTr("Assistants") },
             { id: "appearance", icon: "appearance", name: qsTr("Appearance") },
             { id: "notifications", icon: "notifications", name: qsTr("Notifications") },
@@ -81,7 +83,7 @@ Pane {
             { id: "logging", icon: "log", name: qsTr("Logging") },
             { id: "log-viewer", icon: "terminal", name: qsTr("Log viewer") },
             { id: "events", icon: "events", name: qsTr("Events") },
-            { id: "hub", icon: "hub", name: qsTr("Hub") },
+            { id: "security", icon: "shield", name: qsTr("Security") },
             { id: "data", icon: "data", name: qsTr("Data") }
         ].filter(page => page.id !== "translate" || !!pane.translator) },
         { heading: qsTr("Tools"), pages: [
@@ -101,6 +103,36 @@ Pane {
     }
 
     padding: 0
+
+    SecurityDiagnostics { id: securityDiagnostics }
+
+    Dialog {
+        id: securityInfo
+        readonly property Item overlay: Overlay.overlay
+        anchors.centerIn: overlay
+        width: Math.min(560 * pane.uiScale, Math.max(0, (overlay?.width ?? pane.width) - 24 * pane.uiScale))
+        modal: true
+        focus: true
+        title: qsTr("Security checks")
+        standardButtons: Dialog.Close
+
+        contentItem: ScrollView {
+            id: securityInfoScroll
+            implicitHeight: Math.min(securityInfoCopy.implicitHeight,
+                                     (securityInfo.overlay?.height ?? pane.height) * 0.6)
+            contentWidth: availableWidth
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            Label {
+                id: securityInfoCopy
+                width: securityInfoScroll.availableWidth
+                text: qsTr("Red means Gloriosus can access this path. This is normal and expected when you run a non-Flatpak build directly without a sandbox. The app usually runs with your account’s permissions. If a model-driven tool can use those permissions, a malicious prompt or a rogue agent could cause it to read or disclose credentials, shell history, or private files. A sandbox can limit that access. Flatpak results depend on the permissions granted to this installation. For the Flatpak home row, red means the check found access beyond app data and KDE desktop integration. Green means the listed path was unavailable or the home check found no broader access. The home row identifies any readable KDE settings separately.")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+        }
+    }
 
     property string factoryRootPrompt: ""
 
@@ -350,13 +382,15 @@ Pane {
                     sourceComponent: pane.logViewerPage
                 }
 
-                FeaturePane {
+                Loader {
                     anchors.fill: parent
                     visible: pane.section === "hub"
-                    objectName: "pane-hub"
-                    title: qsTr("Hub")
-                    description: qsTr("Organize workflows and scheduled tasks. This feature is being developed.")
-                    uiScale: pane.uiScale
+                    active: pane.modelHub !== null
+                    sourceComponent: ModelHubPane {
+                        objectName: "pane-hub"
+                        hub: pane.modelHub
+                        uiScale: pane.uiScale
+                    }
                 }
 
                 ScrollView {
@@ -372,13 +406,32 @@ Pane {
                         width: content.availableWidth
                         spacing: 12 * pane.uiScale
 
-                        Label {
+                        RowLayout {
+                            id: sectionHeading
                             Layout.fillWidth: true
                             Layout.margins: 12 * pane.uiScale
-                            text: pane.sectionName
-                            font.bold: true
-                            font.pointSize: pane.font.pointSize * 1.35
-                            wrapMode: Text.Wrap
+                            spacing: 6 * pane.uiScale
+
+                            Label {
+                                Layout.maximumWidth: Math.max(0, sectionHeading.width -
+                                    (securityInfoButton.visible ? securityInfoButton.implicitWidth + sectionHeading.spacing : 0))
+                                text: pane.sectionName
+                                font.bold: true
+                                font.pointSize: pane.font.pointSize * 1.35
+                                wrapMode: Text.Wrap
+                            }
+
+                            ToolButton {
+                                id: securityInfoButton
+                                visible: pane.section === "security"
+                                icon.source: "icons/info.svg"
+                                icon.width: 18 * pane.uiScale
+                                icon.height: 18 * pane.uiScale
+                                Accessible.name: qsTr("About Security checks")
+                                onClicked: securityInfo.open()
+                            }
+
+                            Item { Layout.fillWidth: true }
                         }
 
                         Frame {
@@ -400,6 +453,7 @@ Pane {
                                 objectName: "settingsPreferencesPage"
                                 width: card.availableWidth
                                 sourceComponent: pane.section === "data" ? dataPage
+                                    : pane.section === "security" && pane.visible ? securityPage
                                     : pane.section === "built-in" ? builtInPage
                                     : pane.section === "network-proxy" ? proxyPage
                                     : pane.section === "logging" ? loggingPage
@@ -414,6 +468,17 @@ Pane {
                     }
                 }
             }
+        }
+    }
+
+    Component {
+        id: securityPage
+
+        SecurityPane {
+            diagnostics: securityDiagnostics
+            preferencesUrl: pane.preferencesUrl
+            uiScale: pane.uiScale
+            statusBackground: pane.palette.base
         }
     }
 

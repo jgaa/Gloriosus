@@ -53,12 +53,26 @@ target_link_libraries(gloriosus-llama-runtime PRIVATE llama-common)
 
 add_library(gloriosus-llama-discovery STATIC
     gguf_discovery.cpp
+    llama_fit.cpp
     local_profile.cpp
 )
 target_compile_features(gloriosus-llama-discovery PRIVATE cxx_std_20)
+target_include_directories(gloriosus-llama-discovery PRIVATE "${llama_source_dir}/src")
+# Read the projector registry from the same pinned source used by the loader.
+file(STRINGS "${llama_source_dir}/tools/mtmd/mtmd-impl.h" llama_projector_entries
+    REGEX "^[ 	]*[{] PROJECTOR_TYPE_[A-Z0-9_]+,[ 	]+\"[A-Za-z0-9_.-]+\"")
+set(llama_projectors "|")
+foreach(entry IN LISTS llama_projector_entries)
+    string(REGEX REPLACE "^.*\"([A-Za-z0-9_.-]+)\".*$" "\\1" projector "${entry}")
+    string(APPEND llama_projectors "${projector}|")
+endforeach()
+target_compile_definitions(gloriosus-llama-discovery PRIVATE
+    GLORIOSUS_LLAMA_PROJECTORS="${llama_projectors}"
+    GLORIOSUS_LLAMA_REVISION="${llama_revision}"
+)
 target_link_libraries(gloriosus-llama-discovery
     PUBLIC gloriosus-api
-    PRIVATE gloriosus-llama-runtime ggml Qt6::Concurrent QCoro6::Core
+    PRIVATE gloriosus-llama-runtime llama-common ggml Qt6::Concurrent QCoro6::Core logfault::logfault
 )
 
 add_library(gloriosus-llama-chat STATIC local_chat.cpp)
@@ -66,7 +80,7 @@ target_compile_features(gloriosus-llama-chat PRIVATE cxx_std_20)
 target_include_directories(gloriosus-llama-chat PRIVATE "${llama_source_dir}/tools/server")
 target_link_libraries(gloriosus-llama-chat
     PUBLIC gloriosus-api
-    PRIVATE gloriosus-llama-runtime server-context Qt6::Concurrent QCoro6::Core Threads::Threads
+    PRIVATE gloriosus-llama-runtime gloriosus-llama-discovery server-context Qt6::Concurrent QCoro6::Core Threads::Threads logfault::logfault
 )
 
 if(BUILD_TESTING)

@@ -1,0 +1,146 @@
+# Model Hub 6 — backend-aware discovery and suitability
+Depends on stages 1–5. Read agents.md, the model acquisition architecture,
+existing Hub headers, repository/runtime adapters, fit implementation and Hub
+view model. This stage supersedes conflicting discovery and visibility rules
+in stages 2, 4 and 5; preserve their other requirements. Fix existing code
+rather than introducing parallel services or redesigning the Hub.
+
+## Discovery scope
+- Make intended use a primary query parameter alongside repository. Derive
+  available purposes from functional Hub-to-runtime integrations, not from
+  every operation known to the app or every installed provider. Currently
+  only the embedded llama.cpp integration qualifies. Hide the selector when
+  only one purpose is available; show an explanatory empty state when none
+  is available. Future image/video/audio engines must be able to contribute
+  their own purposes, formats and discovery constraints.
+- Reuse the existing operation and input/output modality filters and compound
+  matching semantics. Preserve Text -> Text default, Reset, chips and Clear
+  all; clearing capability rules must not clear the selected discovery scope.
+  Do not add a second set of modality filters. No global GGUF restriction:
+  the current runtime integration supplies that constraint.
+- Push down safe repository-native predicates. For Hugging Face verify and
+  use the REST equivalent of HfApi.list_models(apps="llama.cpp"); verify
+  current serialization, paging, sorting and returned metadata against API
+  documentation and a bounded request. Keep HF-specific mappings in its
+  adapter, runtime capabilities in the runtime integration, and generic
+  orchestration in the Hub. Application compatibility is preliminary evidence,
+  not proof of compatibility with our pinned runtime. Preserve explicit
+  capability predicates; do not restrict to one pipeline tag if that loses
+  valid multimodal matches.
+- Investigate num_parameters as an optional coarse server-side upper bound.
+  Use only when its semantics and missing-value handling are understood and
+  a conservative bound from supported representations and total usable
+  memory cannot exclude plausible fitting packages. Count total, not active,
+  MoE parameters. Otherwise omit it and use complete manifest sizes locally.
+  Keep machine specs local; do not send hardware inventories or exact memory
+  budgets. Prefer coarse nonidentifying parameter buckets if using a bound.
+  Show unsuitable may relax suitability pushdown within the selected purpose;
+  never silently claim complete coverage of models excluded by the source.
+
+## Packages and compatibility
+- Audit stage 2 implementation: classify artifacts before grouping, sizing,
+  fitting or recommending variants. GGUF alone does not establish a runnable
+  model. Use structured metadata, file paths, sizes, GGUF metadata and bounded
+  model-card inspection as needed. Distinguish primary weights, shards,
+  projectors, draft/MTP/DSpark components, adapters, standalone tensors and
+  unknown artifacts. Names are hints, not proof; a draft model may itself be
+  runnable if independently established. Unknown auxiliary artifacts must not
+  qualify as primary variants. Preserve complete variant identity (including
+  quantization suffixes), verify shard counts/indexes and sum every required
+  component with checked arithmetic. Never merge different quantizations or
+  recommend incomplete groups. Optional components are separate, mandatory
+  supported components participate in package and fit; do not install
+  unsupported optional components automatically.
+- Extend existing runtime assessment with compatibility and reasons distinct
+  from fit: likely compatible, verified for the relevant runtime/build and
+  purpose (only with actual validation evidence), unknown, incompatible, and
+  unavailable required runtime modifications (may be a reason under
+  incompatible). Use the exact bundled llama.cpp revision/build, not upstream
+  master. Derive supported architectures from bundled sources where practical;
+  recognized names alone do not prove executable support. Consider supported
+  tensor formats, model configurations and mandatory components.
+- Detect explicit requirements for unavailable patches, forks, unmerged
+  changes, newer versions or unsupported custom operators. Inspect relevant
+  file listings and model-card instructions when cheap evidence is insufficient.
+  A patch file alone is not proof: optional or already integrated patches
+  need not disqualify a model. Unresolved mandatory requirements are unknown,
+  not compatible. Never download/apply/execute patches or repository scripts.
+  Treat all remote metadata as untrusted; deterministic rules, no AI calls.
+- Use progressive inspection: listing metadata, complete manifest, then
+  bounded model-card/header inspection for visible/nearby candidates where
+  needed. Reuse passive GGUF inspection where feasible; fetch bounded ranges,
+  never full weights. Abort ignored ranges before substantial transfer.
+  Limit bytes, requests, parsing lengths/counts, concurrency and retries.
+  Pin revisions and cache artifact facts separately from runtime assessments
+  (key by artifact identity/revision and runtime build/evaluator version);
+  recompute fit when hardware or workload settings change. Network errors,
+  gated access and insufficient evidence must not become permanent negatives.
+  Preserve cancellation, stale reply rejection and bounded page refill.
+
+## Fit, visibility and recommendation
+- Preserve stage 4 stable budgets, fixed headroom, independent CPU/GPU and
+  coupled hybrid placement; loaded models and live free memory never affect
+  Hub ranking/visibility. No swap as inference capacity. Use total complete
+  weights, mandatory components, KV cache, workload options, scratch/compute
+  buffers and host/device overhead including plausible loading peaks.
+  Do not double count shared memory or infer weight storage from active MoE
+  parameters. File size alone cannot prove full GPU fit. Return Unknown when
+  evidence is insufficient. Reject obvious oversized candidates cheaply when
+  all supported placements are demonstrably impossible.
+- With Show unsuitable off, display a repository only when at least one
+  complete variant is likely compatible or verified and has a supported
+  comfortable or tight placement under the configured budgets. Hide unknown
+  compatibility/fit, unavailable runtime modifications, incompatible,
+  incomplete and oversized variants by default. Keep viable hybrid/CPU
+  variants. Select recommended variant only from eligible variants; never
+  use an auxiliary artifact to qualify a repository. Preserve stable fit
+  ranking and expose tight estimates with their existing warnings.
+- Reuse Show unsuitable rather than add overlapping filter controls. It
+  reveals excluded candidates discoverable within the selected purpose,
+  including unknowns, with explicit reasons; does not relax capability rules.
+  Distinguish pending inspection, gated metadata, transient failure, unknown,
+  incompatible and over-budget. Disable impossible/incomplete installations;
+  unknown or tight candidates require explicit risk acknowledgement where
+  installation is otherwise allowed. Do not promise that relaxed discovery
+  includes every repository outside server-side scope. Preserve loading,
+  partial coverage, Retry, Load more and navigation state. Do not flash
+  unassessed candidates as suitable or fan out eagerly over the whole catalog.
+- Keep existing layout, technical details, repository files and evidence UI.
+  Show optional components separately rather than as model alternatives.
+
+## Installation and safety
+- Revalidate revision-pinned manifest, required components, compatibility,
+  resource evidence and existing disk/transfer requirements before enqueue.
+  Reinspect local metadata before offering a completed package to a runtime.
+  Preserve stage 1/3 inventory semantics: verified installed packages remain
+  in inventory even if a runtime cannot bind them. Imported files, Voice
+  downloads and existing registrations retain their lifecycle and identities.
+- Independently preflight actual inference loads (including imports), using
+  current resources, reclaimable allocations and concurrent execution/loading
+  requirements, unlike stable Hub fit. Reject known impossible loads before
+  substantial allocations. Do not rely on swap or trust Hub estimates as a
+  guarantee. Document limitations of embedded inference and propose separate
+  containment if needed; no major process architecture change in this stage.
+
+## Acceptance
+- Offline fixtures: ordinary GGUF, complete/missing/duplicate shards,
+  similarly named quantizations, projectors, draft/MTP/DSpark and auxiliary
+  tensors; unsupported architecture, recognized but unsupported configuration,
+  mandatory/optional/already-integrated patch, newer runtime, unknown and
+  transient metadata failures; verify query pushdown and local refinement.
+- Capture relevant metadata from AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF
+  and Xylolabs/Unlimited-SVG-GGUF if accessible. Do not hardcode exclusions.
+  DSpark must not qualify an oversized repository; complete variant sizes
+  must match their manifests. Evaluate SVG patch requirements against bundled
+  runtime, not merely the existence of a patch.
+- Cover CPU/full GPU/hybrid MoE, shared memory, KV/scratch exceeding budget,
+  one viable variant among oversized ones, unknown fit, changed runtime and
+  workload cache invalidation, ignored Range and hostile metadata. Stable
+  Hub results before/after other models load; independent load preflight.
+- Verify default/Clear all/Reset, Show unsuitable, existing input/output
+  filters, no embedded llama build and a fake non-GGUF integration. Verify
+  bounded pagination/cancellation and no stale or unsuitable recommendations.
+  Preserve install/import/Voice lifecycle. Follow agents.md for test
+  registration and build/test policy. Update architecture only as necessary.
+
+

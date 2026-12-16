@@ -58,7 +58,7 @@ int main(int argc, char **argv)
         return 1;
     const auto path = directory.filePath("test.sqlite3");
     using gloriosus::storage::initialize_database;
-    constexpr int latest_version = 20;
+    constexpr int latest_version = 22;
 
     auto first = initialize_database(path);
     auto second = initialize_database(path);
@@ -77,6 +77,35 @@ int main(int argc, char **argv)
     }
 #endif
 
+    if (!run_sql(path, R"sql(
+        DROP TABLE model_download_job;
+        UPDATE config SET value=21 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, "SELECT id, state, sequence, commit_started, existing_only FROM model_download_job")) {
+        std::cerr << "Version 21 did not upgrade to the model download journal\n";
+        return 1;
+    }
+
+    // The following fixtures rewind a database initialized by the current binary.
+    const auto restore_legacy_local_schema = R"sql(
+        DROP TABLE local_model;
+        DROP TABLE installed_package;
+        CREATE TABLE local_model (
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            files TEXT NOT NULL,
+            projector TEXT,
+            origin INTEGER NOT NULL,
+            directory TEXT REFERENCES local_model_directory(path),
+            fingerprint TEXT NOT NULL DEFAULT '',
+            file_identity TEXT NOT NULL DEFAULT '',
+            available INTEGER NOT NULL DEFAULT 0,
+            residency_group TEXT NOT NULL REFERENCES local_residency_group(id),
+            options TEXT NOT NULL,
+            PRIMARY KEY(provider_id, model_id),
+            FOREIGN KEY(provider_id, model_id) REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+    )sql";
     const auto remove_transcript_schema = R"sql(
         DROP TABLE transcript_import;
         DROP TABLE transcript_format;
@@ -85,7 +114,7 @@ int main(int argc, char **argv)
         DROP TABLE transcript_pcm;
         DROP TABLE transcript_session;
     )sql";
-    if (!run_sql(path, R"sql(
+    if (!run_sql(path, restore_legacy_local_schema) || !run_sql(path, R"sql(
         DROP TABLE transcript_import;
         UPDATE config SET value=19 WHERE key='schema_version';
     )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
@@ -93,7 +122,7 @@ int main(int argc, char **argv)
         std::cerr << "Version 19 did not upgrade to the audio import journal\n";
         return 1;
     }
-    if (!run_sql(path, remove_transcript_schema) || !run_sql(path, R"sql(
+    if (!run_sql(path, restore_legacy_local_schema) || !run_sql(path, remove_transcript_schema) || !run_sql(path, R"sql(
         UPDATE config SET value=18 WHERE key='schema_version';
     )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
         !run_sql(path, "SELECT id, samples, revision FROM transcript_session")) {
@@ -104,6 +133,7 @@ int main(int argc, char **argv)
     const auto remove_local_schema = R"sql(
         DROP INDEX builtin_local_provider;
         DROP TABLE local_model;
+        DROP TABLE installed_package;
         DROP TABLE local_model_directory;
         DROP TABLE local_residency_group;
         DROP TABLE excluded_local_model;
@@ -143,16 +173,52 @@ int main(int argc, char **argv)
         !run_sql(path, R"sql(
         CREATE TEMP TABLE check_local(count INTEGER CHECK(count = 2));
         INSERT INTO check_local SELECT count(*) FROM local_model l
+        JOIN installed_package i ON i.id = l.package_id
         JOIN model_config m USING(provider_id, model_id)
         JOIN provider_config p ON p.id = l.provider_id
         WHERE l.provider_id = '13cdf252-6665-11ee-8c99-0242ac120002'
           AND json_extract(p.options, '$.data.model_file') IS NULL
-          AND ((l.model_id = 'model' AND json_extract(l.files, '$[0]') = '/old/One.gguf'
+          AND ((l.model_id = 'model' AND json_extract(i.components, '$[0].path') = '/old/One.gguf'
             AND NOT m.enabled AND json_extract(m.overrides, '$.name') = 'Custom')
             OR (l.model_id = '23cdf252-6665-11ee-8c99-0242ac120002'
-            AND json_extract(l.files, '$[0]') = '/old/Two.gguf'));
+            AND json_extract(i.components, '$[0].path') = '/old/Two.gguf'));
     )sql")) {
         std::cerr << "Version 17 did not migrate the embedded model registrations\n";
+        return 1;
+    }
+
+    if (!run_sql(path, restore_legacy_local_schema) || !run_sql(path, R"sql(
+        INSERT INTO local_model_directory VALUES ('/models');
+        INSERT INTO local_model VALUES (
+            '13cdf252-6665-11ee-8c99-0242ac120002', 'model',
+            '["/models/model-00001-of-00002.gguf","/models/model-00002-of-00002.gguf"]',
+            '/models/mmproj.gguf', 1, '/models', 'fingerprint', 'identity', 0,
+            '13cdf252-6665-11ee-8c99-0242ac120002', '{"version":1,"data":{"threads":2}}'
+        ), (
+            '13cdf252-6665-11ee-8c99-0242ac120002', '23cdf252-6665-11ee-8c99-0242ac120002',
+            '["/cleanup/model.gguf"]', NULL, 2, NULL, '', '', 1,
+            '13cdf252-6665-11ee-8c99-0242ac120002', '{"version":1,"data":{}}'
+        );
+        UPDATE config SET value=20 WHERE key='schema_version';
+    )sql") || !QCoro::waitFor(initialize_database(path)) || !has_version(path, latest_version) ||
+        !run_sql(path, R"sql(
+        CREATE TEMP TABLE check_packages(count INTEGER CHECK(count = 2));
+        INSERT INTO check_packages SELECT count(*) FROM local_model l
+        JOIN installed_package i ON i.id = l.package_id
+        WHERE i.id != l.model_id AND i.format = 'gguf' AND i.source_repository IS NULL
+          AND ((l.model_id = 'model' AND NOT l.runtime_ready AND i.origin = 1 AND i.directory = '/models'
+            AND json_array_length(i.components) = 3
+            AND json_extract(i.components, '$[0].role') = 'weights'
+            AND json_extract(i.components, '$[0].path') = '/models/model-00001-of-00002.gguf'
+            AND json_extract(i.components, '$[1].path') = '/models/model-00002-of-00002.gguf'
+            AND json_extract(i.components, '$[2].role') = 'projector'
+            AND json_extract(i.components, '$[2].path') = '/models/mmproj.gguf'
+            AND i.fingerprint = 'fingerprint' AND i.file_identity = 'identity'
+            AND json_extract(l.options, '$.data.threads') = 2)
+            OR (l.model_id = '23cdf252-6665-11ee-8c99-0242ac120002' AND l.runtime_ready AND i.origin = 2
+            AND json_extract(i.components, '$[0].path') = '/cleanup/model.gguf'));
+    )sql")) {
+        std::cerr << "Version 20 did not preserve the package files and local model bindings\n";
         return 1;
     }
 

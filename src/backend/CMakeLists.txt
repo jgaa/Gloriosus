@@ -19,8 +19,13 @@ add_library(gloriosus-backend STATIC
     media/attachments.cpp
     media/transcript_cleanup.cpp
     models/catalog_values.cpp
+    models/hugging_face_repository.cpp
+    models/hugging_face_metadata.cpp
     models/inference_options.cpp
     models/model_service.cpp
+    models/package_store.cpp
+    models/package_transfer.cpp
+    models/download_queue.cpp
     prompts/expansion.cpp
     storage/database.cpp
     translation/service.cpp
@@ -42,7 +47,7 @@ target_compile_definitions(gloriosus-backend PRIVATE GLORIOSUS_DEFAULT_SEARCH_PR
 target_include_directories(gloriosus-backend INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(gloriosus-backend
     PUBLIC gloriosus-api logfault::logfault
-    PRIVATE Qt6::Concurrent SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
+    PRIVATE gloriosus-model-artifact Qt6::Concurrent SQLite::SQLite3 QCoro6::Core QCoro6::Network Qt6::Network
 )
 
 qt_add_resources(gloriosus-backend assistant_personalities

@@ -258,6 +258,35 @@ The Model Hub owns repository discovery, managed downloads and the installed
 package inventory. The inference catalog still describes runnable models in
 configured providers. A published variant has a source, revision and complete
 file set. Its installed package ID is independent of the provider's model ID.
+Each profile stores one ordered set of file references per installed package.
+External imports retain their native or portal references. Package availability
+reflects whether the required files are accessible, independently of runtime
+binding and residency.
+
+An explicit search queries one repository. Its adapter exposes available
+sorts and filters, keeps credentials scoped to that source, and bounds
+metadata requests and continuations. Search results retain tentative publisher
+or name claims and flag partial coverage. Discover scopes the repository query
+to an intended use offered by a functional runtime integration. Embedded
+llama.cpp contributes a GGUF purpose. Hugging Face maps it to its llama.cpp
+application filter while retaining compound capability matching locally.
+The query sends no hardware information or parameter bound. The parameter
+index does not establish missing-value coverage or the total memory needed
+by a specific variant.
+
+The profile owns download jobs and emits typed invalidations as their snapshots
+change. A job re-resolves its pinned manifest when it resumes and appends to a
+partial file only when the repository metadata, strong entity tag and byte
+range agree. Repository policy authorizes each redirect, and credentials stay
+on their origin. Files are staged and verified together before promotion and
+inventory publication. An install checkpoint lets the profile publish an
+already promoted package after restart. A runtime binding failure leaves the
+verified package in the inventory.
+
+Voice settings submit the built-in Whisper and cleanup package IDs to the
+same queue. The backend verifies existing specialist files in place and keeps
+new installs at the paths used by Whisper and cleanup. The built-in artifact
+pins include a size and SHA-256 for each file.
 
 The embedded llama.cpp adapter exposes compatible imported and installed GGUF
 packages within the existing local provider. A package can also contain image,
@@ -265,11 +294,50 @@ video or audio model components for another runtime. Each runtime supplies its
 own compatibility and memory estimates from stable machine budgets and workload
 settings. Loading another model leaves the Hub's fit results unchanged.
 
-The first stages establish the shared inventory, a Hugging Face adapter,
-managed downloads, runtime fit estimates and the desktop Hub. Existing
-specialist downloads remain available from Settings. Implementation starts
-with the [package inventory](../specs/model-hub-1.ai). See the [stage index](../agents.md#architecture)
-for the remaining stages.
+The llama.cpp fit adapter reads installed tensor descriptors and uses the
+pinned loader's context, slot, and cache defaults. Provider defaults and
+per-model settings apply, with explicit fit workload settings taking priority.
+For Llama and supported Qwen configurations the adapter budgets weights, KV
+cache, scratch space, loading overhead and required projectors. For remote
+GGUF packages it uses revision-pinned manifests, bounded model cards, and
+byte ranges for passive tensor and shard inspection. The adapter reports a
+manifest subtotal when tensor geometry is unavailable and can reject a
+package whose conservative lower bound exceeds all available pools. It
+derives projector names from the pinned runtime registry. Likely compatibility
+uses passive evidence, while verified compatibility requires actual validation
+for the relevant runtime build and purpose.
+
+The fit budget reserves 2 GiB of system RAM and 512 MiB of GPU memory. On a
+shared-memory device the GPU demand and the host portion must also fit within
+the system RAM budget together. Full GPU placement includes a host portion
+for input weights and buffers. Mixed placement can offload trailing layers
+or keep eligible expert tensors on the CPU, and counts those tensors in the
+host budget.
+
+The desktop Settings navigator lists Models Hub after Models. The Hub has
+Discover, Installed and Downloads. Its view model subscribes to inventory and job invalidations
+before reading snapshots. Leaving the Hub cancels its repository and fit
+requests. The profile keeps download jobs running. Discover shows a preliminary
+RAM estimate from the reported total parameter count or known variant size.
+Opening details loads the manifest. Explicit size filters also check manifests
+in bounded batches. Verify fit reads bounded GGUF ranges for the selected
+variant and assesses device placement under the configured workload. The
+default view includes unverified candidates and Show unsuitable reveals
+excluded candidates within the selected scope. The download confirmation
+requires acknowledgement for tight or unknown estimates. Before enqueue the
+backend resolves the displayed revision and variant again and checks runtime
+evidence and transfer admission. Installed packages and downloads remain
+available without a discovery integration. Native imports stay in Models and
+specialist downloads stay in Settings.
+
+The embedded load worker checks the actual registered files and current
+memory independently before substantial allocation. Existing residency
+eviction and reclaimable system memory inform the live check, and the worker
+serializes model loads so concurrent loading does not consume the same
+snapshot. Memory can still change after preflight. Other inference activity
+and backend allocations can change peak use, and an in-process backend
+failure can terminate the desktop app. A separate inference worker process
+with an enforced memory limit would provide stronger containment.
 
 ## 5. Private speech and media
 
@@ -289,7 +357,7 @@ The download workflow checks the pinned model size and SHA-256 before installati
 
 Chat dictation uses a reusable Qt Multimedia microphone recorder and bounded in-memory PCM. Settings → Voice controls whether dictation is available, the input device, Whisper model, enabled languages, default language and recognition hints. The recording dialog shows elapsed recording time and input level, supports pause and cancel, and inserts completed text into the editable draft. The local transcription interface returns the detected language and timestamped segments for future reuse in the Transcript screen and file ingestion.
 
-The planned Transcript workspace reuses the Dictation route. Capture writes to session storage independently of inference. Local Whisper processes bounded ranges on demand. Optional cleanup produces a separate editable document. See the relevant stage in `specs/transcript-N.ai`.
+The planned Transcript workspace reuses the Dictation route. Capture writes to session storage independently of inference. Local Whisper processes the complete retained recording on demand. Optional cleanup produces a separate editable document. See the relevant stage in `specs/transcript-N.ai`.
 
 The Translate workspace reuses the recording dialog and submits one generation to the private model selected in Settings → Translate. Each request contains the translation instruction and the current source text or media. It has no chat history, assistant settings, tools or provider continuation. The profile stores the model and language preferences. Source text, translations and clipboard images remain in memory. Dropped files and clipboard images both use the existing attachment authorization and transport checks. Clipboard images use a bounded in-memory PNG reference.
 
@@ -297,13 +365,17 @@ The Translate workspace reuses the recording dialog and submits one generation t
 
 Transcript uses the existing Dictation route for long recordings and offline transcription. The profile shares a microphone lease between the workspace and short dictation. The Qt stream issues bounded reads and hands Transcript buffers to a serialized worker. The worker normalizes to 16 kHz mono PCM16, gates speech, and commits retained audio before notifying the optional live sink. An interruption stops capture until the user restarts it. Listening works without Whisper recognition weights. Skip silence uses incremental Silero when `ggml-silero-v5.1.2.bin` is installed in the profile’s Whisper directory. It uses a low-level gate when the Silero weights are unavailable. Users can disable gating.
 
-The default Private setting keeps audio, indexes and all derived text in RAM. The budget is 256 MiB of retained private PCM per open profile. Private Temporary Disk uses an explicitly disclosed, profile-owned temporary directory for PCM and retains its metadata and text in RAM. An exclusive Transcript lock serializes access and startup cleanup. Saved sessions use profile SQLite for the session index, boundary offsets, transcription and formatting checkpoints. PCM lives in app-owned five-minute segments. The writer flushes audio before the database advances its offsets. Startup recovers complete samples written beyond the committed offset. Pause and silence markers use the retained timeline. As with other in-memory data, the application cannot control operating-system swap or crash dumps.
+The default Private setting keeps audio, indexes and all derived text in RAM. The budget is 256 MiB of retained private PCM per open profile. Private Temporary Disk uses an explicitly disclosed, profile-owned temporary directory for PCM and retains its metadata and text in RAM. An exclusive Transcript lock serializes access and startup cleanup. Saved sessions use profile SQLite for the session index, boundary offsets, completed recognition and formatting checkpoints. PCM lives in app-owned five-minute segments. The writer flushes audio before the database advances its offsets. Startup recovers complete samples written beyond the committed offset. Pause and silence markers use the retained timeline. As with other in-memory data, the application cannot control operating-system swap or crash dumps.
 
 Import audio opens a native local file picker and uses Qt Multimedia’s audio decoder without an extension filter. The decoder owns its event loop and the storage worker normalizes one returned buffer at a time. Imports retain silent PCM and forward gaps in source timestamps. They can create a session or append under an existing session’s storage policy. The app adds an import boundary on success and keeps only its own normalized copy. A saved import records its starting offset and revision in SQLite before writing. Cancellation and restart recovery use that journal to trim the incomplete append before any ordinary recording recovery. Imports to Private remain in RAM unless the user selects temporary disk or saved storage.
 
 The pinned Whisper stream example offers overlapping fixed steps and a VAD-triggered mode. Transcript uses the existing capture gate’s utterance boundaries to avoid decoding speech repeatedly on fixed steps. Continuous speech uses 12-second ranges with a one-second overlap on each available side. Timestamp midpoints assign overlapping segments to one range so repeated phrases can appear at distinct times. The independent worker loads local weights once, processes retained audio from a bounded queue and marks gaps when it falls behind. Pause keeps the preview available. Offline transcription collapses it once an authoritative result is available.
 
-Transcribe releases the input and snapshots the retained range. The shared Whisper worker loads the model once, reads bounded buffers across storage segments, and checkpoints each completed range with the settings and source revision. Cuts prefer recorded pauses. Forced cuts overlap and assign each recognized segment to a range by its global midpoint. Appending can resume a compatible checkpoint. A full rerun replaces the recognized source while keeping the edited document.
+Transcribe releases the input and snapshots the retained recording. The local worker reads successive PCM blocks into one contiguous Float32 buffer, loads the selected model with a fresh inference state, and submits all retained samples in one call following the pinned Whisper CLI’s single-processor path. Whisper owns long-form windowing, seek positions, decoder context and timestamps. The worker validates the recording against Whisper’s input and buffer limits. Long recordings require enough memory for the full input, model and Whisper’s working buffers.
+
+Successful recognition atomically replaces the stored language and timestamped segments for the source revision. Cancellation and failure preserve the recording, earlier recognition and edited text. The recognition key invalidates results from older implementations for audio coverage. Appending audio or rerunning starts recognition at sample zero. Legacy text remains readable until a successful replacement.
+
+Settings → Voice offers temporary offline recognition controls for vocabulary, sampling, initial prompt, decoder context, token timestamps, backend, flash attention and internal logging. Reset restores the pinned CLI inference defaults with the user’s selected model, language, vocabulary and Voice backend preference. Internal logging defaults to off because it may contain private speech and vocabulary.
 
 Settings → Voice selects the Transcript cleanup model independently of Translate. Format is enabled for available text-generation models from the embedded provider or configured private servers. Voice offers explicit, resumable downloads for S1-mini by Superwhisper Q4_K_M and OpenWhispr Text Edit 2B Q4_K_M. The downloader validates the pinned byte size and SHA-256 before installation. The existing GGUF registration path inspects and registers the managed file in the profile's embedded catalog. The presets use their transcript input formats and disable thinking in the embedded template. General models receive a complete-segment block and a read-only preceding excerpt. Formatting uses the inference service without tools or conversation history. The service validates normalized words and keeps the original block on suspicious output, truncation or policy rejection. Per-block checkpoints follow the session’s storage policy.
 

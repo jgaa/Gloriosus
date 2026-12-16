@@ -1,4 +1,5 @@
 #include "themes.h"
+#include "statusmessages.h"
 #include "../theme_data.h"
 
 #include <QCoreApplication>
@@ -165,4 +166,21 @@ void Themes::refresh()
         QGuiApplication::setPalette(makePalette(dark ? theme.dark : theme.light));
     }
     emit changed();
+}
+
+QColor Themes::avatarText() const
+{
+    return QColor(gloriosus::ui::avatar_text);
+}
+
+QColor Themes::avatarColor(unsigned index, const QColor &surface) const
+{
+    const auto &colors = surface.lightnessF() < 0.5 ? gloriosus::ui::avatar_dark : gloriosus::ui::avatar_light;
+    return QColor(colors[index % colors.size()]);
+}
+
+QColor Themes::statusColor(int tone, const QColor &surface) const
+{
+    using Messages = gloriosus::StatusMessages;
+    return Messages::instance().colorFor(static_cast<Messages::Type>(tone), surface);
 }

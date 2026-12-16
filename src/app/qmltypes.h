@@ -5,8 +5,10 @@
 #include "chatmodel.h"
 #include "logmodel.h"
 #include "modelcatalog.h"
+#include "modelhubmodel.h"
 #include "mcpmodel.h"
 #include "themes.h"
+#include "statusmessages.h"
 #include "proxymodel.h"
 #include "searchmodel.h"
 #include "voicemodel.h"
@@ -68,6 +70,13 @@ struct ModelCatalogQml {
     QML_UNCREATABLE("The application owns the model catalog")
 };
 
+struct ModelHubModelQml {
+    Q_GADGET
+    QML_FOREIGN(ModelHubModel)
+    QML_NAMED_ELEMENT(ModelHubModel)
+    QML_UNCREATABLE("The application owns the Model Hub")
+};
+
 struct ProxyModelQml {
     Q_GADGET
     QML_FOREIGN(ProxyModel)
@@ -87,6 +96,13 @@ struct VoiceModelQml {
     QML_FOREIGN(VoiceModel)
     QML_NAMED_ELEMENT(VoiceModel)
     QML_UNCREATABLE("The application owns the voice model")
+};
+
+struct StatusMessagesQml {
+    Q_GADGET
+    QML_FOREIGN(StatusMessages)
+    QML_NAMED_ELEMENT(StatusMessages)
+    QML_UNCREATABLE("The application owns the status messages")
 };
 
 struct ThemesQml {

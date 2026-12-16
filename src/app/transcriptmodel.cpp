@@ -8,6 +8,7 @@
 #include <QAudioDecoder>
 #include <QAudioSink>
 #include <QClipboard>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -46,6 +47,17 @@ QString settingsKey(WhisperModel model, const TranscriptionOptions &options)
 {
     return QString::fromUtf8(QJsonDocument(QJsonArray{int(model), options.language,
         QJsonArray::fromStringList(options.known_words_and_phrases)}).toJson(QJsonDocument::Compact));
+}
+
+QString offlineSettingsKey(WhisperModel model, const TranscriptionOptions &options,
+    const OfflineWhisperOptions &offline)
+{
+    const auto weights = QString::fromLatin1(whisperWeights(model).sha256.toHex());
+    const auto input = QJsonDocument(QJsonArray{settingsKey(model, options), weights, options.use_gpu,
+        offline.vocabulary_hints, offline.beam_search, offline.carry_initial_prompt, offline.decoder_context,
+        offline.token_timestamps, offline.flash_attention}).toJson(QJsonDocument::Compact);
+    return QString::fromLatin1(offline_recognition_key_prefix)
+        + QString::fromLatin1(QCryptographicHash::hash(input, QCryptographicHash::Sha256).toHex());
 }
 
 QList<QAudioFormat> playbackFormats(const QAudioDevice &device)
@@ -583,7 +595,8 @@ QCoro::Task<void> TranscriptModel::startCapture(QAudioDevice device, bool gate, 
     if (!paused_) {
         const auto model = WhisperModel(voice_.selectedModel());
         const auto options = voice_.transcriptionOptions(std::move(language));
-        const auto key = settingsKey(model, options) + (options.verify_model_on_use ? u'1' : u'0');
+        const auto key = settingsKey(model, options)
+            + (options.verify_model_on_use ? u'1' : u'0') + (options.use_gpu ? u'1' : u'0');
         const bool available = preview && voice_.enabled() && voice_.modelInstalled();
         if (!available || !preview_ || !preview_->running() || preview_key_ != key) {
             retirePreview(true);
@@ -793,58 +806,29 @@ QCoro::Task<void> TranscriptModel::recognize(QString language, bool rerun)
     }
     const auto model = WhisperModel(voice_.selectedModel());
     auto options = voice_.transcriptionOptions(std::move(language));
-    const auto key = settingsKey(model, options);
-    if (!rerun && !current_.settings.isEmpty() && current_.settings != key) {
-        error_ = tr("Voice model, language, or recognition hints changed. Choose Full rerun to use the new settings.");
-        setBusy(false);
-        co_return;
-    }
-    if (!rerun && current_.completed == committed_) {
+    const auto offline = voice_.offlineWhisperOptions();
+    options.use_gpu = voice_.offlineGpuEnabled();
+    if (!offline.vocabulary_hints || !offline.decoder_context)
+        options.known_words_and_phrases.clear();
+    const auto key = offlineSettingsKey(model, options, offline);
+    if (!rerun && current_.settings == key && current_.completed == committed_) {
         setBusy(false, tr("All retained audio has been transcribed."));
         co_return;
     }
-    const auto previously_completed = current_.completed;
-    const auto previous_raw = current_.raw;
     retirePreview(false);
     stop_ = std::stop_source{};
     cancellable_ = true;
+    recognizing_ = true;
     setBusy(true, options.verify_model_on_use ? tr("Verifying Whisper model…") : tr("Loading Whisper model…"));
     const auto token = stop_.get_token();
     const auto id = selected();
     const auto end = committed_;
-    LongTranscription recording;
-    recording.completed = rerun ? 0 : current_.completed;
-    recording.total = end;
-    recording.next = [this, id, end](qint64 begin) {
-        const auto before = store_.boundaries(id, begin, begin);
-        std::optional<qint64> pause;
-        if (end - begin > 240 * second) {
-            const auto candidates = store_.boundaries(id, begin + 120 * second, begin + 240 * second);
-            auto best = 61 * second;
-            for (const auto &point : candidates) {
-                const auto distance = std::abs(point.offset - begin - 180 * second);
-                if (distance < best) {
-                    best = distance;
-                    pause = point.offset;
-                }
-            }
-        }
-        return transcriptionRange(begin, end, pause, begin == 0 || !before.isEmpty());
-    };
-    recording.read = [this, id](qint64 first, qint64 last) {
-        const auto pcm = store_.read(id, first, last);
-        std::vector<float> result(last - first);
-        for (size_t i = 0; i < result.size(); ++i)
-            result[i] = qFromLittleEndian<qint16>(pcm.constData() + 2 * i) / 32768.0f;
-        return result;
-    };
-    recording.checkpoint = [this, id, key, revision = current_.revision, rerun](qint64 completed,
-        TranscriptContent content) mutable {
-        store_.checkpoint(id, completed, revision, key, content, rerun);
-        rerun = false;
-    };
+    const auto revision = current_.revision;
+    bool saved = false;
     try {
-        error_ = co_await voice_.localTranscriber().transcribeLong(model, std::move(recording), std::move(options), token,
+        auto result = co_await voice_.localTranscriber().transcribeOffline(model, end,
+            [this, id](qint64 begin, qint64 last) { return store_.read(id, begin, last); },
+            std::move(options), offline, token,
             [this, token](TranscriptionProgress update) {
                 QMetaObject::invokeMethod(this, [this, token, update] {
                     if (token.stop_requested() || stop_.get_token() != token || !busy_)
@@ -859,24 +843,32 @@ QCoro::Task<void> TranscriptModel::recognize(QString language, bool rerun)
                     emit changed();
                 }, Qt::QueuedConnection);
             });
+        error_ = std::move(result.error);
+        if (!token.stop_requested() && error_.isEmpty()) {
+            auto job = QtConcurrent::run(&worker_, [this, id, key, revision, end, token,
+                content = std::move(result.transcript)]() mutable {
+                return store_.saveRecognition(id, end, revision, key, std::move(content), token);
+            });
+            saved = co_await qCoro(job).takeResult();
+        }
     } catch (const std::exception &error) {
         LFLOG_WARN << "Offline transcription failed: " << error.what();
-        error_ = tr("Offline transcription failed. Completed ranges are available for retry.");
+        error_ = tr("Could not complete offline transcription.");
     }
-    auto job = QtConcurrent::run(&worker_, [this, id] { return snapshot(id); });
-    try {
-        apply(co_await qCoro(job).takeResult());
-        if (current_.completed > previously_completed || current_.raw != previous_raw ||
-            (!token.stop_requested() && error_.isEmpty() && current_.completed == committed_)) {
+    if (saved) {
+        auto job = QtConcurrent::run(&worker_, [this, id] { return snapshot(id); });
+        try {
+            apply(co_await qCoro(job).takeResult());
             preview_visible_ = !preview_state_.text.isEmpty();
             if (preview_visible_ && !std::exchange(preview_collapsed_, true))
                 emit previewCollapsedChanged();
+        } catch (const std::exception &) {
+            error_ = tr("The transcript was saved but could not be reloaded.");
         }
-    } catch (const std::exception &) {
-        error_ = tr("Could not reload the transcript checkpoint.");
     }
-    LFLOG_DEBUG << "Transcript recognition finished, cancelled " << token.stop_requested();
-    setBusy(false, token.stop_requested() ? tr("Cancelled. Completed ranges were kept.") : QString{});
+    LFLOG_DEBUG << "Transcript recognition finished, saved=" << saved << ", cancelled=" << token.stop_requested();
+    recognizing_ = false;
+    setBusy(false, !saved && token.stop_requested() ? tr("Transcription cancelled.") : QString{});
 }
 
 void TranscriptModel::cancelWork()

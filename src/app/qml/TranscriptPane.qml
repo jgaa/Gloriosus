@@ -367,7 +367,7 @@ Pane {
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
                 visible: pane.transcript?.untranscribed ?? false
-                text: qsTr("Some audio has not been transcribed. Archiving permanently removes it from this session.")
+                text: qsTr("Some audio has no current transcription. Archiving permanently removes it from this session.")
             }
             CheckBox {
                 id: finalOnly
@@ -759,6 +759,13 @@ Pane {
                         text: pane.transcript?.previewText ?? ""
                         Accessible.name: qsTr("Provisional transcript")
                     }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: (pane.transcript?.untranscribed ?? false) && (pane.transcript?.raw.length ?? 0) > 0
+                    wrapMode: Text.Wrap
+                    text: qsTr("The text shown is from an earlier transcription. Transcribe to process the full recording.")
                 }
 
                 ToolButton {

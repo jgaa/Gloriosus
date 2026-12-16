@@ -69,8 +69,13 @@ public:
     QVariantList sessions() const { return rows_; }
     QString selected() const { return current_.id; }
     QString title() const { return current_.title; }
-    QString raw() const { return current_.raw; }
-    QString finalText() const { return current_.has_edit ? current_.edited : current_.raw; }
+    QString raw() const { return recognizing_ ? QString{} : current_.raw; }
+    QString finalText() const
+    {
+        if (recognizing_)
+            return {};
+        return current_.has_edit ? current_.edited : current_.raw;
+    }
     QString language() const { return current_.language; }
     QString status() const { return status_; }
     QString error() const { return error_; }
@@ -87,7 +92,11 @@ public:
     bool playing() const { return bool(player_); }
     bool memoryOnly() const { return current_.policy == StoragePolicy::MemoryOnly; }
     bool privateSession() const { return current_.policy != StoragePolicy::Persistent; }
-    bool untranscribed() const { return current_.completed < committed_; }
+    bool untranscribed() const
+    {
+        return committed_ > 0 && (current_.completed < committed_ ||
+            !current_.settings.startsWith(QLatin1StringView(offline_recognition_key_prefix)));
+    }
     double retainedSeconds() const { return double(committed_ + pending_) / transcription_sample_rate; }
     double elapsedSeconds() const { return double(elapsed_) / transcription_sample_rate; }
     double playbackSeconds() const;
@@ -170,6 +179,7 @@ private:
     bool requesting_ = false;
     bool cancellable_ = false;
     bool busy_ = false;
+    bool recognizing_ = false;
     bool closing_ = false;
     std::stop_source stop_;
     quint64 generation_ = 0;

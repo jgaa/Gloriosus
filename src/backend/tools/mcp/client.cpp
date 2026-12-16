@@ -225,6 +225,8 @@ QCoro::Task<QJsonObject> http(const Connection &connection, QString method, QJso
 }
 
 #ifdef Q_OS_LINUX
+constexpr auto process_limiter = "/usr/bin/prlimit";
+
 QStringList sandbox_arguments(const McpServer &server)
 {
     QStringList args{"--unshare-user", "--unshare-all", "--disable-userns", "--die-with-parent", "--new-session",
@@ -237,7 +239,9 @@ QStringList sandbox_arguments(const McpServer &server)
     // shebang programs while leaving all surrounding user files outside the namespace.
     if (!server.executable.startsWith("/usr/") && !server.executable.startsWith("/bin/"))
         args << "--ro-bind" << server.executable << server.executable;
-    args << "--" << server.executable;
+    // Apply the per-UID process limit after Bubblewrap creates its namespaces.
+    // Otherwise an active desktop session can block Bubblewrap's own clone.
+    args << "--" << process_limiter << "--nproc=512:512" << "--" << server.executable;
     args.append(server.arguments);
     return args;
 }
@@ -248,6 +252,8 @@ public:
     {
         if (!QFileInfo{"/usr/bin/bwrap"}.isExecutable())
             throw std::runtime_error{"Isolated MCP stdio requires Bubblewrap."};
+        if (!QFileInfo{process_limiter}.isExecutable())
+            throw std::runtime_error{"Isolated MCP stdio requires prlimit to enforce its process limit."};
         const auto ambient = QProcessEnvironment::systemEnvironment();
         QProcessEnvironment environment;
         environment.insert("PATH", "/usr/bin:/bin");
@@ -267,10 +273,9 @@ public:
         process_.setChildProcessModifier([this] {
             const rlimit address_space{rlim_t{4} * 1024 * 1024 * 1024, rlim_t{4} * 1024 * 1024 * 1024};
             const rlimit files{8 * 1024 * 1024, 8 * 1024 * 1024};
-            const rlimit processes{512, 512};
             const rlimit cpu{10, 10};
             if (setrlimit(RLIMIT_AS, &address_space) || setrlimit(RLIMIT_FSIZE, &files) ||
-                setrlimit(RLIMIT_NPROC, &processes) || setrlimit(RLIMIT_CPU, &cpu))
+                setrlimit(RLIMIT_CPU, &cpu))
                 process_.failChildProcessModifier("MCP process resource limits", errno);
         });
         timer_.setSingleShot(true);

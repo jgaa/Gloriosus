@@ -7,6 +7,20 @@
 // Theme definitions from DarkSpeak.
 // Compiled presentation data only. IDs are stable settings values, not paths.
 namespace gloriosus::ui {
+struct StatusColors {
+    std::uint32_t error, success, progress, yellow, orange;
+};
+
+inline constexpr StatusColors status_light{0xad1828, 0x11632d, 0x1254a3, 0x735d00, 0x964000};
+inline constexpr StatusColors status_dark{0xff878e, 0x78df9c, 0x85bfff, 0xffdf60, 0xffaa64};
+
+// Publisher tiles use a stable hue across palette changes.
+inline constexpr unsigned avatar_text = 0xffffff;
+inline constexpr std::array<unsigned, 8> avatar_light{
+    0x713cb3, 0x007477, 0xb24515, 0x385aa7, 0xa23066, 0x376f39, 0x944827, 0x5358aa};
+inline constexpr std::array<unsigned, 8> avatar_dark{
+    0x63359a, 0x00676b, 0x983e16, 0x324d91, 0x892955, 0x326034, 0x7d4026, 0x484b97};
+
 struct ThemeColors {
     std::uint32_t window, sidebar, surface, raised, border;
     std::uint32_t text, secondary, accent, selected_text, incoming, outgoing;

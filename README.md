@@ -95,6 +95,6 @@ Relative log paths resolve under the selected profile’s `data/logs/` directory
 Open **Tools → Add MCP server**. Save the connection, enable the server, choose **Refresh tools**, and enable the tools you want to expose. Only tool-capable private chat models can see the enabled tools. Calls still go through the approval gateway.
 
 - **Network** requires a stateless MCP 2026-07-28 Streamable HTTP endpoint. Authentication supports X-API-Key, Bearer API key, or Basic on HTTPS. Unauthenticated HTTP is available for literal loopback addresses.
-- **Stdio** uses an absolute executable and arguments entered as a JSON string array. On Linux, Bubblewrap must be available to isolate the process. The sandbox exposes the selected executable and system runtime without network or home-directory access. Pass needed credentials through explicitly allowlisted environment variables. If the enclosing sandbox prevents Bubblewrap from establishing isolation, stdio is unavailable.
+- **Stdio** uses an absolute executable and arguments entered as a JSON string array. On Linux, it requires Bubblewrap for isolation and `prlimit` from util-linux to limit process creation. The sandbox exposes the selected executable and system runtime without network or home-directory access. Pass needed credentials through explicitly allowlisted environment variables. If the enclosing sandbox prevents Bubblewrap from establishing isolation, stdio is unavailable.
 
 See the [web search setup guide](doc/WebSearch.md) for providers, proxy overrides and SearXNG configuration.

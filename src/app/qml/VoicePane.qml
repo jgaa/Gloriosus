@@ -84,11 +84,82 @@ Item {
         }
 
         CheckBox {
+            objectName: "voiceEnableGpu"
+            text: qsTr("Enable GPU")
+            enabled: pane.voice.enabled
+            checked: pane.voice.gpuEnabled
+            onToggled: pane.voice.gpuEnabled = checked
+        }
+
+        CheckBox {
             objectName: "voiceVerifyModelOnUse"
             text: qsTr("Verify Whisper model before each transcription")
             enabled: pane.voice.enabled
             checked: pane.voice.verifyModelOnUse
             onToggled: pane.voice.verifyModelOnUse = checked
+        }
+
+        GroupBox {
+            Layout.fillWidth: true
+            title: qsTr("Offline transcription experiments")
+            enabled: pane.voice.enabled
+
+            ColumnLayout {
+                anchors.fill: parent
+
+                ComboBox {
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Offline sampling strategy")
+                    model: [qsTr("Greedy sampling"), qsTr("Beam search")]
+                    currentIndex: pane.voice.offlineWhisper.beamSearch ? 1 : 0
+                    onActivated: pane.voice.setOfflineWhisper("beamSearch", currentIndex === 1)
+                }
+
+                ComboBox {
+                    Layout.fillWidth: true
+                    Accessible.name: qsTr("Offline inference backend")
+                    model: [qsTr("Use Voice GPU setting"), qsTr("CPU inference"), qsTr("GPU inference")]
+                    currentIndex: pane.voice.offlineWhisper.backend
+                    onActivated: pane.voice.setOfflineWhisper("backend", currentIndex)
+                }
+
+                Repeater {
+                    model: [
+                        { key: "vocabularyHints", label: qsTr("Use configured vocabulary hints") },
+                        { key: "carryInitialPrompt", label: qsTr("Carry initial prompt") },
+                        { key: "decoderContext", label: qsTr("Use decoder context across audio windows") },
+                        { key: "tokenTimestamps", label: qsTr("Compute token timestamps") },
+                        { key: "flashAttention", label: qsTr("Use flash attention") },
+                        { key: "diagnosticLogging", label: qsTr("Log internal Whisper diagnostics") }
+                    ]
+
+                    delegate: CheckBox {
+                        required property var modelData
+                        Layout.fillWidth: true
+                        text: modelData.label
+                        checked: pane.voice.offlineWhisper[modelData.key]
+                        onToggled: pane.voice.setOfflineWhisper(modelData.key, checked)
+                    }
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    visible: !pane.voice.offlineWhisper.decoderContext
+                    wrapMode: Text.Wrap
+                    text: qsTr("Whisper needs decoder context to apply vocabulary hints.")
+                }
+
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: qsTr("Internal diagnostics can expose private speech and vocabulary in application logs.")
+                }
+
+                Button {
+                    text: qsTr("Reset offline transcription settings")
+                    onClicked: pane.voice.resetOfflineWhisper()
+                }
+            }
         }
 
         ColumnLayout {

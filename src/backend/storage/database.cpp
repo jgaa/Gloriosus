@@ -399,6 +399,85 @@ constexpr std::array migrations{
             CHECK(created = 0 OR (samples = 0 AND elapsed = 0 AND revision = 0))
         ) STRICT;
     )sql",
+
+    R"sql(
+        CREATE TABLE installed_package (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            format TEXT NOT NULL CHECK(length(format) > 0),
+            architecture TEXT NOT NULL DEFAULT '',
+            quantization TEXT NOT NULL DEFAULT '',
+            origin INTEGER NOT NULL CHECK(origin BETWEEN 0 AND 2),
+            source_repository TEXT,
+            source_entry TEXT,
+            source_revision TEXT,
+            source_variant TEXT,
+            components TEXT NOT NULL CHECK(length(components) > 2),
+            directory TEXT REFERENCES local_model_directory(path),
+            fingerprint TEXT NOT NULL DEFAULT '',
+            file_identity TEXT NOT NULL DEFAULT '',
+            reference_revision INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+
+        ALTER TABLE local_model ADD COLUMN package_id TEXT;
+        UPDATE local_model SET package_id = lower(hex(randomblob(4)) || '-' || hex(randomblob(2))
+            || '-4' || substr(hex(randomblob(2)), 2) || '-8' || substr(hex(randomblob(2)), 2)
+            || '-' || hex(randomblob(6)));
+
+        INSERT INTO installed_package(id, name, format, architecture, origin, components, directory,
+            fingerprint, file_identity)
+        SELECT l.package_id, COALESCE(json_extract(d.descriptor, '$.data.name'), ''), 'gguf',
+            COALESCE(json_extract(d.descriptor, '$.data.metadata.architecture'), ''), l.origin,
+            CASE WHEN l.projector IS NULL THEN components ELSE
+                json_insert(components, '$[#]', json_object('role', 'projector', 'path', l.projector)) END,
+            l.directory, l.fingerprint, l.file_identity
+        FROM (
+            SELECT l.*, (SELECT json_group_array(json_object('role', 'weights', 'path', value))
+                FROM (SELECT value FROM json_each(l.files) ORDER BY key)) AS components
+            FROM local_model l
+        ) l LEFT JOIN model_discovery d USING (provider_id, model_id);
+
+        CREATE TABLE local_model_new (
+            provider_id TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            package_id TEXT NOT NULL UNIQUE REFERENCES installed_package(id) ON DELETE CASCADE,
+            runtime_ready INTEGER NOT NULL DEFAULT 0 CHECK(runtime_ready IN (0,1)),
+            residency_group TEXT NOT NULL REFERENCES local_residency_group(id),
+            options TEXT NOT NULL DEFAULT '{"version":1,"data":{}}',
+            PRIMARY KEY(provider_id, model_id),
+            FOREIGN KEY(provider_id, model_id) REFERENCES model_config(provider_id, model_id) ON DELETE CASCADE
+        ) STRICT;
+        INSERT INTO local_model_new SELECT provider_id, model_id, package_id, available, residency_group, options
+            FROM local_model;
+        DROP TABLE local_model;
+        ALTER TABLE local_model_new RENAME TO local_model;
+
+        CREATE INDEX installed_package_fingerprint ON installed_package(fingerprint);
+        CREATE INDEX installed_package_file_identity ON installed_package(file_identity);
+    )sql",
+    R"sql( -- 22: model acquisition jobs and their durable control state.
+        CREATE TABLE IF NOT EXISTS model_download_job (
+            id TEXT PRIMARY KEY NOT NULL,
+            repository TEXT NOT NULL,
+            entry TEXT NOT NULL,
+            revision TEXT NOT NULL,
+            variant TEXT NOT NULL,
+            state INTEGER NOT NULL CHECK(state BETWEEN 0 AND 7),
+            sequence INTEGER NOT NULL DEFAULT 0,
+            installed TEXT,
+            error TEXT NOT NULL DEFAULT '',
+            checksums_missing INTEGER NOT NULL DEFAULT 0 CHECK(checksums_missing IN (0, 1)),
+            runtime_provider TEXT,
+            runtime_model TEXT,
+            binding_error TEXT NOT NULL DEFAULT '',
+            commit_started INTEGER NOT NULL DEFAULT 0 CHECK(commit_started IN (0, 1)),
+            existing_only INTEGER NOT NULL DEFAULT 0 CHECK(existing_only IN (0, 1)),
+            bytes_received INTEGER NOT NULL DEFAULT 0,
+            bytes_total INTEGER
+        ) STRICT;
+        CREATE UNIQUE INDEX IF NOT EXISTS model_download_pending
+            ON model_download_job(repository, entry, revision, variant) WHERE state NOT IN (5, 7);
+    )sql",
 };
 constexpr int current_version = migrations.size();
 

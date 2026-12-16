@@ -32,3 +32,5 @@ Acceptance: Upgrade a profile with active or missing references, split GGUF,
 a projector and an existing cleanup selection. Verify stable IDs, relocation,
 availability and external-file preservation. Verify the store can describe a
 multi-component non-GGUF package with embedded llama omitted from the build.
+
+Do not compile anything or run tests.

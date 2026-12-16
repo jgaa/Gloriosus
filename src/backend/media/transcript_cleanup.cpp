@@ -112,18 +112,6 @@ QCoro::Task<TranscriptCleanupCatalog> TranscriptCleanup::catalog()
     co_return result;
 }
 
-QCoro::Task<ModelId> TranscriptCleanup::registerDownload(QString file, std::stop_token stop)
-{
-    const auto providers = co_await models_.providers();
-    const auto provider = std::ranges::find_if(providers, embeddedProvider);
-    if (provider == providers.end())
-        throw std::runtime_error("The embedded provider is unavailable.");
-    LocalModelConfig config;
-    config.files = {std::move(file)};
-    config.origin = LocalModelConfig::Origin::ManagedDownload;
-    co_return co_await models_.registerLocalModel(provider->id, std::move(config), {}, stop);
-}
-
 QCoro::Task<TranscriptCleanupResult> TranscriptCleanup::format(ModelId model_id, TranscriptCleanupPrompt prompt,
     QStringList blocks, QList<std::pair<QString, bool>> completed, bool remove_fillers, std::stop_token stop,
     StoragePolicy policy, Checkpoint checkpoint, std::function<void(int)> progress)

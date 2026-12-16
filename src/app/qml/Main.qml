@@ -18,6 +18,8 @@ ApplicationWindow {
     required property ApprovalModel approvalModel
     required property LogModel logModel
     required property ModelCatalog modelCatalog
+    property ModelHubModel modelHubModel
+    property StatusMessages statusMessages
     required property McpModel mcpModel
     required property ProxyModel proxyModel
     required property SearchModel searchModel
@@ -255,7 +257,33 @@ ApplicationWindow {
                 Accessible.name: qsTr("Return to Transcript recording controls")
                 onClicked: window.navigate("dictation", null)
             }
-            Item { Layout.fillWidth: true }
+            Label {
+                id: statusMessage
+                objectName: "statusMessage"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                leftPadding: 6 * window.uiScale
+                rightPadding: 6 * window.uiScale
+                text: window.statusMessages?.text ?? ""
+                textFormat: Text.PlainText
+                maximumLineCount: 1
+                elide: Text.ElideRight
+                color: window.statusMessages
+                    ? window.statusMessages.colorFor(window.statusMessages.type, palette.window)
+                    : palette.windowText
+                background: Rectangle {
+                    visible: !!statusMessage.text
+                    color: statusMessage.palette.window
+                    radius: Themes.cornerRadius * window.uiScale
+                }
+                Accessible.name: text
+                HoverHandler { id: statusHover }
+                RoundedToolTip {
+                    uiScale: window.uiScale
+                    visible: statusMessage.truncated && statusHover.hovered
+                    text: statusMessage.text
+                }
+            }
             ToolButton {
                 action: zoomOut
                 text: "−"
@@ -515,6 +543,7 @@ ApplicationWindow {
                 id: settingsPane
                 proxyModel: window.proxyModel
                 searchModel: window.searchModel
+                modelHub: window.modelHubModel
                 translator: window.translateModel
                 voice: window.voiceModel
                 cleanupSettings: window.transcriptCleanupSettings

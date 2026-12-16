@@ -33,3 +33,5 @@ implementation, and src/audio/model_download.* plus its Voice settings callers.
 Acceptance: Using local fixtures, verify interrupted download + restart, ignored
 Range, changed metadata at resume, checksum failure, cancellation, concurrent
 requests, multi-file atomic visibility and current Voice settings flows.
+
+Do not compile anything or run tests.

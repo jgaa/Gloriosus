@@ -10,11 +10,15 @@ add_library(gloriosus-ui-models STATIC
     logmodel.cpp
     logmodel.h
     modelcatalog.cpp
+    modelhubmodel.cpp
+    modelhubmodel.h
     native_model_dialog.cpp
     native_model_dialog.h
     mcpmodel.cpp
     mcpmodel.h
     modelcatalog.h
+    statusmessages.cpp
+    statusmessages.h
     themes.cpp
     themes.h
 )

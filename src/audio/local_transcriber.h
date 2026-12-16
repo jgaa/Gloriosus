@@ -6,33 +6,24 @@
 
 #include <QThreadPool>
 
-#include <optional>
+#include <QByteArray>
 
 namespace gloriosus {
 
 void configureWhisperLogging();
-ModelArtifact whisperWeights(WhisperModel model);
 QList<std::pair<QString, QString>> whisperLanguages();
 
-struct TranscriptionRange {
-    qint64 begin = 0;
-    qint64 end = 0;
-    qint64 input_begin = 0;
-    qint64 input_end = 0;
+struct OfflineWhisperOptions {
+    bool vocabulary_hints = true;
+    bool beam_search = true;
+    bool carry_initial_prompt = false;
+    bool decoder_context = true;
+    bool token_timestamps = false;
+    bool flash_attention = true;
+    bool diagnostic_logging = false;
 };
 
-/// Absolute ranges and checkpoint callbacks for a stable, seekable recording.
-struct LongTranscription {
-    qint64 completed = 0;
-    qint64 total = 0;
-    std::function<TranscriptionRange(qint64)> next;
-    std::function<std::vector<float>(qint64, qint64)> read;
-    std::function<void(qint64, TranscriptContent)> checkpoint;
-};
-
-TranscriptionRange transcriptionRange(qint64 start, qint64 total, std::optional<qint64> pause,
-    bool start_at_pause);
-bool ownsTranscriptSegment(TranscriptionRange range, qint64 total, TimeRange &time);
+using ReadTranscriptPcm = std::function<QByteArray(qint64, qint64)>;
 
 class LocalTranscriber final : public ITranscriber {
 public:
@@ -41,8 +32,9 @@ public:
         TranscriptionOptions options, std::stop_token stop = {},
         TranscriptionProgressCallback progress = {}) override;
 
-    QCoro::Task<QString> transcribeLong(WhisperModel model, LongTranscription recording,
-        TranscriptionOptions options, std::stop_token stop, TranscriptionProgressCallback progress);
+    QCoro::Task<TranscriptionResult> transcribeOffline(WhisperModel model, qint64 sample_count,
+        ReadTranscriptPcm read, TranscriptionOptions options, OfflineWhisperOptions offline,
+        std::stop_token stop, TranscriptionProgressCallback progress);
 
 private:
     QString directory_;

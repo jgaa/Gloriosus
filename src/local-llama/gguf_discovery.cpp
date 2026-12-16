@@ -1,7 +1,10 @@
 #include "gguf_discovery.h"
 #include "llama_runtime.h"
+#include <gloriosus/logging.h>
 
 #include <gguf.h>
+#include <llama-arch.h>
+#include <common.h>
 
 #include <QCoroFuture>
 #include <QCryptographicHash>
@@ -16,7 +19,10 @@
 #include <QtConcurrentRun>
 #include <QtEndian>
 
+#include <cstring>
 #include <stdexcept>
+#include <limits>
+#include <regex>
 
 namespace gloriosus::local_llama {
 namespace {
@@ -46,6 +52,33 @@ void check_interrupted(const ExecutionContext &context)
 
 using Gguf = std::unique_ptr<gguf_context, decltype(&gguf_free)>;
 
+Gguf inspect_header(size_t (*reader)(void *, void *, uint64_t, size_t), void *source, quint64 limit,
+    quint64 file_size, const ExecutionContext &context, const bool *prefix_exhausted = nullptr)
+{
+    check_interrupted(context);
+    char header[24];
+    require(reader(source, header, 0, sizeof(header)) == sizeof(header) &&
+            QByteArrayView{header, 4} == "GGUF" &&
+            qFromLittleEndian<quint64>(header + 8) <= max_tensors &&
+            qFromLittleEndian<quint64>(header + 16) <= 4096,
+            "A GGUF file has an invalid or oversized header.");
+    Gguf result{gguf_init_from_callback(reader, source, 64 * 1024, limit,
+        {.no_alloc = true, .ctx = nullptr}), gguf_free};
+    check_interrupted(context);
+    if (!prefix_exhausted || !*prefix_exhausted)
+        require(result != nullptr, "A GGUF file has invalid or oversized metadata.");
+    if (!result)
+        return result;
+    const auto tensors = gguf_get_n_tensors(result.get());
+    const auto data_start = gguf_get_data_offset(result.get());
+    require(tensors > 0 && data_start <= file_size, "A GGUF file contains no tensor data.");
+    const auto last_offset = gguf_get_tensor_offset(result.get(), tensors - 1);
+    const auto last_size = gguf_get_tensor_size(result.get(), tensors - 1);
+    require(last_offset <= file_size - data_start && last_size <= file_size - data_start - last_offset,
+            "A GGUF file has truncated tensor data.");
+    return result;
+}
+
 Gguf inspect_file(const QString &path, const ExecutionContext &context)
 {
     check_interrupted(context);
@@ -54,14 +87,7 @@ Gguf inspect_file(const QString &path, const ExecutionContext &context)
             "A registered GGUF file is unavailable or unsupported.");
     QFile file{path};
     require(file.open(QIODevice::ReadOnly), "A registered GGUF file could not be opened.");
-    const auto header = file.read(24);
-    require(header.size() == 24 && header.startsWith("GGUF") &&
-            qFromLittleEndian<quint64>(header.constData() + 8) <= max_tensors &&
-            qFromLittleEndian<quint64>(header.constData() + 16) <= 4096,
-            "A registered GGUF file has an invalid or oversized header.");
-    require(file.size() >= header.size(), "A registered GGUF file changed while opening it.");
     const auto file_size = static_cast<quint64>(file.size());
-    const auto limit = std::min(file_size, max_header);
     struct Input {
         QFile &file;
         const ExecutionContext &context;
@@ -73,17 +99,7 @@ Gguf inspect_file(const QString &path, const ExecutionContext &context)
             return 0;
         return static_cast<size_t>(std::max<qint64>(0, source.file.read(static_cast<char *>(target), count)));
     };
-    Gguf result{gguf_init_from_callback(reader, &input, 64 * 1024, limit, {.no_alloc = true, .ctx = nullptr}), gguf_free};
-    check_interrupted(context);
-    require(result != nullptr, "A registered GGUF file has invalid or oversized metadata.");
-    const auto tensors = gguf_get_n_tensors(result.get());
-    const auto data_start = gguf_get_data_offset(result.get());
-    require(tensors > 0 && data_start <= file_size, "A registered GGUF file contains no tensor data.");
-    const auto last_offset = gguf_get_tensor_offset(result.get(), tensors - 1);
-    const auto last_size = gguf_get_tensor_size(result.get(), tensors - 1);
-    require(last_offset <= file_size - data_start && last_size <= file_size - data_start - last_offset,
-            "A registered GGUF file has truncated tensor data.");
-    return result;
+    return inspect_header(reader, &input, std::min(file_size, max_header), file_size, context);
 }
 
 QByteArrayView string_value(const gguf_context *metadata, const char *key)
@@ -182,18 +198,198 @@ QStringList ordered_files(QStringList files, quint64 declared_count)
     return files;
 }
 
-GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context)
+quint64 scalar(const gguf_context *metadata, const QByteArray &key, quint64 fallback = 0)
+{
+    const auto id = gguf_find_key(metadata, key.constData());
+    if (id < 0)
+        return fallback;
+    if (gguf_get_kv_type(metadata, id) == GGUF_TYPE_ARRAY)
+        return 0; // Per-layer geometry requires a separate estimator.
+    return unsigned_value(metadata, key.constData()).value_or(0);
+}
+
+bool read_qwen_recurrent_geometry(const gguf_context *metadata, const QByteArray &prefix, GgufMemoryInfo &model)
+{
+    const auto kernel = scalar(metadata, prefix + "ssm.conv_kernel");
+    const auto inner = scalar(metadata, prefix + "ssm.inner_size");
+    const auto state = scalar(metadata, prefix + "ssm.state_size");
+    const auto groups = scalar(metadata, prefix + "ssm.group_count");
+    const auto heads = scalar(metadata, prefix + "ssm.time_step_rank");
+    if (!kernel || kernel > 64 || !inner || inner > 65536 || !state || state > 1024 ||
+        !groups || groups > 1024 || !heads || heads > 1024 || state * heads != inner)
+        return false;
+    const auto extra = scalar(metadata, prefix + "nextn_predict_layers");
+    if (extra >= model.layers.size())
+        return false;
+    const auto cache_layers = model.layers.size() - extra;
+    for (size_t layer = cache_layers; layer < model.layers.size(); ++layer)
+        model.layers[layer].uses_cache = false;
+
+    // Match the loader's hybrid cache layout: explicit recurrent layer flags
+    // when present, otherwise the periodic dense-attention schedule.
+    const auto flags_key = prefix + "attention.recurrent_layers";
+    const auto flags = gguf_find_key(metadata, flags_key.constData());
+    if (flags >= 0) {
+        const auto type = gguf_get_kv_type(metadata, flags);
+        if (type == GGUF_TYPE_BOOL) {
+            for (auto &layer : model.layers)
+                layer.recurrent = gguf_get_val_bool(metadata, flags);
+        } else {
+            if (type != GGUF_TYPE_ARRAY || gguf_get_arr_type(metadata, flags) != GGUF_TYPE_BOOL ||
+                gguf_get_arr_n(metadata, flags) != model.layers.size())
+                return false;
+            const auto *values = static_cast<const quint8 *>(gguf_get_arr_data(metadata, flags));
+            for (size_t layer = 0; layer < model.layers.size(); ++layer)
+                model.layers[layer].recurrent = values[layer] != 0;
+        }
+    } else {
+        const auto interval = scalar(metadata, prefix + "full_attention_interval", 4);
+        if (!interval)
+            return false;
+        for (size_t layer = 0; layer < cache_layers; ++layer)
+            model.layers[layer].recurrent = (layer + 1) % interval != 0;
+    }
+
+    model.recurrent_channels = inner + 2 * groups * state;
+    model.recurrent_state = (kernel - 1) * model.recurrent_channels + state * inner;
+    model.recurrent_heads = heads;
+    return true;
+}
+
+void add_bytes(quint64 &total, quint64 bytes)
+{
+    require(bytes <= std::numeric_limits<quint64>::max() - total, "GGUF tensor sizes overflow.");
+    total += bytes;
+}
+
+GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const ExecutionContext &context,
+    GgufMemoryInfo *memory = nullptr, const std::vector<GgufPrefix> *prefixes = nullptr)
 {
     require(!model.files.empty() && model.files.size() <= max_shards, "Register a GGUF model file first.");
-    resolve_directory(model, context);
-    const auto first = inspect_file(model.files.front(), context);
+    if (!prefixes)
+        resolve_directory(model, context);
+    const auto read = [&](const QString &path) {
+        if (!prefixes)
+            return inspect_file(path, context);
+        const auto found = std::ranges::find(*prefixes, path, &GgufPrefix::path);
+        require(found != prefixes->end(), "A GGUF part is missing from the inspected manifest.");
+        struct Input {
+            const QByteArray &data;
+            const ExecutionContext &context;
+            bool exhausted = false;
+        } input{found->data, context};
+        const auto reader = [](void *user, void *target, uint64_t offset, size_t count) -> size_t {
+            auto &source = *static_cast<Input *>(user);
+            const auto size = quint64(source.data.size());
+            if (stopped(source.context))
+                return 0;
+            if (offset > size || count > size - offset) {
+                source.exhausted = true;
+                return 0;
+            }
+            std::memcpy(target, source.data.constData() + offset, count);
+            return count;
+        };
+        // Give the parser a bounded logical size so an exhausted range can
+        // be distinguished from malformed fields before reading any weights.
+        auto header = inspect_header(reader, &input, std::min(found->size, max_header), found->size,
+            context, &input.exhausted);
+        if (!header)
+            throw GgufPrefixTooShort{path};
+        return header;
+    };
+    const auto first = read(model.files.front());
     const auto architecture = string_value(first.get(), "general.architecture");
     const auto type = string_value(first.get(), "general.type");
-    require(!architecture.empty() && architecture.size() <= 64 && !projector(first.get()) &&
-                type != "adapter" && type != "projector" && type != "imatrix",
-            "The primary GGUF file does not describe a supported model.");
+    if (projector(first.get()) || (!type.empty() && type != "model")) {
+        if (memory) {
+            memory->incompatible = true;
+            return {};
+        }
+        throw std::invalid_argument{"The primary GGUF file does not describe a supported model."};
+    }
+    if (architecture.empty() || architecture.size() > 64) {
+        if (memory) {
+            memory->incompatible = true;
+            return {};
+        }
+        throw std::invalid_argument{"The primary GGUF file is missing its model architecture."};
+    }
     const auto count = unsigned_value(first.get(), "split.count").value_or(1);
     model.files = ordered_files(std::move(model.files), count);
+    if (memory) {
+        memory->architecture = QString::fromUtf8(architecture);
+        const auto prefix = architecture.toByteArray() + '.';
+        memory->context = scalar(first.get(), prefix + "context_length");
+        memory->embedding = scalar(first.get(), prefix + "embedding_length");
+        memory->feed_forward = std::max({scalar(first.get(), prefix + "feed_forward_length"),
+            scalar(first.get(), prefix + "expert_feed_forward_length"),
+            scalar(first.get(), prefix + "expert_shared_feed_forward_length")});
+        memory->heads = scalar(first.get(), prefix + "attention.head_count");
+        memory->kv_heads = scalar(first.get(), prefix + "attention.head_count_kv", memory->heads);
+        const auto head_width = memory->heads ? memory->embedding / memory->heads : 0;
+        memory->key_length = scalar(first.get(), prefix + "attention.key_length", head_width);
+        memory->value_length = scalar(first.get(), prefix + "attention.value_length", head_width);
+        const auto tokens = gguf_find_key(first.get(), "tokenizer.ggml.tokens");
+        if (tokens >= 0 && gguf_get_kv_type(first.get(), tokens) == GGUF_TYPE_ARRAY)
+            memory->vocabulary = gguf_get_arr_n(first.get(), tokens);
+        const auto layers = scalar(first.get(), prefix + "block_count");
+        if (layers > 0 && layers <= 1024) {
+            memory->layers.resize(layers);
+            memory->complete = true;
+            if (architecture == "qwen35" || architecture == "qwen35moe")
+                memory->complete = read_qwen_recurrent_geometry(first.get(), prefix, *memory);
+        }
+    }
+
+    quint64 token_embedding = 0;
+    bool has_output = false;
+    // llama.cpp accepts standalone NextN weights, but its main graph requires the trunk.
+    const auto nextn_key = architecture.toByteArray() + ".nextn_predict_layers";
+    bool needs_trunk = architecture == "qwen4exp" || unsigned_value(first.get(), nextn_key.constData()).value_or(0) > 0;
+    const auto account_tensors = [&](const gguf_context *metadata) {
+        if (needs_trunk && architecture == "qwen4exp") {
+            needs_trunk = gguf_find_tensor(metadata, "blk.0.hc_attn_norm.weight") < 0;
+        } else if (needs_trunk) {
+            for (qint64 i = 0; i < gguf_get_n_tensors(metadata); ++i) {
+                if (QByteArrayView{gguf_get_tensor_name(metadata, i)}.startsWith("blk.0.")) {
+                    needs_trunk = false;
+                    break;
+                }
+            }
+        }
+        if (!memory)
+            return;
+        static const std::regex expert{LLM_FFN_EXPS_REGEX};
+        for (qint64 index = 0; index < gguf_get_n_tensors(metadata); ++index) {
+            check_interrupted(context);
+            const QByteArrayView name{gguf_get_tensor_name(metadata, index)};
+            const auto bytes = gguf_get_tensor_size(metadata, index);
+            add_bytes(memory->tensor_bytes, bytes);
+            if (name.startsWith("blk.")) {
+                const auto separator = name.indexOf('.', 4);
+                bool ok = false;
+                const auto layer = separator > 4 ? name.sliced(4, separator - 4).toByteArray().toUInt(&ok) : 0;
+                if (ok && layer < memory->layers.size()) {
+                    auto &row = memory->layers[layer];
+                    add_bytes(row.weights, bytes);
+                    if (std::regex_search(name.begin(), name.end(), expert))
+                        add_bytes(row.experts, bytes);
+                    continue;
+                }
+                memory->complete = false;
+            }
+            if (name.startsWith("output.") || name.startsWith("output_norm.")) {
+                add_bytes(memory->output_weights, bytes);
+                has_output |= name == "output.weight";
+            } else {
+                add_bytes(memory->host_weights, bytes);
+                if (name == "token_embd.weight")
+                    token_embedding = bytes;
+            }
+        }
+    };
+    account_tensors(first.get());
     if (count > 1) {
         const auto total = unsigned_value(first.get(), "split.tensors.count");
         require(unsigned_value(first.get(), "split.no") == 0 && total && *total <= max_tensors,
@@ -212,7 +408,7 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
         };
         add_tensors(first.get());
         for (qsizetype index = 1; index < model.files.size(); ++index) {
-            const auto part = inspect_file(model.files[index], context);
+            const auto part = read(model.files[index]);
             const auto part_architecture = string_value(part.get(), "general.architecture");
             require((part_architecture.empty() || part_architecture == architecture) &&
                     unsigned_value(part.get(), "split.count") == count &&
@@ -220,8 +416,23 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
                     unsigned_value(part.get(), "split.tensors.count") == total,
                     "The registered GGUF parts do not belong to one ordered split model.");
             add_tensors(part.get());
+            account_tensors(part.get());
         }
         require(static_cast<quint64>(tensor_names.size()) == *total, "The GGUF parts disagree with the total tensor count.");
+    }
+    if (needs_trunk) {
+        constexpr auto reason = "GGUF lacks base model weights. Select the full model instead of an MTP companion.";
+        LFLOG_ERROR << reason << " Model=" << model.id.model.toStdString();
+        if (memory) {
+            memory->incompatible = true;
+            return {};
+        }
+        throw std::invalid_argument{reason};
+    }
+    if (memory) {
+        memory->complete &= token_embedding > 0;
+        if (!has_output)
+            memory->tied_output = token_embedding;
     }
 
     ModelDescriptor descriptor;
@@ -247,12 +458,28 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
         descriptor.metadata.insert("chat_template_sha256", QString::fromLatin1(
             QCryptographicHash::hash(text, QCryptographicHash::Sha256).toHex()));
     if (model.projector) {
-        const auto projection = inspect_file(*model.projector, context);
+        const auto projection = read(*model.projector);
         require(projector(projection.get()), "The registered projector is not a GGUF projector.");
+        if (memory) {
+            for (const auto key : {"clip.projector_type", "clip.vision.projector_type", "clip.audio.projector_type",
+                    "clip.gen.audio.projector_type"}) {
+                const auto type = string_value(projection.get(), key);
+                if (!type.empty() && type.size() <= 48)
+                    memory->projector_types.append(QString::fromUtf8(type));
+            }
+            memory->projector_bytes = prefixes
+                ? std::ranges::find(*prefixes, *model.projector, &GgufPrefix::path)->size
+                : static_cast<quint64>(QFileInfo(*model.projector).size());
+        }
         for (const auto *key : {"clip.has_vision_encoder", "clip.has_audio_encoder"}) {
             const auto id = gguf_find_key(projection.get(), key);
-            if (id >= 0 && gguf_get_kv_type(projection.get(), id) == GGUF_TYPE_BOOL)
-                descriptor.metadata.insert(QLatin1String(key), gguf_get_val_bool(projection.get(), id));
+            if (id >= 0 && gguf_get_kv_type(projection.get(), id) == GGUF_TYPE_BOOL) {
+                const auto enabled = gguf_get_val_bool(projection.get(), id);
+                descriptor.metadata.insert(QLatin1String(key), enabled);
+                if (memory && enabled)
+                    memory->projector_inputs.push_back(QByteArrayView(key) == "clip.has_vision_encoder"
+                        ? Modality::Image : Modality::Audio);
+            }
         }
     }
     return {std::move(model), std::move(descriptor), options};
@@ -260,10 +487,38 @@ GgufModel inspect_model(LocalModelConfig model, LoadOptions options, const Execu
 
 } // namespace
 
+bool supports_projector_type(const QString &name)
+{
+    static const auto projectors = QStringLiteral(GLORIOSUS_LLAMA_PROJECTORS).split(u'|', Qt::SkipEmptyParts);
+    return projectors.contains(name);
+}
+
+void validate_model_for_load(const LocalModelConfig &model, const ExecutionContext &context)
+{
+    inspect_model(model, {}, context);
+}
+
 bool is_projector_file(const QString &path, const ExecutionContext &context)
 {
     initialize_logging();
     return projector(inspect_file(path, context).get());
+}
+
+GgufMemoryInfo inspect_memory(LocalModelConfig model, const ExecutionContext &context)
+{
+    initialize_logging();
+    GgufMemoryInfo result;
+    inspect_model(std::move(model), {}, context, &result);
+    return result;
+}
+
+GgufMemoryInfo inspect_memory(LocalModelConfig model, const std::vector<GgufPrefix> &prefixes,
+    const ExecutionContext &context)
+{
+    initialize_logging();
+    GgufMemoryInfo result;
+    inspect_model(std::move(model), {}, context, &result, &prefixes);
+    return result;
 }
 
 QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionContext context)
@@ -282,7 +537,18 @@ QCoro::Task<std::vector<GgufModel>> inspect_models(Profile profile, ExecutionCon
             for (auto &model : profile.models) {
                 const auto options = resolve_load_options(profile.load_defaults, defaults.value(model.residency_group.value),
                                                           model.load_overrides);
-                result.push_back(inspect_model(std::move(model), options, context));
+                const bool managed = model.origin == LocalModelConfig::Origin::ManagedDownload;
+                GgufMemoryInfo memory;
+                auto inspected = inspect_model(std::move(model), options, context, managed ? &memory : nullptr);
+                if (managed && (memory.incompatible ||
+                    llm_arch_from_string(memory.architecture.toStdString()) == LLM_ARCH_UNKNOWN ||
+                    std::ranges::any_of(memory.projector_types, [](const auto &type) {
+                        return !supports_projector_type(type);
+                    }))) {
+                    LFLOG_DEBUG << "Managed package kept in inventory after local GGUF binding validation failed";
+                    throw std::invalid_argument{"The installed GGUF package cannot bind to the embedded runtime."};
+                }
+                result.push_back(std::move(inspected));
             }
             check_interrupted(context);
             promise.addResult(std::move(result));
