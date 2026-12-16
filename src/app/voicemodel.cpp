@@ -117,6 +117,49 @@ void VoiceModel::setGpuEnabled(bool value)
     setPreference("gpuEnabled", value);
 }
 
+QVariantMap VoiceModel::offlineWhisper() const
+{
+    const OfflineWhisperOptions defaults;
+    QVariantMap options{{"vocabularyHints", defaults.vocabulary_hints}, {"beamSearch", defaults.beam_search},
+        {"carryInitialPrompt", defaults.carry_initial_prompt}, {"decoderContext", defaults.decoder_context},
+        {"tokenTimestamps", defaults.token_timestamps}, {"flashAttention", defaults.flash_attention},
+        {"diagnosticLogging", defaults.diagnostic_logging}};
+    for (auto it = options.begin(); it != options.end(); ++it)
+        it.value() = settings_.value(QStringLiteral("voice/offlineWhisper/") + it.key(), it.value()).toBool();
+    options.insert("backend", std::clamp(settings_.value("voice/offlineWhisper/backend", 0).toInt(), 0, 2));
+    return options;
+}
+
+void VoiceModel::setOfflineWhisper(QString key, QVariant value)
+{
+    if (offlineWhisper().contains(key))
+        setPreference(QStringLiteral("offlineWhisper/") + key, value);
+}
+
+void VoiceModel::resetOfflineWhisper()
+{
+    settings_.remove("voice/offlineWhisper");
+    emit preferencesChanged();
+}
+
+bool VoiceModel::offlineGpuEnabled() const
+{
+    const auto backend = offlineWhisper().value("backend").toInt();
+    return backend == 0 ? gpuEnabled() : backend == 2;
+}
+
+OfflineWhisperOptions VoiceModel::offlineWhisperOptions() const
+{
+    const auto options = offlineWhisper();
+    return {.vocabulary_hints = options.value("vocabularyHints").toBool(),
+        .beam_search = options.value("beamSearch").toBool(),
+        .carry_initial_prompt = options.value("carryInitialPrompt").toBool(),
+        .decoder_context = options.value("decoderContext").toBool(),
+        .token_timestamps = options.value("tokenTimestamps").toBool(),
+        .flash_attention = options.value("flashAttention").toBool(),
+        .diagnostic_logging = options.value("diagnosticLogging").toBool()};
+}
+
 bool VoiceModel::verifyModelOnUse() const
 {
     return settings_.value("voice/verifyModelOnUse", false).toBool();

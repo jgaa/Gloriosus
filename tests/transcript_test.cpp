@@ -1,4 +1,3 @@
-#include "local_transcriber.h"
 #include "media/transcript_cleanup.h"
 #include "storage/database.h"
 #include "transcript_capture.h"
@@ -40,25 +39,6 @@ void sparseSegment(const QString &path, qint64 bytes)
 {
     QFile file(path);
     check(file.open(QIODevice::ReadWrite) && file.resize(bytes), "make sparse test PCM segment");
-}
-
-void ranges()
-{
-    const auto total = 430 * second;
-    const auto first = transcriptionRange(0, total, std::nullopt, true);
-    const auto next = transcriptionRange(first.end, total, 380 * second, false);
-    check(first.end == 180 * second && first.input_end == 182 * second, "forced cut has right overlap");
-    check(next.input_begin == 178 * second && next.end == 380 * second && next.input_end == next.end,
-        "forced cut has left overlap and next cut uses a pause");
-    TimeRange leading{179800ms, 180000ms};
-    TimeRange duplicated_leading{1800ms, 2000ms};
-    TimeRange duplicated_trailing{179900ms, 180100ms};
-    TimeRange trailing{1900ms, 2100ms};
-    check(ownsTranscriptSegment(first, total, leading) && !ownsTranscriptSegment(next, total, duplicated_leading),
-        "recognition immediately before cut is assigned once");
-    check(!ownsTranscriptSegment(first, total, duplicated_trailing) && ownsTranscriptSegment(next, total, trailing),
-        "recognition at the cut midpoint is assigned once");
-    check(trailing.start == 179900ms && trailing.end == 180100ms, "recognition timestamps are global");
 }
 
 void formatting()
@@ -117,7 +97,8 @@ void storeAndCapture(const QString &database, const QString &directory, const QS
     TranscriptContent reply;
     reply.language = QStringLiteral("en");
     reply.segments.push_back({{0ms, 250ms}, QStringLiteral("original text")});
-    store.checkpoint(saved, recorded.samples, recorded.revision, QStringLiteral("config"), reply, false);
+    check(store.saveRecognition(saved, recorded.samples, recorded.revision, QStringLiteral("config"), reply),
+        "save complete recognition");
     store.edit(saved, QStringLiteral("Edited text."));
     store.formatCheckpoint(saved, QStringLiteral("key"), 0, QStringLiteral("Original text."), false);
 
@@ -135,7 +116,7 @@ void storeAndCapture(const QString &database, const QString &directory, const QS
     check(recovered.samples == recorded.samples + 1 && QFileInfo(active_segment).size() == 6,
         "recover the complete unindexed sample and truncate the odd byte");
     check(recovered.completed == recorded.samples && recovered.raw == QStringLiteral("original text") &&
-        recovered.edited == QStringLiteral("Edited text."), "checkpoint and edits survive restart");
+        recovered.edited == QStringLiteral("Edited text."), "completed recognition and edits survive restart");
     check(store.sessions().size() == 1 && !QDir(directory).exists(temporary_path),
         "private sessions do not restore and startup removes stale temporary disk assets");
     auto cancelled = std::stop_source{};
@@ -143,9 +124,18 @@ void storeAndCapture(const QString &database, const QString &directory, const QS
     const auto cancelled_path = export_path + QStringLiteral(".cancelled");
     store.exportAudio(saved, cancelled_path, cancelled.get_token());
     check(!QFile::exists(cancelled_path), "cancelled export does not leave a user-visible output");
+    reply.segments.front().text = QStringLiteral("replacement text");
+    check(!store.saveRecognition(saved, recovered.samples, recovered.revision, QStringLiteral("rerun"), reply,
+              cancelled.get_token()) && store.session(saved).raw == QStringLiteral("original text"),
+        "cancelled recognition preserves the previous result");
+    check(store.saveRecognition(saved, recovered.samples, recovered.revision, QStringLiteral("rerun"), reply),
+        "replace recognition after audio recovery");
+    const auto replaced = store.session(saved);
+    check(replaced.completed == recovered.samples && replaced.raw == QStringLiteral("replacement text") &&
+        replaced.edited == recovered.edited, "successful rerun replaces the entire raw transcript and preserves edits");
     store.archive(saved, false);
     check(store.session(saved).archived && store.session(saved).samples == 0 &&
-        store.session(saved).raw == QStringLiteral("original text") && store.session(saved).has_edit,
+        store.session(saved).raw == QStringLiteral("replacement text") && store.session(saved).has_edit,
         "archive keeps original and edited text");
     store.remove(saved);
     check(store.sessions().empty() && QFile::exists(export_path), "deletion leaves explicit exports alone");
@@ -269,7 +259,6 @@ int main(int argc, char **argv)
     const auto recordings = directory.filePath(QStringLiteral("transcripts"));
     try {
         check(QCoro::waitFor(storage::initialize_database(database)), "initialize the profile database");
-        ranges();
         formatting();
         storeAndCapture(database, recordings, directory.filePath(QStringLiteral("explicit.wav")));
         audioImport(database, recordings, directory.filePath(QStringLiteral("phone-recording.audio")));

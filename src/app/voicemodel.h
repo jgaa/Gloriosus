@@ -7,6 +7,7 @@
 #include <QMediaDevices>
 #include <QSettings>
 #include <QVariantList>
+#include <QVariantMap>
 
 namespace gloriosus {
 
@@ -17,6 +18,7 @@ class VoiceModel final : public QObject {
     Q_PROPERTY(int selectedModel READ selectedModel WRITE setSelectedModel NOTIFY preferencesChanged)
     Q_PROPERTY(bool modelInstalled READ modelInstalled NOTIFY downloadChanged)
     Q_PROPERTY(bool gpuEnabled READ gpuEnabled WRITE setGpuEnabled NOTIFY preferencesChanged)
+    Q_PROPERTY(QVariantMap offlineWhisper READ offlineWhisper NOTIFY preferencesChanged)
     Q_PROPERTY(bool verifyModelOnUse READ verifyModelOnUse WRITE setVerifyModelOnUse NOTIFY preferencesChanged)
     Q_PROPERTY(bool downloading READ downloading NOTIFY downloadChanged)
     Q_PROPERTY(double downloadProgress READ downloadProgress NOTIFY downloadChanged)
@@ -46,6 +48,11 @@ public:
         IModelHub *hub = nullptr, IEventSource *events = nullptr);
     QAudioDevice selectedInput() const;
     TranscriptionOptions transcriptionOptions(QString language) const;
+    OfflineWhisperOptions offlineWhisperOptions() const;
+    bool offlineGpuEnabled() const;
+    QVariantMap offlineWhisper() const;
+    Q_INVOKABLE void setOfflineWhisper(QString key, QVariant value);
+    Q_INVOKABLE void resetOfflineWhisper();
     LocalTranscriber &localTranscriber() { return transcriber_; }
     QString modelDirectory() const { return directory_; }
     QCoro::Task<void> shutdown();

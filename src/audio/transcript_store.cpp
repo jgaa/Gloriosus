@@ -141,7 +141,7 @@ struct TranscriptStore::State {
         TranscriptSession data;
         QList<QByteArray> blocks;
         QList<TranscriptBoundary> boundaries;
-        QList<TranscriptContent> ranges;
+        TranscriptContent recognition;
         QString formatting_key;
         QList<std::pair<QString, bool>> formatting;
 
@@ -176,12 +176,17 @@ struct TranscriptStore::State {
             .arg(entry.data.id).arg(index).arg(count).row();
     }
 
-    void transaction(const std::function<void()> &write)
+    bool transaction(const std::function<void()> &write, std::stop_token stop = {})
     {
         Sql(db, "BEGIN IMMEDIATE").row();
         try {
             write();
+            if (stop.stop_requested()) {
+                Sql(db, "ROLLBACK").row();
+                return false;
+            }
             Sql(db, "COMMIT").row();
+            return true;
         } catch (...) {
             sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
             throw;
@@ -660,45 +665,49 @@ qint64 TranscriptStore::memoryUsed() const
     return size;
 }
 
-void TranscriptStore::checkpoint(const QString &id, qint64 end, qint64 revision, const QString &settings,
-    const TranscriptContent &text, bool restart)
+bool TranscriptStore::saveRecognition(const QString &id, qint64 samples, qint64 revision,
+    const QString &settings, TranscriptContent text, std::stop_token stop)
 {
+    if (stop.stop_requested())
+        return false;
     auto &s = *state_;
     auto &entry = s.get(id);
     auto &data = entry.data;
-    if (data.revision != revision || end > data.samples || (!restart && end <= data.completed))
-        storageFailure("validate transcript checkpoint source revision and range", 0);
-    QJsonArray segments;
-    for (const auto &segment : text.segments) {
-        segments.append(QJsonObject{{"start", qint64(segment.time.start.count())},
-            {"end", qint64(segment.time.end.count())}, {"text", segment.text}});
-    }
+    if (data.archived || data.revision != revision || samples != data.samples || samples <= 0)
+        storageFailure("validate recognition recording snapshot", 0);
+
+    const auto language = text.language;
     if (data.policy == StoragePolicy::Persistent) {
-        s.transaction([&] {
-            if (restart)
+        QJsonArray segments;
+        for (const auto &segment : text.segments) {
+            segments.append(QJsonObject{{"start", qint64(segment.time.start.count())},
+                {"end", qint64(segment.time.end.count())}, {"text", segment.text}});
+        }
+        const auto json = QString::fromUtf8(QJsonDocument(segments).toJson(QJsonDocument::Compact));
+        // Reuse the existing table so older documents remain readable until a successful rerun.
+        if (stop.stop_requested() || !s.transaction([&] {
                 Sql(s.db, "DELETE FROM transcript_range WHERE session=?").arg(id).row();
-            Sql(s.db, "INSERT INTO transcript_range VALUES(?,?,?,?,?)").arg(id).arg(end).arg(revision)
-                .arg(text.language).arg(QString::fromUtf8(QJsonDocument(segments).toJson(QJsonDocument::Compact))).row();
-            Sql(s.db, "UPDATE transcript_session SET completed=?, settings=?, language=? WHERE id=?")
-                .arg(end).arg(settings).arg(text.language).arg(id).row();
-        });
+                Sql(s.db, "INSERT INTO transcript_range VALUES(?,?,?,?,?)").arg(id).arg(samples).arg(revision)
+                    .arg(text.language).arg(json).row();
+                Sql(s.db, "UPDATE transcript_session SET completed=?, settings=?, language=? WHERE id=?")
+                    .arg(samples).arg(settings).arg(text.language).arg(id).row();
+            }, stop))
+            return false;
     } else {
-        if (restart) {
-            entry.ranges.clear();
-            data.raw.clear();
-        }
-        entry.ranges.append(text);
-        const auto block = rawText(segments);
-        if (!block.isEmpty()) {
-            if (!data.raw.isEmpty())
-                data.raw += u'\n';
-            data.raw += block;
-        }
+        QString raw;
+        for (const auto &segment : text.segments)
+            raw += segment.text;
+        raw = raw.trimmed();
+        if (stop.stop_requested())
+            return false;
+        data.raw = std::move(raw);
+        entry.recognition = std::move(text);
     }
-    data.completed = end;
+    data.completed = samples;
     data.settings = settings;
-    data.language = text.language;
-    LFLOG_DEBUG << "Checkpointed Whisper through sample " << end << ", source revision " << revision;
+    data.language = language;
+    LFLOG_DEBUG << "Saved complete Whisper recognition, samples=" << samples << ", revision=" << revision;
+    return true;
 }
 
 TranscriptFormatting TranscriptStore::formatting(const QString &id, QString options) const
@@ -735,9 +744,8 @@ TranscriptFormatting TranscriptStore::formatting(const QString &id, QString opti
             }
         }
     } else {
-        for (const auto &range : entry.ranges)
-            for (const auto &segment : range.segments)
-                add(segment.text, segment.time.start.count(), segment.time.end.count());
+        for (const auto &segment : entry.recognition.segments)
+            add(segment.text, segment.time.start.count(), segment.time.end.count());
     }
     if (!block.isEmpty())
         result.blocks.append(std::move(block));
@@ -817,7 +825,7 @@ void TranscriptStore::archive(const QString &id, bool final_only)
     entry.formatting.clear();
     if (final_only) {
         data.raw.clear();
-        entry.ranges.clear();
+        entry.recognition = {};
     }
     if (data.policy != StoragePolicy::MemoryOnly && !QDir(s.path(entry)).removeRecursively())
         storageFailure("remove archived PCM directory", 0);

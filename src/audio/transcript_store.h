@@ -31,6 +31,8 @@ struct TranscriptSession {
     bool archived = false;
 };
 
+inline constexpr auto offline_recognition_key_prefix = "whisper-offline/1/";
+
 struct TranscriptFormatting {
     QStringList blocks;
     QString key;
@@ -43,7 +45,7 @@ struct TranscriptBoundary {
     AudioBoundary kind;
 };
 
-/** Profile-owned 16 kHz PCM and transcript checkpoints. Calls are serialized off the UI thread. */
+/** Profile-owned 16 kHz PCM and completed transcripts. Calls are serialized off the UI thread. */
 class TranscriptStore {
 public:
     TranscriptStore(QString database, QString directory);
@@ -64,8 +66,8 @@ public:
     QByteArray read(const QString &id, qint64 begin, qint64 end) const;
     qint64 freeBytes(const QString &id) const;
     qint64 memoryUsed() const;
-    void checkpoint(const QString &id, qint64 end, qint64 revision, const QString &settings,
-        const TranscriptContent &text, bool restart);
+    bool saveRecognition(const QString &id, qint64 samples, qint64 revision, const QString &settings,
+        TranscriptContent text, std::stop_token stop = {});
     TranscriptFormatting formatting(const QString &id, QString options) const;
     void formatCheckpoint(const QString &id, const QString &key, qsizetype index, QString text, bool rejected);
     void edit(const QString &id, QString text);
