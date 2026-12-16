@@ -72,7 +72,7 @@ QString write_fixture(const QTemporaryDir &directory, const QString &name, const
     return file.fileName();
 }
 
-QByteArray fit_fixture()
+QByteArray fit_fixture(qsizetype extra_metadata_bytes = 0, bool recurrent = false)
 {
     QByteArray bytes;
     QDataStream out(&bytes, QIODevice::WriteOnly);
@@ -86,19 +86,35 @@ QByteArray fit_fixture()
         out << quint32(4) << value;
     };
     out.writeRawData("GGUF", 4);
-    out << quint32(3) << quint64(4) << quint64(8);
+    const QByteArray architecture = recurrent ? "qwen35" : "qwen3moe";
+    const auto prefix = architecture + '.';
+    const int fields = 8 + (extra_metadata_bytes ? 1 : 0) + (recurrent ? 6 : 0);
+    out << quint32(3) << quint64(4) << quint64(fields);
     text("general.architecture");
     out << quint32(8);
-    text("qwen3moe");
-    number("qwen3moe.context_length", 1024);
-    number("qwen3moe.embedding_length", 512);
-    number("qwen3moe.feed_forward_length", 1024);
-    number("qwen3moe.attention.head_count", 8);
-    number("qwen3moe.attention.head_count_kv", 4);
-    number("qwen3moe.block_count", 2);
+    text(architecture);
+    number(prefix + "context_length", 1024);
+    number(prefix + "embedding_length", 512);
+    number(prefix + "feed_forward_length", 1024);
+    number(prefix + "attention.head_count", 8);
+    number(prefix + "attention.head_count_kv", 4);
+    number(prefix + "block_count", 2);
+    if (recurrent) {
+        number(prefix + "full_attention_interval", 2);
+        number(prefix + "ssm.conv_kernel", 4);
+        number(prefix + "ssm.inner_size", 64);
+        number(prefix + "ssm.state_size", 8);
+        number(prefix + "ssm.group_count", 2);
+        number(prefix + "ssm.time_step_rank", 8);
+    }
     text("tokenizer.ggml.tokens");
     out << quint32(9) << quint32(8) << quint64(1);
     text("x");
+    if (extra_metadata_bytes) {
+        text("tokenizer.chat_template");
+        out << quint32(8);
+        text(QByteArray(extra_metadata_bytes, 'x'));
+    }
     const auto tensor = [&](QByteArrayView name, quint64 size, quint64 offset) {
         text(name);
         out << quint32(1) << size / sizeof(float) << quint32(0) << offset;
@@ -168,10 +184,10 @@ QCoro::Task<void> check_fit(const QTemporaryDir &directory)
     const ModelFitRequest gpu_request{{}, "dedicated", {}};
     hardware.ram_bytes = 16384 * mib;
     const auto preliminary = co_await runtime->estimateFit(remote, gpu_request, {});
-    expect(preliminary.ram.status == ModelFitStatus::Fits && preliminary.ram.known_bytes == 100 * mib &&
-        preliminary.ram.required_bytes > preliminary.ram.known_bytes &&
+    expect(preliminary.ram.status == ModelFitStatus::Unknown && preliminary.ram.known_bytes == 100 * mib &&
+        !preliminary.ram.required_bytes &&
         preliminary.compatibility == Support::Unknown && !preliminary.out_of_scope,
-        "Expected a preliminary workload estimate without confirmation of compatibility.");
+        "Manifest size alone was treated as enough evidence for a placement.");
     const QJsonObject custom{{"ram_budget_gib", 0.5}, {"vram_budget_gib", 0.25}};
     const auto custom_fit = co_await assess("dedicated", custom);
     expect(custom_fit.ram.budget_bytes == 512 * mib && custom_fit.vram.budget_bytes == 256 * mib,
@@ -179,8 +195,46 @@ QCoro::Task<void> check_fit(const QTemporaryDir &directory)
     const ModelFitRequest limited{{}, "dedicated", custom};
     const auto limited_fit = co_await runtime->estimateFit(remote, limited, {});
     expect(limited_fit.ram.budget_bytes == 512 * mib && limited_fit.vram.budget_bytes == 256 * mib &&
-        limited_fit.ram.status == ModelFitStatus::Exceeds && !limited_fit.out_of_scope,
-        "A preliminary estimate must use custom budgets without rejecting a model.");
+        limited_fit.ram.status == ModelFitStatus::Unknown && !limited_fit.out_of_scope,
+        "A manifest subtotal must use custom budgets without fabricating a placement.");
+    auto bounded = remote;
+    const auto fixture = fit_fixture();
+    bounded.layout.files.front().bytes = quint64(fixture.size());
+    bounded.read_prefix = [prefix = fixture.left(4096)](ModelPackageFile, qsizetype limit, std::stop_token)
+        -> QCoro::Task<QByteArray> { co_return prefix.left(limit); };
+    const auto inspected = co_await runtime->estimateFit(bounded, gpu_request, {});
+    expect(inspected.compatibility == Support::Supported && !inspected.compatibility_verified &&
+        inspected.vram.status == ModelFitStatus::Fits, "Bounded GGUF metadata did not establish a likely placement.");
+
+    auto wide_header = remote;
+    const auto large_fixture = fit_fixture(9 * mib);
+    wide_header.layout.files.front().bytes = quint64(large_fixture.size());
+    QList<qsizetype> requested_prefixes;
+    wide_header.read_prefix = [&large_fixture, &requested_prefixes](ModelPackageFile, qsizetype limit, std::stop_token)
+        -> QCoro::Task<QByteArray> {
+        requested_prefixes.append(limit);
+        co_return large_fixture.left(limit);
+    };
+    const auto extended = co_await runtime->estimateFit(wide_header, gpu_request, {});
+    expect(extended.compatibility == Support::Supported && extended.vram.status == ModelFitStatus::Fits &&
+        requested_prefixes == QList<qsizetype>{8 * mib, 16 * mib} &&
+        requested_prefixes.back() < large_fixture.size(),
+        "A large GGUF header should trigger a bounded extension and establish fit.");
+
+    auto recurrent = remote;
+    const auto recurrent_fixture = fit_fixture(0, true);
+    recurrent.layout.files.front().bytes = quint64(recurrent_fixture.size());
+    recurrent.read_prefix = [prefix = recurrent_fixture.left(4096)](ModelPackageFile, qsizetype limit, std::stop_token)
+        -> QCoro::Task<QByteArray> { co_return prefix.left(limit); };
+    const auto recurrent_fit = co_await runtime->estimateFit(recurrent, {{}, "cpu"}, {});
+    expect(recurrent_fit.compatibility == Support::Supported && recurrent_fit.ram.status == ModelFitStatus::Fits &&
+        recurrent_fit.ram.required_bytes != inspected.ram.required_bytes,
+        "Qwen 3.5 must account for both dense attention and recurrent state.");
+
+    bounded.layout.required_projector_type = QStringLiteral("unavailable_fixture_projector");
+    const auto unavailable = co_await runtime->estimateFit(bounded, gpu_request, {});
+    expect(unavailable.compatibility == Support::Unsupported && unavailable.out_of_scope,
+        "An unavailable projector operator was treated as compatible.");
     const QJsonObject oversized{{"ram_budget_gib", 32}, {"vram_budget_gib", 2}};
     const auto capped = co_await assess("dedicated", oversized);
     expect(capped.ram.budget_bytes == hardware.ram_bytes && capped.vram.budget_bytes == 720 * mib,

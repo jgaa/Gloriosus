@@ -37,6 +37,9 @@ struct PinnedTransfer {
     QString folder;
 };
 
+void validateDownloadAdmission(const QString &profile, const ModelDownloadManifest &manifest,
+    const IModelRepository::DownloadPolicy &policy);
+
 std::optional<PinnedTransfer> pinnedTransfer(const ModelPackageId &id);
 
 /** Network and file operations below run on the download worker. */

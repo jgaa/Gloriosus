@@ -486,6 +486,17 @@ Pane {
                                 onActivated: pane.hub.setRepository(currentValue)
                             }
                             HubSelector {
+                                uiScale: pane.uiScale
+                                Layout.preferredWidth: 180 * pane.uiScale
+                                visible: pane.hub.purposes.length > 1
+                                Accessible.name: qsTr("Intended use")
+                                model: pane.hub.purposes
+                                textRole: "label"
+                                valueRole: "value"
+                                currentIndex: indexOfValue(pane.hub.purpose)
+                                onActivated: pane.hub.setPurpose(currentValue)
+                            }
+                            HubSelector {
                                 id: sortField
                                 uiScale: pane.uiScale
                                 Layout.preferredWidth: 190 * pane.uiScale
@@ -504,11 +515,11 @@ Pane {
                                 Layout.preferredWidth: 140 * pane.uiScale
                                 icon.source: "icons/filters.svg"
                                 text: qsTr("Filters (%1)").arg(pane.chips.length)
-                                enabled: pane.hub.repository.length > 0
+                                enabled: pane.hub.repository.length > 0 && pane.hub.purpose.length > 0
                                 onClicked: filtersDialog.open()
                                 Accessible.description: [pane.hub.searchStatus.localFilters
                                     ? qsTr("Some filters are applied locally to repository results.") : "",
-                                    pane.hub.searchStatus.partial ? qsTr("Coverage limited to retrieved results.") : ""]
+                                    pane.hub.searchStatus.partial ? qsTr("Coverage is limited to results returned within the selected discovery scope.") : ""]
                                     .filter(Boolean).join("\n")
                                 RoundedToolTip {
                                     uiScale: pane.uiScale
@@ -616,12 +627,12 @@ Pane {
                             RoundedToolTip {
                                 uiScale: pane.uiScale
                                 visible: unsuitable.hovered || unsuitable.visualFocus
-                                text: unsuitable.text + "\n" + qsTr("Include incompatible models and models with no usable variants.")
+                                text: unsuitable.text + "\n" + qsTr("Include incompatible and over-budget results within the selected purpose.")
                             }
                         }
                     }
                     Button {
-                        visible: !!pane.hub.searchStatus.error
+                        visible: !!pane.hub.searchStatus.error || !!pane.hub.searchStatus.retryInspection
                         text: qsTr("Retry")
                         onClicked: pane.hub.retrySearch()
                     }
@@ -631,18 +642,35 @@ Pane {
                     }
                 }
 
+                Button {
+                    visible: pane.discover && !!pane.hub.searchStatus.more && !pane.hub.searchStatus.busy
+                        && !pane.hub.searchStatus.error
+                    text: qsTr("Load more")
+                    onClicked: pane.hub.loadMore()
+                }
+
                 BusyIndicator {
                     Layout.alignment: Qt.AlignHCenter
                     visible: results.count === 0 && (pane.hub.tab === ModelHubModel.Discover
                         ? pane.hub.searchStatus.busy ?? false : pane.detail.loading ?? false)
                     running: visible
-                    Accessible.name: qsTr("Loading models")
+                    Accessible.name: pane.discover && pane.hub.searchStatus.checking
+                        ? qsTr("Checking variant sizes") : qsTr("Loading models")
+                }
+
+                HubText {
+                    horizontalAlignment: Text.AlignHCenter
+                    visible: pane.discover && results.count === 0 && !!pane.hub.searchStatus.checking
+                    text: qsTr("Checking variant sizes… %n checked", "", pane.hub.searchStatus.checked ?? 0)
                 }
 
                 HubText {
                     visible: results.count === 0 && !pane.hub.searchStatus.error && !(pane.hub.searchStatus.busy ?? false) && !(pane.detail.loading ?? false)
                     text: pane.hub.tab === ModelHubModel.Installed ? qsTr("No installed packages.")
                         : pane.hub.tab === ModelHubModel.Downloads ? qsTr("No download jobs.")
+                        : !pane.hub.purpose.length ? qsTr("This build has no runtime integration for model discovery.")
+                        : (pane.hub.searchStatus.hidden ?? 0) > 0
+                            ? qsTr("Turn on Show unsuitable to see the excluded models.")
                         : pane.hub.repository.length ? qsTr("No matching models.") : qsTr("No model repository available.")
                 }
 
@@ -661,7 +689,8 @@ Pane {
                         height: loading ? implicitHeight : 0
                         visible: loading
                         horizontalAlignment: Text.AlignHCenter
-                        text: qsTr("Loading more models…")
+                        text: pane.hub.searchStatus.checking ? qsTr("Checking variant sizes…")
+                            : qsTr("Loading more models…")
                     }
                     spacing: 12 * pane.uiScale
                     delegate: Column {
@@ -799,8 +828,9 @@ Pane {
                                     Layout.alignment: Qt.AlignVCenter
                                     spacing: 9 * pane.uiScale
                                     HubText {
-                                        visible: !card.choices.length
-                                        text: card.info.reason || qsTr("Checking variants…")
+                                        visible: text.length > 0
+                                        text: card.choices.length ? card.variant.quickFit ?? ""
+                                            : card.info.reason || card.info.quickFit || ""
                                         horizontalAlignment: Text.AlignHCenter
                                     }
                                     HubSelector {
@@ -886,12 +916,19 @@ Pane {
                                         }
                                     }
                                     HubButton {
+                                        Layout.fillWidth: true
+                                        visible: !card.variant.action && !card.variant.indicators?.length
+                                        text: qsTr("Review variants")
+                                        onClicked: card.click()
+                                    }
+                                    HubButton {
                                         id: downloadButton
                                         primary: !card.variant.action
                                         icon.source: primary ? "icons/download.svg" : "icons/check.svg"
                                         Layout.fillWidth: true
                                         Layout.minimumWidth: 0
-                                        visible: !!card.variant.variant && card.variant.tab !== ModelHubModel.Downloads
+                                        visible: !!card.variant.variant && (!!card.variant.action || !!card.variant.indicators?.length)
+                                            && card.variant.tab !== ModelHubModel.Downloads
                                         enabled: !!card.variant.action || (!!card.variant.possible && !pane.detail.actionBusy)
                                         text: card.variant.action || qsTr("Download")
                                         Accessible.description: card.variant.tooltip ?? ""
@@ -910,6 +947,7 @@ Pane {
                                             confirmation.variant = card.variant.variant
                                             confirmation.summary = qsTr("%1 · %2\nTotal download size: %3")
                                                 .arg(resultRow.rowLabel).arg(card.variant.variant).arg(card.variant.size)
+                                            confirmation.risk = card.variant.risk ?? ""
                                             confirmation.open()
                                         }
                                     }
@@ -1153,6 +1191,15 @@ Pane {
                             }
                             HubButton {
                                 Layout.fillWidth: true
+                                visible: pane.discover && !!pane.detail.canVerify
+                                enabled: !pane.detail.fitBusy && !pane.detail.actionBusy
+                                text: pane.detail.fitBusy ? qsTr("Verifying fit…")
+                                    : pane.detail.checkedFit ? qsTr("Verify fit again") : qsTr("Verify fit")
+                                objectName: "modelHubVerifyFit"
+                                onClicked: pane.hub.verifyFit()
+                            }
+                            HubButton {
+                                Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 Layout.preferredWidth: 235 * pane.uiScale
                                 Layout.maximumWidth: 270 * pane.uiScale
@@ -1172,6 +1219,7 @@ Pane {
                                     confirmation.variant = pane.hub.selectedVariant
                                     confirmation.summary = qsTr("%1 · %2\nTotal download size: %3").arg(pane.detail.title)
                                         .arg(pane.selected.label).arg(pane.detail.total)
+                                    confirmation.risk = pane.detail.risk ?? ""
                                     confirmation.open()
                                 }
                             }
@@ -1225,10 +1273,14 @@ Pane {
                     }
 
                     Section {
-                        visible: pane.detail.fit !== undefined
+                        visible: pane.detail.fit !== undefined || !!pane.detail.quickFit || !!pane.detail.fitBusy
 
                         Heading {
-                            text: (pane.detail.fitBusy ?? false) ? qsTr("Assessing fit…") : pane.detail.fit?.plan ?? ""
+                            text: pane.detail.fitBusy ? qsTr("Assessing fit…") : pane.detail.fit?.plan ?? pane.detail.quickFit ?? ""
+                        }
+                        HubText {
+                            visible: !!pane.detail.quickFit && !pane.detail.fitBusy
+                            text: qsTr("The quick estimate uses package size. Verify fit checks the selected variant’s GGUF metadata against your device and workload.")
                         }
                         Repeater {
                             model: pane.detail.fit?.memory ?? []
@@ -1376,18 +1428,34 @@ Pane {
         property string revision
         property string variant
         property string summary
+        property string risk
+        onOpened: riskAcknowledgement.checked = false
         anchors.centerIn: parent
         width: Math.min(pane.width - 16 * pane.uiScale, 450 * pane.uiScale)
         title: qsTr("Install model package")
         modal: true
         standardButtons: Dialog.Ok | Dialog.Cancel
-        Label {
-            width: confirmation.availableWidth
-            text: confirmation.summary + "\n" + qsTr("Revision %1").arg(confirmation.revision)
-            textFormat: Text.PlainText
-            wrapMode: Text.Wrap
+        Binding {
+            target: confirmation.standardButton(Dialog.Ok)
+            property: "enabled"
+            when: target !== null
+            value: !confirmation.risk.length || riskAcknowledgement.checked
         }
-        onAccepted: pane.hub.install(entry, revision, variant)
+        contentItem: ColumnLayout {
+            Label {
+                Layout.fillWidth: true
+                text: [confirmation.summary, qsTr("Revision %1").arg(confirmation.revision),
+                       confirmation.risk].filter(Boolean).join("\n")
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+            }
+            CheckBox {
+                id: riskAcknowledgement
+                visible: !!confirmation.risk.length
+                text: qsTr("I understand the model may fail to load")
+            }
+        }
+        onAccepted: pane.hub.install(entry, revision, variant, riskAcknowledgement.checked)
     }
 
     Dialog {

@@ -5,6 +5,7 @@
 
 #include <QCoroNetworkReply>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
@@ -14,6 +15,7 @@
 #include <QTimer>
 #include <QUrlQuery>
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <stdexcept>
@@ -35,6 +37,7 @@ constexpr int pages_per_call = 4;
 constexpr int pages_per_query = 12;
 constexpr int cached_cursors = 12;
 constexpr qsizetype max_body = 2 * 1024 * 1024;
+constexpr qsizetype max_prefix = 16 * 1024 * 1024;
 constexpr qsizetype max_link = 8192;
 
 void check_cancelled(std::stop_token cancellation)
@@ -106,11 +109,106 @@ QCoro::Task<MetadataResponse> get_metadata(QUrl url, QByteArray credential, std:
 
     response.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     response.link = reply->rawHeader("Link");
+    LFLOG_TRACE << "Hugging Face metadata HTTP " << response.status
+                << ", Qt Network error " << reply->error() << ", bytes=" << response.body.size();
     if (reply->error() != QNetworkReply::NoError && response.status == 200) {
         LFLOG_ERROR << "Hugging Face metadata: incomplete HTTP response, Qt Network error " << reply->error();
         throw std::runtime_error{"Could not retrieve complete Hugging Face metadata."};
     }
     co_return response;
+}
+
+QUrl artifact_url(const ModelPackageId &id, const QString &path)
+{
+    auto url = models_url;
+    url.setPath(u'/' + id.model.entry + "/resolve/" + id.revision + u'/' +
+        QString::fromLatin1(QUrl::toPercentEncoding(path, "/")), QUrl::StrictMode);
+    return url;
+}
+
+QCoro::Task<QByteArray> read_prefix(QUrl initial, quint64 size, qsizetype limit,
+    IModelRepository::DownloadPolicy policy, std::stop_token stop, bool allow_small_document = false)
+{
+    if (!size || limit <= 0 || limit > max_prefix)
+        co_return QByteArray{};
+    const auto length = std::min<quint64>(size, quint64(limit));
+    const auto end = QByteArray::number(length - 1);
+    QNetworkAccessManager network;
+    auto url = initial;
+    const QDeadlineTimer deadline_budget(5000);
+    for (int hop = 0; hop < 4; ++hop) {
+        check_cancelled(stop);
+        if (deadline_budget.hasExpired())
+            break;
+        const auto authorization = policy(initial, url);
+        if (!authorization)
+            break;
+
+        QNetworkRequest request(url);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
+        request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::AuthenticationReuseAttribute, QNetworkRequest::Manual);
+        request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
+        request.setRawHeader("Accept-Encoding", "identity");
+        request.setRawHeader("Range", "bytes=0-" + end);
+        if (!authorization->isEmpty())
+            request.setRawHeader("Authorization", *authorization);
+        auto *reply = network.get(request);
+        reply->setReadBufferSize(32 * 1024);
+        QByteArray data;
+        const auto status = [reply] {
+            return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        };
+        const auto accepted = [&] {
+            return hf::accepts_prefix_response(status(), reply->rawHeader("Content-Range"),
+                reply->rawHeader("Content-Encoding"), size, length,
+                reply->header(QNetworkRequest::ContentLengthHeader).toULongLong(), allow_small_document);
+        };
+        const auto abort = [reply] {
+            QMetaObject::invokeMethod(reply, &QNetworkReply::abort, Qt::QueuedConnection);
+        };
+        const auto headers = QObject::connect(reply, &QNetworkReply::metaDataChanged, reply, [&] {
+            if (!accepted() && (status() < 300 || status() >= 400))
+                abort();
+        });
+        const auto drain = [&] {
+            if (!accepted() || quint64(data.size()) > length) {
+                abort();
+                return;
+            }
+            data += reply->read(qint64(length + 1 - quint64(data.size())));
+            if (quint64(data.size()) > length)
+                abort();
+        };
+        const auto reader = QObject::connect(reply, &QNetworkReply::readyRead, reply, drain);
+        QTimer deadline;
+        deadline.setSingleShot(true);
+        QObject::connect(&deadline, &QTimer::timeout, reply, &QNetworkReply::abort);
+        deadline.start(int(std::max<qint64>(1, deadline_budget.remainingTime())));
+        {
+            const std::stop_callback cancel{stop, abort};
+            co_await reply;
+        }
+        QObject::disconnect(headers);
+        QObject::disconnect(reader);
+        if (accepted() && reply->bytesAvailable() && quint64(data.size()) <= length)
+            drain();
+        check_cancelled(stop);
+        const auto next = reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl();
+        const auto error = reply->error();
+        LFLOG_TRACE << "Hugging Face artifact prefix HTTP " << status() << ", Qt Network error "
+                    << error << ", received " << data.size() << " of " << length << " bytes";
+        const bool ok = accepted() && error == QNetworkReply::NoError && quint64(data.size()) == length;
+        reply->deleteLater();
+        if (ok)
+            co_return data;
+        if (next.isEmpty())
+            co_return QByteArray{};
+        url = url.resolved(next);
+    }
+    LFLOG_DEBUG << "Hugging Face artifact inspection stopped at redirect policy or hop limit";
+    co_return QByteArray{};
 }
 
 QString remote_sort(Sort sort)
@@ -136,13 +234,17 @@ QUrl search_url(const ModelSearchQuery &query)
         // Form-style query parsers decode a literal plus as a space.
         parameters.addQueryItem("search", QString::fromLatin1(QUrl::toPercentEncoding(query.text)));
     }
+    if (query.purpose == u"local-llama")
+        parameters.addQueryItem("apps", "llama.cpp");
     if (!query.format.isEmpty())
         parameters.addQueryItem("filter", query.format);
+    else if (query.discovery_formats.size() == 1)
+        parameters.addQueryItem("filter", query.discovery_formats.front());
     if (const auto sort = remote_sort(query.sort); !sort.isEmpty()) {
         parameters.addQueryItem("sort", sort);
         parameters.addQueryItem("direction", "-1");
     }
-    if (const auto pipeline = hf::remote_pipeline(query.capabilities); !pipeline.isEmpty())
+    if (const auto pipeline = hf::remote_pipeline(query.capabilities); query.purpose.isEmpty() && !pipeline.isEmpty())
         parameters.addQueryItem("pipeline_tag", pipeline);
     for (const auto field : {"author", "cardData", "config", "createdAt", "lastModified", "likes",
             "downloads", "downloadsAllTime", "gated", "private", "pipeline_tag", "tags",
@@ -192,7 +294,7 @@ QUrl continuation(const QUrl &original, const QByteArray &header)
 class HuggingFaceRepository final : public IModelRepository {
 public:
     HuggingFaceRepository(QByteArray credential, MetadataRequest request)
-        : credential_{std::move(credential)}, request_{request ? std::move(request) : get_metadata}
+        : credential_{std::move(credential)}, inspect_documents_{!request}, request_{request ? std::move(request) : get_metadata}
     {
         if (credential_.size() > 4096 || std::ranges::any_of(credential_, [](unsigned char ch) {
                 return ch <= 32 || ch >= 127;
@@ -205,7 +307,7 @@ public:
         return {
             hugging_face_id, "Hugging Face",
             {Sort::Relevance, Sort::Released, Sort::Created, Sort::Updated, Sort::Trending, Sort::Downloads, Sort::Likes},
-            {Filter::Name, Filter::Format, Filter::Operation, Filter::Modality},
+            {Filter::Name, Filter::Format},
             {Filter::Operation, Filter::Modality, Filter::Feature, Filter::Architecture, Filter::Alignment, Filter::Downloads},
             {"gguf", "safetensors", "onnx", "tflite"},
             {Sort::Released},
@@ -261,6 +363,8 @@ public:
                 break;
         }
         check_cancelled(cancellation);
+        if (query.purpose == u"local-llama")
+            result.coverage = Coverage::RetrievedResults;
         if (local_sort) {
             std::ranges::stable_sort(result.models, std::greater{}, &RepositoryModel::released);
             result.coverage = Coverage::RetrievedResults;
@@ -286,6 +390,34 @@ public:
         co_return std::move(listing.details);
     }
 
+    QCoro::Task<QByteArray> artifactPrefix(ModelPackageId id, ModelPackageFile file,
+        qsizetype limit, std::stop_token cancellation) override
+    {
+        check_cancelled(cancellation);
+        if (!inspect_documents_ || id.model.repository != hugging_face_id || !hf::valid_entry(id.model.entry) ||
+            !hf::valid_revision(id.revision) || !hf::valid_artifact_path(file.relative_path) ||
+            !file.bytes || *file.bytes < 25 || limit <= 0)
+            co_return QByteArray{};
+        limit = qsizetype(std::min<quint64>(quint64(limit), *file.bytes - 1));
+        const auto key = artifact_url(id, file.relative_path);
+        for (const auto &cached : prefixes_)
+            if (cached.url == key && cached.size == *file.bytes && cached.data.size() >= limit)
+                co_return cached.data.left(limit);
+        auto data = co_await read_prefix(key, *file.bytes, limit, downloadPolicy(), cancellation);
+        if (!data.isEmpty()) {
+            for (const auto &cached : prefixes_)
+                if (cached.url == key && cached.size == *file.bytes && cached.data.size() >= data.size())
+                    co_return cached.data.left(limit);
+            std::erase_if(prefixes_, [&](const auto &cached) {
+                return cached.url == key && cached.size == *file.bytes;
+            });
+            prefixes_.push_front({key, *file.bytes, data});
+            if (prefixes_.size() > 8)
+                prefixes_.pop_back();
+        }
+        co_return data;
+    }
+
     DownloadPolicy downloadPolicy() const override
     {
         return hugging_face_download_policy(credential_);
@@ -303,12 +435,15 @@ public:
             LFLOG_ERROR << "Hugging Face package is unavailable at the requested revision.";
             throw std::invalid_argument{"Hugging Face package is unavailable at the requested revision."};
         }
+        if (!listing.card_complete && std::ranges::any_of(found->layout.files, [](const auto &file) {
+                return file.role == u"projector";
+            })) {
+            LFLOG_DEBUG << "Hugging Face download manifest requires complete projector dependency evidence";
+            throw std::runtime_error{"Could not confirm the package's required projector. Retry metadata inspection."};
+        }
         ModelDownloadManifest manifest{std::move(*found), {}};
         for (const auto &file : manifest.package.layout.files) {
-            auto url = models_url;
-            const auto path = QString::fromLatin1(QUrl::toPercentEncoding(file.relative_path, "/"));
-            url.setPath(u'/' + id.model.entry + "/resolve/" + id.revision + u'/' + path, QUrl::StrictMode);
-            manifest.sources.push_back({std::move(url), listing.digests.value(file.relative_path),
+            manifest.sources.push_back({artifact_url(id, file.relative_path), listing.digests.value(file.relative_path),
                 listing.git_blob_ids.value(file.relative_path)});
         }
         check_cancelled(cancellation);
@@ -331,7 +466,7 @@ private:
     QCoro::Task<std::pair<QJsonDocument, QByteArray>> request_json(QUrl url, std::stop_token cancellation)
     {
         check_cancelled(cancellation);
-        LFLOG_TRACE << "Requesting Hugging Face metadata url=" << url.toEncoded().toStdString();
+        LFLOG_TRACE << "Requesting Hugging Face JSON metadata, listing=" << (url.path() == models_url.path());
         auto response = co_await request_(std::move(url), credential_, cancellation);
         check_cancelled(cancellation);
         if (response.status != 200) {
@@ -368,10 +503,58 @@ private:
             throw std::runtime_error{"Hugging Face returned invalid model metadata."};
         auto listing = hf::read_details(response.first.object(), id, revision);
         check_cancelled(cancellation);
+        hf::CardFacts facts;
+        if (listing.card && !listing.details.packages.empty() && inspect_documents_) {
+            const auto card_url = artifact_url({id, listing.details.revision, {}}, listing.card->relative_path);
+            const auto cached = std::ranges::find(cards_, card_url, &CachedCard::url);
+            if (cached != cards_.end()) {
+                facts = cached->facts;
+            } else {
+                auto data = co_await read_prefix(card_url, *listing.card->bytes, 64 * 1024,
+                    downloadPolicy(), cancellation, true);
+                facts = hf::read_card_facts(data, listing.runtime_modification_files);
+                listing.card_complete = quint64(data.size()) == *listing.card->bytes;
+                if (listing.card_complete) {
+                    cards_.push_front({card_url, facts});
+                    if (cards_.size() > 32)
+                        cards_.pop_back();
+                } else if (facts.requirement == ModelPackageLayout::RuntimeRequirement::None) {
+                    facts.requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+                }
+            }
+        } else if (listing.runtime_modification_files) {
+            facts.requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+        }
+        for (auto &package : listing.details.packages) {
+            if (facts.optional_projector && facts.requirement == ModelPackageLayout::RuntimeRequirement::None) {
+                std::erase_if(package.layout.files, [](const auto &file) { return file.role == u"projector"; });
+                package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::None;
+            }
+            if (facts.requirement != ModelPackageLayout::RuntimeRequirement::None)
+                package.layout.runtime_requirement = facts.requirement;
+            package.layout.required_projector_type = facts.projector_type;
+        }
+        LFLOG_DEBUG << "Hugging Face manifest assessed " << listing.details.packages.size()
+                    << " complete variants, card requirement=" << int(facts.requirement)
+                    << ", card complete=" << listing.card_complete
+                    << ", runtime modification files=" << listing.runtime_modification_files
+                    << ", optional projector=" << facts.optional_projector;
         co_return listing;
     }
 
+    struct Prefix {
+        QUrl url;
+        quint64 size;
+        QByteArray data;
+    };
+    struct CachedCard {
+        QUrl url;
+        hf::CardFacts facts;
+    };
+    std::deque<Prefix> prefixes_;
+    std::deque<CachedCard> cards_;
     QByteArray credential_;
+    bool inspect_documents_;
     MetadataRequest request_;
     std::deque<SavedCursor> cursors_;
 };

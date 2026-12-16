@@ -18,9 +18,11 @@ class ModelHubModel final : public QAbstractListModel {
     Q_OBJECT
     Q_PROPERTY(QVariantList repositories READ repositories NOTIFY repositoriesChanged)
     Q_PROPERTY(QString repository READ repository NOTIFY repositoryChanged)
+    Q_PROPERTY(QVariantList purposes READ purposes NOTIFY runtimesChanged)
+    Q_PROPERTY(QString purpose READ purpose NOTIFY purposeChanged)
     Q_PROPERTY(QString defaultFormat READ defaultFormat CONSTANT)
     Q_PROPERTY(QVariantMap defaultRules READ defaultRules CONSTANT)
-    Q_PROPERTY(QVariantMap searchOptions READ searchOptions NOTIFY repositoryChanged)
+    Q_PROPERTY(QVariantMap searchOptions READ searchOptions NOTIFY searchOptionsChanged)
     Q_PROPERTY(QVariantMap searchStatus READ searchStatus NOTIFY searchChanged)
     Q_PROPERTY(QVariantMap detail READ detail NOTIFY detailChanged)
     Q_PROPERTY(QVariantList variants READ variants NOTIFY detailChanged)
@@ -52,7 +54,9 @@ public:
 
     QVariantList repositories() const;
     QString repository() const { return repository_; }
-    QString defaultFormat() const { return QStringLiteral("gguf"); }
+    QString defaultFormat() const { return {}; }
+    QVariantList purposes() const;
+    QString purpose() const { return purpose_; }
     QVariantMap defaultRules() const;
     QVariantMap searchOptions() const;
     QVariantMap searchStatus() const;
@@ -72,19 +76,23 @@ public:
 
     Q_INVOKABLE void setActive(bool active);
     Q_INVOKABLE void setTab(int tab);
+    Q_INVOKABLE void setPurpose(const QString &value);
     Q_INVOKABLE void setRepository(const QString &key);
     Q_INVOKABLE QString sizeRangeError(const QString &minimum, const QString &maximum) const;
     Q_INVOKABLE void search(const QVariantMap &filters);
     Q_INVOKABLE void retrySearch();
+    Q_INVOKABLE void loadMore();
     Q_INVOKABLE void preview(const QString &entry, bool wanted);
     Q_INVOKABLE void openBrowser(const QString &entry);
     Q_INVOKABLE void followPackage(const QString &entry, const QString &variant);
     Q_INVOKABLE void select(const QString &key);
     Q_INVOKABLE void selectVariant(const QString &key);
+    Q_INVOKABLE void verifyFit();
     Q_INVOKABLE void setRuntime(const QString &key);
     Q_INVOKABLE void setDevice(const QString &key);
     Q_INVOKABLE void setWorkload(const QString &key, const QVariant &value);
-    Q_INVOKABLE void install(const QString &entry, const QString &revision, const QString &variant);
+    Q_INVOKABLE void install(const QString &entry, const QString &revision, const QString &variant,
+        bool riskAcknowledged = false);
     Q_INVOKABLE void controlCardDownload(const QString &target, const QString &action);
     Q_INVOKABLE void deleteDownload(const QString &packageKey);
     Q_INVOKABLE void controlDownload(const QString &action);
@@ -92,6 +100,8 @@ public:
 signals:
     void repositoriesChanged();
     void repositoryChanged();
+    void purposeChanged();
+    void searchOptionsChanged();
     void searchChanged();
     void selectionChanged();
     void detailChanged();
@@ -120,6 +130,7 @@ private:
     void refillIfNeeded();
     void refreshSelection();
     void invalidateFit();
+    ModelFitRequest discoveryFitRequest() const;
     FitTarget fitTarget(const ModelPackageId &id) const;
     void startFit();
     bool unsuitable(const QString &key) const;
@@ -129,9 +140,8 @@ private:
     QCoro::Task<void> refreshSnapshots();
     QCoro::Task<void> fetchSearch(ModelRepositoryId repository, ModelSearchQuery query, std::stop_token stop);
     QCoro::Task<void> fetchDetails(RepositoryModelId model, std::stop_token stop);
-    QCoro::Task<void> assess(QList<std::pair<QString, FitTarget>> targets,
-        ModelFitRequest request, std::stop_token stop);
-    QCoro::Task<void> enqueue(ModelPackageId package);
+    QCoro::Task<void> assess(QString variant, FitTarget target, ModelFitRequest request, std::stop_token stop);
+    QCoro::Task<void> enqueue(ModelPackageId package, ModelFitRequest request, bool riskAcknowledged);
     QCoro::Task<void> removeDownload(InstalledPackageId package, QString jobKey);
     QCoro::Task<void> control(ModelDownloadId job, QString action);
 
@@ -141,8 +151,11 @@ private:
         QString error;
     };
     void resetPreviews(bool clear);
+    bool needsInspection(const QString &entry) const;
+    bool hasUncheckedResults() const;
     void pump();
-    QCoro::Task<void> inspect(RepositoryModelId id, ModelFitRequest request, std::stop_token stop);
+    QCoro::Task<void> inspectSize(RepositoryModelId id, std::stop_token stop);
+    QString quickFit(const RepositoryModel &row, std::optional<quint64> package_size = {}) const;
     QVariantMap presentation(const RepositoryModel &row) const;
     QVariantMap card(const RepositoryModel &row) const;
     QVariantMap packageAction(const ModelPackage &package) const;
@@ -152,6 +165,7 @@ private:
     QHash<QString, Preview> previews_;
     QSet<QString> wanted_;
     QHash<QString, std::stop_source> inspecting_;
+    int remaining_size_checks_ = 0;
     int running_ = 0;
     IModelHub &hub_;
     QTimer snapshot_timer_;
@@ -172,6 +186,8 @@ private:
     QString chosen_variant_;
     QString repository_, cursor_, error_, search_error_, detail_error_, snapshot_error_;
     ModelSearchQuery query_;
+    int automatic_refills_ = 0;
+    QString purpose_;
     ModelFitRequest fit_request_;
     Tab tab_ = Discover;
     bool active_ = false, closing_ = false, repositories_loaded_ = false, runtimes_loaded_ = false;

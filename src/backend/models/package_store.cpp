@@ -327,8 +327,11 @@ public:
     {
         std::vector<ModelFitRuntime> result;
         result.reserve(runtimes_.size());
-        for (const auto &entry : runtimes_)
-            result.push_back(co_await entry.second->info());
+        for (const auto &entry : runtimes_) {
+            auto info = co_await entry.second->info();
+            info.discovery_purposes = entry.second->discoveryPurposes();
+            result.push_back(std::move(info));
+        }
         co_return result;
     }
 
@@ -336,6 +339,21 @@ public:
         std::stop_token cancellation) override
     {
         const auto adapter = repository(id);
+        if (!query.purpose.isEmpty()) {
+            bool found = false;
+            for (const auto &runtime : runtimes_) {
+                const auto purposes = runtime.second->discoveryPurposes();
+                const auto purpose = std::ranges::find(purposes, query.purpose, &ModelDiscoveryPurpose::key);
+                if (purpose != purposes.end()) {
+                    query.discovery_formats = purpose->formats;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                throw std::invalid_argument{"Unsupported model discovery purpose."};
+            LFLOG_DEBUG << "Model Hub searching runtime purpose " << qHash(query.purpose);
+        }
         co_return co_await adapter->search(std::move(query), cancellation);
     }
     QCoro::Task<RepositoryModelDetails> details(RepositoryModelId id, std::stop_token cancellation) override
@@ -361,6 +379,46 @@ public:
     QCoro::Task<ModelDownloadId> enqueueDownload(ModelPackageId package) override
     {
         return download_queue_.enqueue(std::move(package));
+    }
+    QCoro::Task<ModelDownloadId> enqueueDiscoveryDownload(ModelPackageId package,
+        ModelFitRequest request, bool risk_acknowledged) override
+    {
+        const auto runtime = std::ranges::find(runtimes_, request.runtime,
+            [](const auto &entry) { return entry.first; });
+        if (runtime == runtimes_.end() || runtime->second->discoveryPurposes().empty())
+            throw std::invalid_argument{"The discovery runtime is unavailable."};
+        const auto adapter = repository(package.model.repository);
+        auto manifest = co_await adapter->resolveDownload(package, {});
+        if (manifest.package.id != package)
+            throw std::invalid_argument{"The revision or package changed before installation."};
+        try {
+            packages::validateDownloadAdmission(QFileInfo(store_.root()).absolutePath(), manifest,
+                adapter->downloadPolicy());
+        } catch (const packages::TransferError &error) {
+            LFLOG_DEBUG << "Model Hub download admission rejected: " << error.what();
+            throw;
+        }
+        ModelFitPackage input{manifest.package.layout, {}, {}};
+        input.read_prefix = [adapter, package](ModelPackageFile file, qsizetype limit, std::stop_token stop) {
+            return adapter->artifactPrefix(package, std::move(file), limit, stop);
+        };
+        request.inspect_remote = true;
+        const auto fit = co_await runtime->second->estimateFit(std::move(input), std::move(request), {});
+        const auto comfortable = [](const std::optional<ModelMemoryFit> &value) {
+            return !value || value->status == ModelFitStatus::Fits;
+        };
+        const bool fits = fit.compatibility == Support::Supported &&
+            (fit.ram.status == ModelFitStatus::Fits ||
+             (fit.vram.status == ModelFitStatus::Fits && fit.gpu_host_ram &&
+                comfortable(fit.gpu_host_ram) && comfortable(fit.gpu_shared_memory)) ||
+             (fit.hybrid && fit.hybrid->ram.status == ModelFitStatus::Fits &&
+                fit.hybrid->vram.status == ModelFitStatus::Fits && comfortable(fit.hybrid->shared_memory)));
+        LFLOG_DEBUG << "Model Hub download admission: compatibility=" << int(fit.compatibility)
+                    << ", outside budget=" << fit.out_of_scope << ", comfortable plan=" << fits
+                    << ", risk acknowledged=" << risk_acknowledged;
+        if (fit.out_of_scope || fit.compatibility == Support::Unsupported || (!fits && !risk_acknowledged))
+            throw std::invalid_argument{"The package failed download suitability revalidation."};
+        co_return co_await download_queue_.enqueue(std::move(package));
     }
     QCoro::Task<void> pauseDownload(ModelDownloadId job) override
     {
@@ -407,6 +465,11 @@ public:
                     throw std::invalid_argument{"Model fit metadata does not match the requested revision and variant."};
                 input = ModelFitPackage{std::move(manifest.package.layout), {}, {}};
             }
+            const auto adapter = repository(remote->model.repository);
+            input->read_prefix = [adapter, id = *remote](ModelPackageFile file, qsizetype limit,
+                                     std::stop_token stop) {
+                return adapter->artifactPrefix(id, std::move(file), limit, stop);
+            };
         } else {
             input = co_await store_.resolveFit(std::get<InstalledPackageId>(package));
         }

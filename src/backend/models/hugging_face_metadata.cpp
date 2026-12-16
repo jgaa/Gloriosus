@@ -6,6 +6,7 @@
 #include <QTimeZone>
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace gloriosus::repositories::hugging_face {
@@ -338,6 +339,60 @@ const Projector *associated_projector(const QString &stem, const QSet<QString> &
 
 } // namespace
 
+bool accepts_prefix_response(int status, const QByteArray &range, const QByteArray &encoding,
+    quint64 declared_size, quint64 requested_size, quint64 content_length, bool small_document)
+{
+    if (!requested_size || requested_size > declared_size || (!encoding.isEmpty() && encoding != "identity"))
+        return false;
+    if (status == 206)
+        return range == "bytes 0-" + QByteArray::number(requested_size - 1) + '/' + QByteArray::number(declared_size);
+    return status == 200 && small_document && requested_size == declared_size && content_length == requested_size;
+}
+
+CardFacts read_card_facts(const QByteArray &data, bool has_modification_files)
+{
+    using Requirement = ModelPackageLayout::RuntimeRequirement;
+    CardFacts result;
+    if (data.isEmpty()) {
+        if (has_modification_files)
+            result.requirement = Requirement::Unresolved;
+        return result;
+    }
+    static const QRegularExpression modification{QStringLiteral(
+        "\\b(?:requires?|required|must|only works|needs?)\\b.{0,220}"
+        "\\b(?:patch(?:ed)?|fork|unmerged|custom (?:op|operator))\\b"
+        "|\\b(?:patch|fork|custom operator)\\b.{0,100}\\b(?:required|mandatory)\\b")};
+    static const QRegularExpression runtime_version{QStringLiteral(
+        "\\b(?:requires?|required|must|only works|needs?)\\b.{0,220}"
+        "\\b(?:newer|nightly|latest|commit)\\b")};
+    static const QRegularExpression exception{QStringLiteral(
+        "\\b(?:optional|already (?:integrated|merged|included)|no patch (?:is )?(?:needed|required))\\b")};
+    static const QRegularExpression projector_type{QStringLiteral(
+        "unknown projector type:\\s*([a-z0-9_.-]{1,48})")};
+    for (const auto &raw : data.split('\n')) {
+        const auto line = QString::fromUtf8(raw.left(1024)).toLower();
+        if (line.contains(u"optional") && line.contains(u"projector"))
+            result.optional_projector = true;
+        const bool version_requirement = (line.contains(u"llama.cpp") || line.contains(u"ggml")) &&
+            runtime_version.match(line).hasMatch();
+        if (exception.match(line).hasMatch() || (!version_requirement && !modification.match(line).hasMatch()))
+            continue;
+        if (line.contains(u"fork") && !line.contains(u"upstream"))
+            result.requirement = Requirement::ExternalModification;
+        else if (result.requirement == Requirement::None)
+            result.requirement = Requirement::Unresolved;
+        const auto match = projector_type.match(line);
+        if (match.hasMatch())
+            result.projector_type = match.captured(1);
+    }
+    return result;
+}
+
+bool valid_artifact_path(const QString &path)
+{
+    return valid_path(path);
+}
+
 bool valid_entry(const QString &entry)
 {
     static const QRegularExpression pattern{QStringLiteral(
@@ -461,8 +516,7 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         QRegularExpression::CaseInsensitiveOption};
     static const QRegularExpression auxiliary{QStringLiteral(
         "(?:^|[/._ -])(adapter|adapters|lora|loras|mmproj|projector|tokenizer|vocab|imatrix|"
-        "controlnet|control[._ -]vector|vae|unet|text[._ -]encoder|draft|embedding|clip)(?:$|[/._ -])"
-        "|(?:^|/)mtp(?:$|[/._ -])"),
+        "controlnet|control[._ -]vector|vae|unet|text[._ -]encoder|draft|dspark|mtp|nextn|embedding|clip|output[._ -]tensor)(?:$|[/._ -])"),
         QRegularExpression::CaseInsensitiveOption};
     static const QRegularExpression malformed_shard{QStringLiteral("-[0-9]+-of-[0-9]+$"),
         QRegularExpression::CaseInsensitiveOption};
@@ -478,19 +532,28 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         if (!valid_path(path) || seen.contains(path))
             throw std::runtime_error{"Hugging Face returned invalid or duplicate repository file paths."};
         seen.insert(path);
-        const auto format = file_format(path.toLower());
-        if (format.isEmpty())
-            continue;
+        const auto lower = path.toLower();
+        const auto format = file_format(lower);
         const auto lfs = file.value("lfs").toObject();
         auto bytes = count(file.value("size"));
         if (!bytes)
             bytes = count(lfs.value("size"));
+        if (lower == u"readme.md" && bytes)
+            result.card = ModelPackageFile{path, "card", bytes};
+        if (lower.endsWith(u".patch") || lower.endsWith(u".diff"))
+            result.runtime_modification_files = true;
+        if (format.isEmpty()) {
+            details.other_format_files.push_back({QStringLiteral("repository file"), path, bytes});
+            continue;
+        }
         if (format != "gguf" || library == "diffusers") {
             details.other_format_files.push_back({format, path, bytes});
             continue;
         }
-        if (library == "peft" || bytes == 0)
+        if (library == "peft" || bytes == 0) {
+            details.other_format_files.push_back({"auxiliary GGUF", path, bytes});
             continue;
+        }
         const auto hash = lfs.value("sha256").toString();
         if (hash.size() == 64 && sha256.match(hash).hasMatch()) {
             result.digests.insert(path, QByteArray::fromHex(hash.toLatin1()));
@@ -506,10 +569,13 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
         const auto projector = projector_family(stem.mid(dir.size()));
         if (projector) {
             projectors.push_back({{path, "projector", bytes}, dir + *projector});
+            details.other_format_files.push_back({"projector", path, bytes});
             continue;
         }
-        if (auxiliary.match(stem).hasMatch())
+        if (auxiliary.match(stem).hasMatch()) {
+            details.other_format_files.push_back({"auxiliary GGUF", path, bytes});
             continue;
+        }
 
         const auto split = shards.match(stem);
         if (!split.hasMatch() && malformed_shard.match(stem).hasMatch())
@@ -536,16 +602,35 @@ ListingDetails read_details(const QJsonObject &object, const RepositoryModelId &
     const auto architecture = gguf.value("architecture").toString().toLower().left(80);
     for (auto it = weights.cbegin(); it != weights.cend(); ++it) {
         const auto &group = it.value();
-        if (group.invalid || group.parts.size() != group.count)
+        quint64 size = 0;
+        bool complete = !group.invalid && group.parts.size() == group.count;
+        for (const auto &part : group.parts) {
+            if (!part.bytes || !*part.bytes || *part.bytes > std::numeric_limits<quint64>::max() - size) {
+                complete = false;
+                break;
+            }
+            size += *part.bytes;
+        }
+        if (!complete) {
+            for (const auto &part : group.parts)
+                details.other_format_files.push_back({"incomplete GGUF", part.relative_path, part.bytes});
             continue;
+        }
         const auto dir = directory(it.key());
         const auto stem = it.key().mid(dir.size());
         ModelPackage package{{id, details.revision, group.parts.first().relative_path}, stem,
             {"gguf", architecture, quantization(stem), {}}};
         for (const auto &part : group.parts)
             package.layout.files.push_back(part);
-        if (const auto *projector = associated_projector(it.key(), families.value(dir), projectors))
-            package.layout.files.push_back(projector->file);
+        if (const auto *projector = associated_projector(it.key(), families.value(dir), projectors)) {
+            if (projector->file.bytes && *projector->file.bytes &&
+                *projector->file.bytes <= std::numeric_limits<quint64>::max() - size)
+                package.layout.files.push_back(projector->file);
+            else
+                package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+        } else if (!projectors.empty()) {
+            package.layout.runtime_requirement = ModelPackageLayout::RuntimeRequirement::Unresolved;
+        }
         details.packages.push_back(std::move(package));
     }
     return result;

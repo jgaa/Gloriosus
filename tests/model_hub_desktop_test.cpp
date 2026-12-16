@@ -5,6 +5,7 @@
 #include <QCoroTimer>
 #include <QColor>
 #include <QGuiApplication>
+#include <QLocale>
 #include <QQmlComponent>
 #include <QQmlEngine>
 #include <QQmlExtensionPlugin>
@@ -86,12 +87,17 @@ public:
                 co_return RepositoryModelPage{{}, "last"};
             co_return RepositoryModelPage{{model("one"), model("two")}};
         }
+        if (query.text == u"size-batches") {
+            co_return RepositoryModelPage{{model("large-a"), model("large-b"), model("large-c"),
+                model("large-d"), model("large-e"), model("large-f"), model("one")}};
+        }
         RepositoryModelPage result{{model("one"), model("two")}, {}, RepositoryModelPage::Coverage::RetrievedResults};
         co_return result;
     }
 
     QCoro::Task<RepositoryModelDetails> details(RepositoryModelId id, std::stop_token stop) override
     {
+        ++detail_requests;
         if (id.entry == u"two" && slow_details) {
             QTimer timer;
             timer.setSingleShot(true);
@@ -148,6 +154,9 @@ public:
             runtimes.push_back({"fixture", "Fixture fit", {{"gpu", "Fixture GPU", false}},
                 {{"context", "Total context", {}, {{"type", "integer"}, {"minimum", 1}, {"maximum", 65536}},
                   {}, {}, Support::Supported}}});
+            runtimes.back().discovery_purposes = {{"fixture-purpose", "Local generation", {QStringLiteral("gguf")}}};
+            runtimes.back().ram_bytes = 92ULL * 1024 * 1024 * 1024;
+            runtimes.back().default_ram_budget_bytes = 90ULL * 1024 * 1024 * 1024;
         }
         co_return runtimes;
     }
@@ -185,6 +194,7 @@ public:
     RepositoryModel model(QString entry) const
     {
         RepositoryModel result{.id = {repo, entry}, .name = entry, .publisher = "Fixture publisher"};
+        result.total_parameters = 9'000'000'000ULL;
         if (entry == "one")
             result.web_page = QUrl{"https://huggingface.co/one"};
         return result;
@@ -196,6 +206,7 @@ public:
     bool runtime;
     bool slow_details = true, search_cancelled = false, details_cancelled = false;
     int fit_requests = 0;
+    int detail_requests = 0;
     int page_attempts = 0;
     ModelSearchQuery last_query;
     std::vector<InstalledModelPackage> packages{{installed, "Verified external package",
@@ -245,9 +256,14 @@ QCoro::Task<void> desktop()
     expect(QMetaObject::invokeMethod(hub, "clicked"), "Could not select Models Hub");
     expect(item->isVisible() && settings->property("section").toString() == "hub",
         "Selecting Models Hub did not show the Hub pane");
-    co_await until([&] { return model.rowCount() == 2; }, "Initial repository browse failed");
+    co_await until([&] { return model.rowCount() == 2; }, "Listing candidates should appear before any fit verification");
+    expect(service.detail_requests == 0 && service.fit_requests == 0,
+        "Browsing fetched per-model metadata or requested detailed fit");
+    expect(model.data(model.index(0), model.roleNames().key("rowCard")).toMap().value("quickFit").toString().contains("likely fits"),
+        "The 9B listing should show a likely RAM fit with a 90 GiB budget");
 
-    expect(service.last_query.format == "gguf", "Initial search must filter for GGUF");
+    expect(service.last_query.purpose == "fixture-purpose" && service.last_query.format.isEmpty(),
+        "Initial search did not use the integration scope.");
     const auto defaults = service.last_query.capabilities;
     expect(defaults.size() == 2 && defaults.front().input == Modality::Text && !defaults.front().output &&
         defaults.back().output == Modality::Text && !defaults.back().input &&
@@ -262,7 +278,8 @@ QCoro::Task<void> desktop()
         model.selectedKey() == "one", "Browser failure lost the selection or was not reported");
     model.select("");
     model.search({{"rules", QVariantMap{}}});
-    expect(service.last_query.capabilities.empty() && service.last_query.format.isEmpty(),
+    expect(service.last_query.capabilities.empty() && service.last_query.format.isEmpty() &&
+        service.last_query.purpose == "fixture-purpose",
         "Clearing the filters restored a default rule");
     const auto sorts = model.searchOptions().value("sorts").toList();
     expect(sorts.size() == 2 && sorts.back().toMap().value("label") == "Weekly downloads",
@@ -271,24 +288,48 @@ QCoro::Task<void> desktop()
     model.search({{"sort", int(ModelSearchSort::Likes)}, {"downloads", "100"}, {"architecture", 1},
         {"uncensored", 1}, {"abliterated", 2}, {"operation", int(Operation::Generate)}, {"output", int(Modality::Image)}});
     co_await until([&] { return service.search_cancelled; }, "Superseded search was not cancelled");
-    expect(model.rowCount() == 2 && !service.last_query.capabilities.empty() && service.last_query.sort == ModelSearchSort::Created &&
+    co_await until([&] { return model.rowCount() == 2; }, "Listing results were not restored after filtering");
+    expect(!service.last_query.capabilities.empty() && service.last_query.sort == ModelSearchSort::Created &&
         service.last_query.minimum_downloads == 100 && service.last_query.architecture == ModelArchitecture::MixtureOfExperts &&
         service.last_query.uncensored == ModelFilterMatch::Require && service.last_query.abliterated == ModelFilterMatch::Exclude &&
         service.last_query.capabilities.front().output == Modality::Image &&
         model.searchStatus().value("partial").toBool(), "Filters, coverage or sort fallback were lost");
 
+    model.setShowUnsuitable(true);
     model.select("two");
     model.select("one");
+    model.setShowUnsuitable(false);
     co_await until([&] { return service.details_cancelled; }, "Superseded detail was not cancelled");
-    expect(model.detail().value("title") == "one" && model.variants().size() == 3 && model.recommendedVariant() == "gpu",
-        "Details accepted a stale result or failed to hide an unsuitable variant");
+    expect(model.detail().value("title") == "one" && model.variants().size() == 4 &&
+        !model.detail().value("possible").toBool() && service.fit_requests == 0,
+        "Opening a manifest should show unverified variants without detailed fit requests");
+    model.selectVariant("gpu");
+    model.verifyFit();
+    co_await until([&] { return model.recommendedVariant() == "gpu"; }, "Verification did not confirm the selected GPU variant");
+    expect(service.fit_requests == 1 && model.detail().value("possible").toBool(),
+        "Verification should inspect only the selected variant and enable its download");
+    model.selectVariant("too-large");
+    model.verifyFit();
+    co_await until([&] { return model.detail().value("checkedFit").toBool(); }, "Oversized variant verification did not finish");
+    model.selectVariant("gpu");
+    expect(model.variants().size() == 3, "The confirmed oversized variant was not hidden");
     model.setShowUnsuitable(true);
     expect(model.variants().size() == 4, "Unsuitable override failed");
     model.setShowUnsuitable(false);
     model.setDevice("gpu");
     model.setWorkload("context", "8192");
-    expect(model.recommendedVariant() == "hybrid", "A feasible hybrid should outrank an unknown or exceeding GPU plan");
+    expect(model.recommendedVariant().isEmpty() && service.fit_requests == 2,
+        "Changing workload should invalidate verification without reading GGUF data");
+    model.selectVariant("gpu");
+    model.verifyFit();
+    co_await until([&] { return model.detail().value("checkedFit").toBool(); }, "GPU recheck did not finish");
+    model.selectVariant("hybrid");
+    model.verifyFit();
+    co_await until([&] { return model.recommendedVariant() == "hybrid"; }, "Hybrid fit was not verified");
+    model.setShowUnsuitable(true);
     model.selectVariant("unknown");
+    model.verifyFit();
+    co_await until([&] { return model.detail().value("checkedFit").toBool(); }, "Unknown fit check did not finish");
     expect(model.selectedVariant() == "unknown" &&
         model.detail().value("fit").toMap().value("plan") == "Fit unknown", "Unknown fit should remain selectable");
 
@@ -304,6 +345,7 @@ QCoro::Task<void> desktop()
     expect(item->property("compact").toBool() && model.selectedKey() == "one" && model.selectedVariant() == "unknown" &&
         model.detail().value("fit") == before && service.fit_requests == requests,
         "Theme, scale or model events changed the selection or fit");
+    model.selectVariant("hybrid");
     model.install("one", "immutable-revision", "hybrid");
     co_await until([&] { return model.detail().value("state") == "Downloading"; }, "Install did not create a visible job");
     expect(service.jobs.front().package.variant == "hybrid" && model.detail().value("remaining").isValid(),
@@ -318,30 +360,46 @@ QCoro::Task<void> desktop()
     restarted.jobs = service.jobs;
     ModelHubModel after_restart{restarted, events};
     after_restart.setActive(true);
-    expect(after_restart.rowCount() == 2 && after_restart.runtimes().isEmpty(),
-        "Discover depended on an embedded fit runtime");
+    expect(after_restart.rowCount() == 0 && after_restart.runtimes().isEmpty() &&
+        after_restart.purpose().isEmpty(), "Discover must explain an empty integration scope.");
     expect(!after_restart.sizeRangeError("2", "1").isEmpty() && after_restart.sizeRangeError("", "1").isEmpty(),
         "Size filter accepted reversed bounds or rejected an optional limit.");
-    after_restart.setShowUnsuitable(true);
-    after_restart.search({{"minSize", "1"}});
-    after_restart.preview("one", true);
-    co_await until([&] { return after_restart.rowCount() == 1; },
-        "Show unsuitable bypassed the explicit minimum package size.");
-    after_restart.preview("one", false);
-    after_restart.setShowUnsuitable(false);
-    after_restart.search({{"text", "paged"}});
-    expect(after_restart.canFetchMore() && !after_restart.canFetchMore(after_restart.index(0)),
+
+    Fixture paged_service{events};
+    ModelHubModel paged{paged_service, events};
+    paged.setActive(true);
+    paged.setShowUnsuitable(true);
+    paged.search({{"text", "paged"}});
+    expect(paged.canFetchMore() && !paged.canFetchMore(paged.index(0)),
         "Only the root of a paged result should offer more rows");
-    after_restart.preview("one", true);
-    co_await until([&] { return !after_restart.searchStatus().value("error").toString().isEmpty(); },
+    paged.preview("one", true);
+    co_await until([&] { return !paged.searchStatus().value("error").toString().isEmpty(); },
         "Reaching the last card did not request another page");
-    expect(!after_restart.canFetchMore() && after_restart.rowCount() == 1 && restarted.page_attempts == 1,
+    expect(!paged.canFetchMore() && paged.rowCount() == 1 && paged_service.page_attempts == 1,
         "An offline continuation should keep existing results and wait for Retry");
-    after_restart.retrySearch();
-    co_await until([&] { return after_restart.rowCount() == 2; }, "An empty page stopped automatic pagination");
-    expect(!after_restart.canFetchMore() && restarted.last_query.cursor == "last" && restarted.page_attempts == 2,
+    paged.retrySearch();
+    co_await until([&] { return paged.rowCount() == 2; }, "An empty page stopped automatic pagination");
+    expect(!paged.canFetchMore() && paged_service.last_query.cursor == "last" && paged_service.page_attempts == 2,
         "Retry lost the continuation or pagination did not stop at the last page");
-    after_restart.preview("one", false);
+    co_await paged.shutdown();
+
+    Fixture batch_service{events};
+    ModelHubModel batch{batch_service, events};
+    batch.setActive(true);
+    batch.search({{"text", "size-batches"}, {"maxSize", QLocale().toString(3e-8, 'f', 8)}});
+    co_await until([&] {
+        const auto status = batch.searchStatus();
+        return !status.value("busy").toBool() && status.value("checked").toInt() == 4;
+    }, "The size filter did not stop after its first batch");
+    expect(batch.rowCount() == 0 && batch.searchStatus().value("more").toBool(),
+        "Unchecked candidates should be available even without a repository continuation");
+    batch.loadMore();
+    co_await until([&] { return batch.rowCount() == 1 && !batch.searchStatus().value("busy").toBool(); },
+        "Load more did not find the suitable candidate in the retrieved results");
+    expect(!batch.searchStatus().value("more").toBool() && batch_service.fit_requests == 0,
+        "Size filtering should use only manifests and stop once results are exhausted");
+    co_await batch.shutdown();
+
     after_restart.setTab(ModelHubModel::Installed);
     co_await until([&] { return after_restart.rowCount() == 1; }, "No installed inventory without a fit runtime");
     after_restart.select(key(restarted.installed.value));

@@ -4,10 +4,17 @@
 #include "gloriosus.h"
 
 #include <QJsonObject>
+#include <QStringList>
 #include <optional>
 #include <vector>
 
 namespace gloriosus {
+
+struct ModelDiscoveryPurpose {
+    QString key;
+    QString name;
+    QStringList formats;
+};
 
 /** @brief Public runtime and the devices it can assess. */
 struct ModelFitRuntime {
@@ -23,12 +30,16 @@ struct ModelFitRuntime {
     std::vector<ParameterDescriptor> workload_parameters;
     std::optional<quint64> ram_bytes;
     QString default_device;
+    std::vector<ModelDiscoveryPurpose> discovery_purposes;
+    std::optional<quint64> default_ram_budget_bytes;
 };
 
 struct ModelFitRequest {
     QString runtime; ///< Registered local runtime key.
     QString device; ///< Backend-defined device key. Empty uses the runtime default.
     QJsonObject workload; ///< Requested settings, validated and defaulted by the runtime.
+    std::vector<Modality> required_inputs;
+    bool inspect_remote = true; ///< Permit additional bounded artifact reads.
 };
 
 enum class ModelFitStatus { Unknown, Fits, Tight, Exceeds, Unavailable };
@@ -60,7 +71,11 @@ struct ModelFitEstimate {
         bool operator==(const Hybrid &) const = default;
     };
     std::optional<Hybrid> hybrid; ///< Both estimates refer to the same placement.
+    bool compatibility_verified = false;
+    bool inspection_retryable = false;
+    QString compatibility_reason;
     bool out_of_scope = false; ///< Known incompatibility or all plausible placements exceed.
+    QString memory_reason; ///< Why the runtime could not complete its memory estimate.
     bool operator==(const ModelFitEstimate &) const = default;
 };
 

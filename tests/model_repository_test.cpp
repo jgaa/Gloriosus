@@ -128,6 +128,11 @@ public:
 class VideoFit final : public ILocalModelRuntime {
 public:
     QString key() const override { return QStringLiteral("fixture-video"); }
+    std::vector<ModelDiscoveryPurpose> discoveryPurposes() const override
+    {
+        return {{key(), "Generate video", {QStringLiteral("fixture-format")}}};
+    }
+
     QCoro::Task<ModelFitRuntime> info() const override
     {
         co_return ModelFitRuntime{key(), "Video fixture"};
@@ -164,7 +169,9 @@ void fit_dispatch()
     runtimes.push_back(std::make_unique<VideoFit>());
     auto hub = make_model_hub({}, std::move(adapters), nullptr, nullptr, std::move(runtimes));
     const auto infos = QCoro::waitFor(hub->fitRuntimes());
-    require(infos.size() == 1 && infos.front().key == "fixture-video", "Runtime registration was not exposed.");
+    require(infos.size() == 1 && infos.front().key == "fixture-video" &&
+        infos.front().discovery_purposes.front().formats == QStringList{QStringLiteral("fixture-format")},
+        "The non-GGUF integration did not expose its discovery scope.");
     const auto short_video = QCoro::waitFor(hub->estimateFit(package, {"fixture-video", {}, {{"frames", 10}}}));
     const auto long_video = QCoro::waitFor(hub->estimateFit(package, {"fixture-video", {}, {{"frames", 20}}}));
     require(short_video.compatibility == Support::Supported && short_video.ram.required_bytes == 1060 &&
@@ -382,6 +389,88 @@ QJsonObject file(const QString &name)
     return {{"rfilename", name}, {"size", 33}};
 }
 
+void runtime_discovery()
+{
+    using Requirement = ModelPackageLayout::RuntimeRequirement;
+    using gloriosus::repositories::hugging_face::read_card_facts;
+    Fixture fixture;
+    auto adapter = make_hugging_face_repository({}, fixture.transport());
+    fixture.page(R"([{"id":"owner/vision","pipeline_tag":"image-text-to-text"},{"id":"owner/text","pipeline_tag":"text-generation"}])");
+    ModelSearchQuery query;
+    query.purpose = "local-llama";
+    query.discovery_formats = {QStringLiteral("gguf")};
+    query.sort = ModelSearchSort::Downloads;
+    query.capabilities = {{Operation::Generate, Modality::Image, Modality::Text}};
+    const auto page = QCoro::waitFor(adapter->search(query, {}));
+    const QUrlQuery sent(fixture.requests.front().url);
+    require(page.models.size() == 1 && page.models.front().id.entry == "owner/vision" &&
+        page.coverage == RepositoryModelPage::Coverage::RetrievedResults && sent.queryItemValue("apps") == "llama.cpp" &&
+        sent.queryItemValue("filter") == "gguf" && sent.queryItemValue("sort") == "downloads" &&
+        !sent.hasQueryItem("pipeline_tag") && !sent.hasQueryItem("num_parameters"),
+        "Runtime scope, capability refinement or safe query serialization was lost.");
+
+    using gloriosus::repositories::hugging_face::accepts_prefix_response;
+    require(accepts_prefix_response(206, "bytes 0-127/4096", {}, 4096, 128, 128, false) &&
+        !accepts_prefix_response(200, {}, {}, 4096, 128, 4096, false) &&
+        !accepts_prefix_response(206, "bytes 0-127/9999", {}, 4096, 128, 128, false) &&
+        !accepts_prefix_response(206, "bytes 0-127/4096", "gzip", 4096, 128, 128, false) &&
+        accepts_prefix_response(200, {}, {}, 64, 64, 64, true), "Ignored or invalid byte ranges were accepted.");
+
+    const auto required = read_card_facts(
+        "Requires llama.cpp commit abc with repo.patch. Unpatched runtime: unknown projector type: custom_proj", true);
+    require(required.requirement == Requirement::Unresolved && required.projector_type == "custom_proj",
+        "A mandatory runtime change was missed.");
+    require(read_card_facts("The projector is optional.", true).optional_projector &&
+        read_card_facts("Optional patch for an older fork.", true).requirement == Requirement::None &&
+        read_card_facts("The patch is already integrated.", true).requirement == Requirement::None &&
+        read_card_facts("Requires a newer llama.cpp commit.", false).requirement == Requirement::Unresolved &&
+        read_card_facts("Requires the latest Transformers release.", false).requirement == Requirement::None &&
+        read_card_facts({}, true).requirement == Requirement::Unresolved,
+        "Optional, integrated and unresolved runtime changes were conflated.");
+}
+
+void captured_manifests()
+{
+    namespace hf = gloriosus::repositories::hugging_face;
+    using Requirement = ModelPackageLayout::RuntimeRequirement;
+    const ModelRepositoryId repo{QUuid::createUuid()};
+    const RepositoryModelId deepseek{repo, "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF"};
+    const auto revision = QStringLiteral("b2a70d8f89091a067b597504f0c937904c83813a");
+    const qint64 shard_sizes[] = {
+        5779232, 455086304, 84482513692, 37857465952, 37282531776, 36755743168, 26039645760
+    };
+    QJsonArray files{QJsonObject{{"rfilename", "DeepSeek-V4.1-Flash-1214-DSpark.gguf"}, {"size", qint64(8506279680)}}};
+    for (int i = 0; i < 7; ++i) {
+        const auto path = QStringLiteral("IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-%1-of-00007.gguf")
+            .arg(i + 1, 5, 10, QLatin1Char('0'));
+        files.append(QJsonObject{{"rfilename", path}, {"size", shard_sizes[i]}});
+    }
+    const auto deepseek_listing = hf::read_details({{"id", deepseek.entry}, {"sha", revision}, {"siblings", files}},
+        deepseek, revision);
+    const auto &packages = deepseek_listing.details.packages;
+    require(packages.size() == 1 && packages.front().layout.files.size() == 7 &&
+        deepseek_listing.details.other_format_files.size() == 1, "The DSpark companion became a primary variant.");
+    quint64 complete_size = 0;
+    for (const auto &part : packages.front().layout.files)
+        complete_size += part.bytes.value();
+    require(complete_size == 222878765884, "The captured DeepSeek variant lost a required shard.");
+
+    const RepositoryModelId svg{repo, "Xylolabs/Unlimited-SVG-GGUF"};
+    const auto svg_revision = QStringLiteral("7ec2f94f86c515b4afdbacbd4b5a5ac4b325ca0c");
+    const QJsonArray svg_files{
+        QJsonObject{{"rfilename", "Unlimited-SVG-Q5_K_M.gguf"}, {"size", qint64(2219057440)}},
+        QJsonObject{{"rfilename", "llama.cpp-unlimited-svg.patch"}, {"size", 14277}},
+        QJsonObject{{"rfilename", "mmproj-Unlimited-SVG-BF16.gguf"}, {"size", 867582080}},
+        QJsonObject{{"rfilename", "mmproj-Unlimited-SVG-Q8_0.gguf"}, {"size", 501918336}}
+    };
+    const auto svg_listing = hf::read_details({{"id", svg.entry}, {"sha", svg_revision}, {"siblings", svg_files}},
+        svg, svg_revision);
+    const auto svg_card = hf::read_card_facts("Requires a patched llama.cpp commit. Unknown projector type: unlimitedsvg",
+        svg_listing.runtime_modification_files);
+    require(svg_listing.details.packages.size() == 1 && svg_card.requirement == Requirement::Unresolved &&
+        svg_card.projector_type == "unlimitedsvg", "The captured SVG projector requirement was lost.");
+}
+
 void package_expansion()
 {
     Fixture fixture;
@@ -394,15 +483,16 @@ void package_expansion()
         file("broken/Gap-00001-of-00003.gguf"), file("broken/Gap-00003-of-00003.gguf"),
         file("ambiguous/Single.Q8_0.gguf"), file("ambiguous/mmproj-f16.gguf"),
         file("ambiguous/mmproj-f32.gguf"), file("adapter_model.gguf"), file("projector.gguf"),
-        file("MTP/Model-Q5_K.gguf"), file("mtp-Model-Q4_K.gguf"),
+        file("MTP/Model-Q5_K.gguf"), file("mtp-Model-Q4_K.gguf"), file("Model-DSpark.gguf"),
         file("unet/diffusion_model.gguf"), file("aux/control-vector.gguf"), file("aux/model-mmproj-external.gguf"),
         file("aux/model.safetensors"), file("aux/vocab.txt"), file("aux/model_index.json")
     };
     fixture.page(listing(old_revision, original));
     const auto details = QCoro::waitFor(adapter->details(id, {}));
     require(details.revision == old_revision && details.model.access == RepositoryModel::Access::Gated &&
-        details.packages.size() == 2 && details.other_format_files.size() == 1 &&
-        details.other_format_files.front().format == "safetensors", "Packages were inferred from incomplete or auxiliary files.");
+        details.packages.size() == 2 && std::ranges::any_of(details.other_format_files, [](const auto &file) {
+            return file.relative_path == "Model-DSpark.gguf" && file.format == "auxiliary GGUF";
+        }), "Packages were inferred from incomplete or auxiliary files.");
     const auto &single = details.packages.front();
     const auto &shards = details.packages.back();
     require(single.layout.files.size() == 1 && single.layout.quantization == "Q8_0" &&
@@ -438,6 +528,17 @@ void package_expansion()
     fails(adapter->details(id, {}), "denied access");
     fixture.responses.push_back({"secret from upstream", {}, 403});
     fails(adapter->details(id, {}), "denied access");
+    fixture.page(listing(old_revision, {file("Model-Q4_K-fast-00001-of-00002.gguf"),
+        file("Model-Q4_K-fast-00002-of-00002.gguf"), file("Model-Q4_K-00001-of-00002.gguf"),
+        file("Model-Q4_K-00002-of-00002.gguf")}));
+    const auto variants = QCoro::waitFor(adapter->details(id, {}));
+    require(variants.packages.size() == 2 && variants.packages[0].id != variants.packages[1].id &&
+        std::ranges::all_of(variants.packages, [](const auto &variant) {
+            return variant.layout.files.size() == 2 && variant.layout.files[0].bytes == 33 &&
+                variant.layout.files[1].bytes == 33;
+        }), "Similarly named quantizations were merged or shard sizes were lost.");
+    fixture.page(listing(old_revision, {file("Model-00001-of-00002.gguf"), file("Model-00001-of-00002.gguf")}));
+    fails(adapter->details(id, {}), "invalid or duplicate repository file paths");
     fixture.page(listing(old_revision, {file("../escape.gguf")}));
     fails(adapter->details(id, {}), "invalid or duplicate repository file paths");
 }
@@ -476,6 +577,8 @@ int main(int argc, char **argv)
         discovery_rules();
         claims_and_paging();
         continuation_and_coverage();
+        runtime_discovery();
+        captured_manifests();
         package_expansion();
         cancellation();
     } catch (const std::exception &error) {

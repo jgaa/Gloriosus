@@ -24,6 +24,8 @@ using Filter = ModelSearchFilter;
 using State = ModelDownloadStatus::State;
 using Status = StatusMessages::Type;
 
+constexpr int size_check_batch = 4;
+
 QString key(const QUuid &id) { return id.toString(QUuid::WithoutBraces); }
 
 QString sort_name(Sort sort)
@@ -251,19 +253,12 @@ bool feasible(const ModelMemoryFit &fit)
     return fit.status == ModelFitStatus::Fits || fit.status == ModelFitStatus::Tight;
 }
 
-bool preliminary(const ModelFitEstimate &fit)
-{
-    // The manifest estimate retains the accounted package bytes alongside
-    // the projected runtime demand. It cannot certify runtime compatibility.
-    return fit.compatibility == Support::Unknown && fit.ram.known_bytes && fit.ram.required_bytes;
-}
-
 int placement(const ModelFitEstimate &fit)
 {
     if (fit.out_of_scope || fit.compatibility == Support::Unsupported)
         return 0;
-    if (fit.compatibility == Support::Supported || preliminary(fit)) {
-        if (feasible(fit.vram) && (!fit.gpu_host_ram || feasible(*fit.gpu_host_ram)) &&
+    if (fit.compatibility == Support::Supported) {
+        if (feasible(fit.vram) && fit.gpu_host_ram && feasible(*fit.gpu_host_ram) &&
                 (!fit.gpu_shared_memory || feasible(*fit.gpu_shared_memory)))
             return 4;
         if (fit.hybrid && feasible(fit.hybrid->ram) && feasible(fit.hybrid->vram) &&
@@ -275,6 +270,21 @@ int placement(const ModelFitEstimate &fit)
     return 1;
 }
 
+QString install_risk(const ModelFitEstimate &fit)
+{
+    const auto rank = placement(fit);
+    if (rank == 1)
+        return Tr::tr("The package has unknown compatibility or memory requirements. It may fail to load.");
+    const auto tight = [](const std::optional<ModelMemoryFit> &value) {
+        return value && value->status == ModelFitStatus::Tight;
+    };
+    if ((rank == 2 && fit.ram.status == ModelFitStatus::Tight) ||
+        (rank == 3 && (tight(fit.hybrid->ram) || tight(fit.hybrid->vram) || tight(fit.hybrid->shared_memory))) ||
+        (rank == 4 && (tight(fit.vram) || tight(fit.gpu_host_ram) || tight(fit.gpu_shared_memory))))
+        return Tr::tr("This placement is close to its memory budget. The model may fail to load.");
+    return {};
+}
+
 QString plan(const ModelFitEstimate &fit)
 {
     switch (placement(fit)) {
@@ -284,7 +294,7 @@ QString plan(const ModelFitEstimate &fit)
     case 0: return fit.compatibility == Support::Unsupported ? Tr::tr("Incompatible with this runtime")
                                                             : Tr::tr("No placement fits");
     default:
-        if (preliminary(fit) && fit.ram.status == ModelFitStatus::Exceeds)
+        if (fit.ram.status == ModelFitStatus::Exceeds)
             return Tr::tr("Estimated CPU demand exceeds budget");
         return Tr::tr("Fit unknown");
     }
@@ -296,7 +306,7 @@ QString memory(const ModelMemoryFit &fit)
     if (fit.required_bytes)
         text += Tr::tr(" · %1 estimated").arg(bytes(*fit.required_bytes));
     else if (fit.known_bytes)
-        text += Tr::tr(" · %1 accounted for").arg(bytes(*fit.known_bytes));
+        text += Tr::tr(" · %1 known subtotal").arg(bytes(*fit.known_bytes));
     if (fit.budget_bytes)
         text += Tr::tr(" · %1 budget").arg(bytes(*fit.budget_bytes));
     return text;
@@ -354,10 +364,14 @@ QVariantMap fit_details(const ModelFitEstimate &fit, const ModelFitRuntime *runt
         confidence = Tr::tr("The estimated demand or a conservative lower bound exceeds the available budgets.");
     else if (fit.ram.status == ModelFitStatus::Unavailable && fit.vram.status == ModelFitStatus::Unavailable)
         confidence = Tr::tr("This runtime or device is unavailable for assessment.");
-    else if (preliminary(fit))
-        confidence = Tr::tr("Approximate, low confidence. Includes the complete package, estimated cache and runtime overhead. Tensor placement and runtime support are unverified.");
-    else if (placement(fit) == 1)
-        confidence = Tr::tr("Available metadata or device information is insufficient to confirm a placement.");
+    else if (placement(fit) == 1) {
+        if (!fit.memory_reason.isEmpty())
+            confidence = fit.memory_reason;
+        else if (feasible(fit.ram))
+            confidence = Tr::tr("The estimated CPU memory fits the budget. Runtime compatibility is still unconfirmed.");
+        else
+            confidence = Tr::tr("Available metadata or device information is insufficient to confirm a placement.");
+    }
 
     QString device = fit.device;
     if (runtime) {
@@ -365,6 +379,10 @@ QVariantMap fit_details(const ModelFitEstimate &fit, const ModelFitRuntime *runt
         if (match != runtime->devices.end())
             device = match->name;
     }
+    if (fit.compatibility_verified && fit.compatibility == Support::Supported)
+        confidence = Tr::tr("Compatibility verified for this runtime build and purpose.") + u' ' + confidence;
+    if (!fit.compatibility_reason.isEmpty())
+        confidence = fit.compatibility_reason + u' ' + confidence;
     return {{"plan", plan(fit)}, {"memory", rows}, {"hybrid", hybrid.join(Tr::tr(" · "))}, {"device", device},
         {"workload", workload.join(Tr::tr(" · "))}, {"confidence", confidence}};
 }
@@ -445,14 +463,14 @@ void ModelHubModel::setActive(bool active)
     invalidateSnapshots(true, true);
     if (!repositories_loaded_)
         track(loadRepositories());
-    else if (tab_ == Discover && results_.empty() && cursor_.isEmpty() && !repository_.isEmpty())
+    else if (tab_ == Discover && results_.empty() && cursor_.isEmpty() && !repository_.isEmpty() && !purpose_.isEmpty())
         track(fetchSearch(currentRepository()->id, query_, (search_stop_ = std::stop_source{}).get_token()));
     if (!runtimes_loaded_)
         track(loadRuntimes());
     if (!selectedKey().isEmpty()) {
         if (tab_ == Discover && !details_)
             refreshSelection();
-        else if (!fit_complete_)
+        else if (tab_ == Installed && !fit_complete_)
             startFit();
     }
 }
@@ -482,8 +500,12 @@ QCoro::Task<void> ModelHubModel::loadRuntimes()
         runtimes_ = co_await hub_.fitRuntimes();
         if (!closing_) {
             emit runtimesChanged();
-            if (!runtimes_.empty())
+            const auto choices = purposes();
+            if (!choices.isEmpty())
+                setPurpose(choices.front().toMap().value("value").toString());
+            else if (!runtimes_.empty())
                 setRuntime(runtimes_.front().key);
+            emit searchChanged();
         }
     } catch (const std::exception &) {
         runtimes_loaded_ = false;
@@ -601,7 +623,15 @@ QVariantMap ModelHubModel::searchOptions() const
         add(tr("Operations"), "p", operations);
     if (supports(Filter::Feature))
         add(tr("Features"), "f", features);
-    return {{"rules", rules}, {"formats", repo->formats}, {"sorts", sorts}, {"operations", operations}, {"modalities", modalities}, {"features", features},
+    auto formats = repo->formats;
+    for (const auto &runtime : runtimes_) {
+        const auto scope = std::ranges::find(runtime.discovery_purposes, purpose_, &ModelDiscoveryPurpose::key);
+        if (scope != runtime.discovery_purposes.end() && !scope->formats.isEmpty()) {
+            formats.removeIf([&](const auto &format) { return !scope->formats.contains(format); });
+            break;
+        }
+    }
+    return {{"rules", rules}, {"formats", formats}, {"sorts", sorts}, {"operations", operations}, {"modalities", modalities}, {"features", features},
         {"name", supports(Filter::Name)}, {"operation", supports(Filter::Operation)}, {"feature", supports(Filter::Feature)},
         {"modality", supports(Filter::Modality)}, {"moe", supports(Filter::Architecture)},
         {"alignment", supports(Filter::Alignment)}, {"downloads", supports(Filter::Downloads)}};
@@ -618,9 +648,44 @@ QVariantMap ModelHubModel::searchStatus() const
         ((query_.uncensored != ModelFilterMatch::Any || query_.abliterated != ModelFilterMatch::Any) &&
             local(Filter::Alignment)) ||
         (!query_.capabilities.empty() && (local(Filter::Operation) || local(Filter::Modality) || local(Filter::Feature)));
-    return {{"busy", search_busy_}, {"more", !cursor_.isEmpty()}, {"partial", partial_},
+    const bool checking = !inspecting_.isEmpty();
+    const auto checked = std::ranges::count_if(previews_, [](const auto &preview) {
+        return bool(preview.details);
+    });
+    return {{"busy", search_busy_ || checking}, {"checking", checking},
+        {"checked", int(checked)}, {"more", !cursor_.isEmpty() || hasUncheckedResults()}, {"partial", partial_},
         {"localFilters", local_filters}, {"error", search_error_},
+        {"retryInspection", std::ranges::any_of(previews_, [](const auto &preview) {
+            return !preview.details;
+        })},
         {"hidden", show_unsuitable_ ? 0 : int(unsuitable_entries_.size())}};
+}
+
+QVariantList ModelHubModel::purposes() const
+{
+    QVariantList result;
+    for (const auto &runtime : runtimes_)
+        for (const auto &purpose : runtime.discovery_purposes)
+            result << QVariantMap{{"value", purpose.key}, {"label", purpose.name}};
+    return result;
+}
+
+void ModelHubModel::setPurpose(const QString &value)
+{
+    if (purpose_ == value)
+        return;
+    for (const auto &runtime : runtimes_) {
+        if (std::ranges::find(runtime.discovery_purposes, value, &ModelDiscoveryPurpose::key) ==
+                runtime.discovery_purposes.end())
+            continue;
+        purpose_ = value;
+        LFLOG_DEBUG << "Model Hub changed discovery purpose " << qHash(value);
+        setRuntime(runtime.key);
+        emit purposeChanged();
+        emit searchOptionsChanged();
+        search(filters_);
+        return;
+    }
 }
 
 void ModelHubModel::setRepository(const QString &value)
@@ -631,6 +696,7 @@ void ModelHubModel::setRepository(const QString &value)
         return;
     repository_ = value;
     emit repositoryChanged();
+    emit searchOptionsChanged();
     search(filters_);
 }
 
@@ -657,8 +723,16 @@ QString ModelHubModel::sizeRangeError(const QString &minimum, const QString &max
 bool ModelHubModel::filterPackages(RepositoryModelDetails &details, const RepositoryModelId &model) const
 {
     std::erase_if(details.packages, [&](const auto &package) {
+        const auto *runtime = currentRuntime();
+        if (runtime) {
+            const auto scope = std::ranges::find(runtime->discovery_purposes, purpose_, &ModelDiscoveryPurpose::key);
+            if (scope != runtime->discovery_purposes.end() && !scope->formats.isEmpty() &&
+                !scope->formats.contains(package.layout.format))
+                return true;
+        }
         return package.id.model != model || package.id.revision != details.revision ||
-            package.id.revision.isEmpty() || package.id.variant.isEmpty() || package.layout.files.empty();
+            package.id.revision.isEmpty() || package.id.variant.isEmpty() || package.layout.files.empty() ||
+            (!query_.format.isEmpty() && query_.format != package.layout.format);
     });
     if (!min_size_gib_ && !max_size_gib_)
         return false;
@@ -676,7 +750,7 @@ void ModelHubModel::search(const QVariantMap &filters)
 {
     LFLOG_DEBUG << "Model Hub search, filter count=" << filters.size();
     const auto *repo = currentRepository();
-    if (!active_ || !repo)
+    if (!active_ || !repo || purpose_.isEmpty())
         return;
 
     const auto low = filters.value("minSize").toString();
@@ -690,8 +764,9 @@ void ModelHubModel::search(const QVariantMap &filters)
     const auto options = searchOptions();
     filters_ = filters;
     ModelSearchQuery request;
+    request.purpose = purpose_;
     const auto format = filters.value("format").toString();
-    if (repo->formats.contains(format))
+    if (options.value("formats").toStringList().contains(format))
         request.format = format;
     const auto rules = filters.value("rules").toMap();
     for (const auto &item : options.value("rules").toList()) {
@@ -763,9 +838,11 @@ void ModelHubModel::search(const QVariantMap &filters)
     search_stop_.request_stop();
     search_stop_ = std::stop_source{};
     query_ = request;
+    automatic_refills_ = 2;
     setError({});
     cursor_.clear();
     partial_ = false;
+    remaining_size_checks_ = size_check_batch;
     resetPreviews(true);
     results_.clear();
     unsuitable_entries_.clear();
@@ -780,7 +857,9 @@ void ModelHubModel::search(const QVariantMap &filters)
 bool ModelHubModel::canFetchMore(const QModelIndex &parent) const
 {
     return !parent.isValid() && active_ && tab_ == Discover && selectedKey().isEmpty() &&
-        !search_busy_ && search_error_.isEmpty() && !cursor_.isEmpty() && currentRepository();
+        !search_busy_ && running_ == 0 && automatic_refills_ > 0 &&
+        search_error_.isEmpty() && !cursor_.isEmpty() && currentRepository() &&
+        (!(min_size_gib_ || max_size_gib_) || (remaining_size_checks_ > 0 && !hasUncheckedResults()));
 }
 
 void ModelHubModel::fetchMore(const QModelIndex &parent)
@@ -788,14 +867,33 @@ void ModelHubModel::fetchMore(const QModelIndex &parent)
     LFLOG_TRACE << "Model Hub fetchMore";
     if (!canFetchMore(parent))
         return;
+    --automatic_refills_;
     requestPage();
 }
 
 void ModelHubModel::retrySearch()
 {
     LFLOG_DEBUG << "Model Hub retrySearch";
-    if (!search_error_.isEmpty())
+    if (!search_error_.isEmpty()) {
+        automatic_refills_ = 2;
         requestPage();
+    } else if (searchStatus().value("retryInspection").toBool()) {
+        search(filters_);
+    }
+}
+
+void ModelHubModel::loadMore()
+{
+    if (!active_ || tab_ != Discover || search_busy_ || !inspecting_.isEmpty() || !search_error_.isEmpty())
+        return;
+    automatic_refills_ = 2;
+    remaining_size_checks_ = size_check_batch;
+    if (hasUncheckedResults()) {
+        LFLOG_DEBUG << "Model Hub continuing size checks on retrieved results";
+        pump();
+    } else if (!cursor_.isEmpty()) {
+        requestPage();
+    }
 }
 
 void ModelHubModel::requestPage()
@@ -842,9 +940,13 @@ QCoro::Task<void> ModelHubModel::fetchSearch(ModelRepositoryId repository, Model
         } else {
             cursor_ = std::move(page.next_cursor);
         }
+        LFLOG_DEBUG << "Model Hub loaded " << results_.size() - previous << " candidates, "
+                    << results_.size() << " total, repository continuation=" << !cursor_.isEmpty()
+                    << ", quick fit uses listing metadata";
         if (status)
             status->update(Status::Success, tr("Loaded %n model(s) from %1", "", int(results_.size() - previous)).arg(source));
         updateRows();
+        QTimer::singleShot(0, this, &ModelHubModel::pump);
     } catch (const std::exception &) {
         if (stop.stop_requested())
             co_return;
@@ -906,12 +1008,9 @@ void ModelHubModel::refreshSelection()
             if (cached != previews_.cend() && cached->details) {
                 details_ = cached->details;
                 fits_ = cached->fits;
-                if (currentRuntime() && fits_.isEmpty() && !details_->packages.empty()) {
-                    inspecting_.take(it->id.entry).request_stop();
-                    startFit();
-                    return;
-                }
                 fit_complete_ = true;
+                if (details_->packages.empty() && (min_size_gib_ || max_size_gib_))
+                    detail_error_ = tr("No variant has a known size in the selected range.");
                 emit detailChanged();
                 return;
             }
@@ -938,20 +1037,19 @@ QCoro::Task<void> ModelHubModel::fetchDetails(RepositoryModelId model, std::stop
             throw std::runtime_error{"Unexpected model detail identity"};
         const bool outsideSize = filterPackages(details, model);
         details_ = std::move(details);
-        if (details_->packages.empty() || !currentRuntime()) {
-            const bool restricted = details_->model.access == RepositoryModel::Access::Gated ||
-                                    details_->model.access == RepositoryModel::Access::Private;
-            const auto reason = !details_->packages.empty() ? QString{} :
-                restricted ? tr("Restricted access") : tr("No installable variants");
-            previews_.insert(model.entry, Preview{details_, {}, reason});
-            if (outsideSize)
-                detail_error_ = tr("No variant has a known size in the selected range.");
-            if (details_->packages.empty() && !restricted && !outsideSize)
-                unsuitable_entries_.insert(model.entry);
-            updateRows();
-            emit searchChanged();
-        }
-        startFit();
+        const bool restricted = details_->model.access == RepositoryModel::Access::Gated ||
+                                details_->model.access == RepositoryModel::Access::Private;
+        const auto reason = !details_->packages.empty() ? QString{} :
+            restricted ? tr("Restricted access") : tr("No installable variants");
+        previews_.insert(model.entry, Preview{details_, {}, reason});
+        if (outsideSize)
+            detail_error_ = tr("No variant has a known size in the selected range.");
+        else if (details_->packages.empty() && !restricted)
+            unsuitable_entries_.insert(model.entry);
+        LFLOG_DEBUG << "Model Hub loaded manifest for " << qHash(model.entry)
+                    << ", variants=" << details_->packages.size() << ", awaiting explicit fit check";
+        updateRows();
+        emit searchChanged();
     } catch (const std::exception &) {
         if (stop.stop_requested())
             co_return;
@@ -975,10 +1073,9 @@ void ModelHubModel::updateRows()
     if (tab_ == Discover) {
         for (size_t position = 0; position < results_.size(); ++position) {
             const auto &row = results_[position];
-            // Size is an explicit filter. Show unsuitable only relaxes hardware fit.
             if (min_size_gib_ || max_size_gib_) {
                 const auto preview = previews_.constFind(row.id.entry);
-                if (preview != previews_.cend() && preview->details && preview->details->packages.empty())
+                if (preview == previews_.cend() || !preview->details || preview->details->packages.empty())
                     continue;
             }
             if (!show_unsuitable_ && unsuitable_entries_.contains(row.id.entry))
@@ -1255,7 +1352,6 @@ void ModelHubModel::setWorkload(const QString &key, const QVariant &value)
 
 void ModelHubModel::invalidateFit()
 {
-    resetPreviews(false);
     unsuitable_entries_.clear();
     for (auto it = previews_.begin(); it != previews_.end(); ++it) {
         if (!it->details)
@@ -1267,11 +1363,20 @@ void ModelHubModel::invalidateFit()
                 unsuitable_entries_.insert(it.key());
         }
     }
+    startFit();
     updateRows();
-    pump();
     emit workloadChanged();
     emit searchChanged();
-    startFit();
+}
+
+ModelFitRequest ModelHubModel::discoveryFitRequest() const
+{
+    auto request = fit_request_;
+    for (const auto &filter : query_.capabilities) {
+        if (filter.match == ModelFilterMatch::Require && filter.input)
+            request.required_inputs.push_back(*filter.input);
+    }
+    return request;
 }
 
 ModelHubModel::FitTarget ModelHubModel::fitTarget(const ModelPackageId &id) const
@@ -1284,51 +1389,58 @@ ModelHubModel::FitTarget ModelHubModel::fitTarget(const ModelPackageId &id) cons
 
 void ModelHubModel::startFit()
 {
-    LFLOG_TRACE << "Model Hub startFit";
     fit_stop_.request_stop();
     fits_.clear();
     fit_busy_ = fit_complete_ = false;
-    QList<std::pair<QString, FitTarget>> targets;
-    if (active_ && currentRuntime()) {
-        if (tab_ == Discover && details_) {
-            for (const auto &package : details_->packages)
-                targets.append({package.id.variant, fitTarget(package.id)});
-        } else if (const auto *installed = selectedInstalled(); installed && installed->available) {
-            targets.append({selectedKey(), installed->id});
-        }
-    }
-    if (!targets.isEmpty()) {
+    const auto *installed = tab_ == Installed ? selectedInstalled() : nullptr;
+    if (active_ && currentRuntime() && installed && installed->available) {
         fit_stop_ = std::stop_source{};
-        track(assess(std::move(targets), fit_request_, fit_stop_.get_token()));
+        track(assess(selectedKey(), installed->id, fit_request_, fit_stop_.get_token()));
     } else {
         emit detailChanged();
     }
 }
 
-QCoro::Task<void> ModelHubModel::assess(QList<std::pair<QString, FitTarget>> targets,
-    ModelFitRequest request, std::stop_token stop)
+void ModelHubModel::verifyFit()
 {
-    LFLOG_TRACE << "Model Hub assess";
+    const auto *package = packageForKey(selectedVariant());
+    if (!active_ || tab_ != Discover || !currentRuntime() || !package || fit_busy_ || action_busy_)
+        return;
+    chosen_variant_ = package->id.variant;
+    fit_stop_.request_stop();
+    fit_stop_ = std::stop_source{};
+    LFLOG_DEBUG << "Model Hub verifying fit on request, model=" << qHash(package->id.model.entry)
+                << ", variant=" << qHash(chosen_variant_);
+    track(assess(chosen_variant_, fitTarget(package->id), discoveryFitRequest(), fit_stop_.get_token()));
+}
+
+QCoro::Task<void> ModelHubModel::assess(QString variant, FitTarget target, ModelFitRequest request, std::stop_token stop)
+{
     fit_busy_ = true;
     emit detailChanged();
-    for (const auto &[key, target] : targets) {
-        ModelFitEstimate fit;
-        try {
-            fit = co_await hub_.estimateFit(target, request, stop);
-        } catch (const std::exception &) {
-            if (!stop.stop_requested())
-                LFLOG_ERROR << "Model Hub fit assessment failed for variant " << qHash(key);
+    ModelFitEstimate fit;
+    try {
+        fit = co_await hub_.estimateFit(std::move(target), std::move(request), stop);
+    } catch (const std::exception &) {
+        if (!stop.stop_requested()) {
+            LFLOG_ERROR << "Model Hub fit assessment failed for variant " << qHash(variant);
+            fit.inspection_retryable = true;
+            fit.memory_reason = tr("Metadata inspection failed. Verify fit again to retry.");
         }
-        if (stop.stop_requested())
-            co_return;
-        fits_.insert(key, std::move(fit));
-        emit detailChanged();
     }
+    if (stop.stop_requested())
+        co_return;
+    LFLOG_DEBUG << "Model Hub fit assessment complete, variant=" << qHash(variant)
+                << ", placement=" << placement(fit) << ", retryable=" << fit.inspection_retryable;
+    fits_.insert(variant, std::move(fit));
     fit_busy_ = false;
     fit_complete_ = true;
     if (tab_ == Discover && details_) {
-        previews_.insert(selectedKey(), Preview{details_, fits_, {}});
-        if (std::ranges::all_of(targets, [this](const auto &target) { return unsuitable(target.first); }))
+        auto &preview = previews_[selectedKey()];
+        preview.fits = fits_;
+        if (std::ranges::all_of(details_->packages, [this](const auto &package) {
+                return unsuitable(package.id.variant);
+            }))
             unsuitable_entries_.insert(selectedKey());
         else
             unsuitable_entries_.remove(selectedKey());
@@ -1371,7 +1483,7 @@ static QString recommend(const std::optional<RepositoryModelDetails> &details_, 
     for (const auto &package : details_->packages) {
         const auto fit = fits_.value(package.id.variant);
         const auto candidate = placement(fit);
-        if (!candidate)
+        if (candidate < 2 || !total(package.layout))
             continue;
         const auto size = total(package.layout);
         const auto distance = size ? (*size > median ? *size - median : median - *size)
@@ -1430,94 +1542,76 @@ void ModelHubModel::preview(const QString &entry, bool wanted)
         QTimer::singleShot(0, this, &ModelHubModel::pump);
     } else {
         wanted_.remove(entry);
-        inspecting_.take(entry).request_stop();
     }
 }
 
 void ModelHubModel::refillIfNeeded()
 {
-    if (canFetchMore() && (rows_.isEmpty() || wanted_.contains(rows_.back().value("key").toString())))
+    if (canFetchMore() && !running_ && (rows_.isEmpty() || wanted_.contains(rows_.back().value("key").toString())))
         fetchMore();
+}
+
+bool ModelHubModel::needsInspection(const QString &entry) const
+{
+    return (min_size_gib_ || max_size_gib_) && entry != selectedKey() &&
+        !inspecting_.contains(entry) && !previews_.contains(entry);
+}
+
+bool ModelHubModel::hasUncheckedResults() const
+{
+    return std::ranges::any_of(results_, [this](const auto &row) {
+        return needsInspection(row.id.entry);
+    });
 }
 
 void ModelHubModel::pump()
 {
     if (!active_ || tab_ != Discover || !currentRepository())
         return;
-    refillIfNeeded();
-    const auto entries = wanted_;
-    for (const auto &entry : entries) {
-        if (running_ >= 2)
+    // Only the explicit size filter needs background manifests. It never reads GGUF ranges.
+    for (const auto &row : results_) {
+        if (running_ >= 2 || remaining_size_checks_ == 0)
             break;
-        const auto cached = previews_.constFind(entry);
-        if (cached != previews_.cend() && (!cached->details || cached->details->packages.empty() ||
-                !currentRuntime() || !cached->fits.isEmpty()))
+        if (!needsInspection(row.id.entry))
             continue;
-        if (entry == selectedKey() || inspecting_.contains(entry) ||
-            std::ranges::none_of(results_, [&](const auto &model) { return model.id.entry == entry; }))
-            continue;
+        --remaining_size_checks_;
+        const auto stop = inspecting_[row.id.entry].get_token();
         ++running_;
-        track(inspect({currentRepository()->id, entry}, fit_request_, inspecting_[entry].get_token()));
+        emit searchChanged();
+        track(inspectSize(row.id, stop));
     }
+    refillIfNeeded();
 }
 
-QCoro::Task<void> ModelHubModel::inspect(RepositoryModelId id, ModelFitRequest request, std::stop_token stop)
+QCoro::Task<void> ModelHubModel::inspectSize(RepositoryModelId id, std::stop_token stop)
 {
-    LFLOG_TRACE << "Model Hub inspect " << qHash(id.entry);
+    LFLOG_TRACE << "Model Hub checking manifest sizes for " << qHash(id.entry);
     Preview result;
-    bool impossible = false;
     try {
-        RepositoryModelDetails details;
-        if (previews_.contains(id.entry))
-            details = *previews_.value(id.entry).details;
-        else
-            details = co_await hub_.details(id, stop);
-        if (details.model.id != id)
-            throw std::runtime_error{"Unexpected preview identity"};
-        const bool outsideSize = filterPackages(details, id);
-        if (details.packages.empty()) {
-            using Access = RepositoryModel::Access;
-            const auto restricted = details.model.access == Access::Private || details.model.access == Access::Gated;
-            impossible = !restricted && !outsideSize;
-            result.error = restricted ? tr("Restricted access") : tr("No installable variants");
-        } else if (!request.runtime.isEmpty()) {
-            impossible = true;
-            for (const auto &package : details.packages) {
-                if (stop.stop_requested())
-                    break;
-                ModelFitEstimate fit;
-                try {
-                    fit = co_await hub_.estimateFit(fitTarget(package.id), request, stop);
-                } catch (const std::exception &) {
-                    if (!stop.stop_requested()) {
-                        LFLOG_ERROR << "Model Hub preview fit failed for model " << qHash(id.entry);
-                    }
-                }
-                impossible &= placement(fit) == 0;
-                result.fits.insert(package.id.variant, std::move(fit));
-            }
+        auto details = co_await hub_.details(id, stop);
+        if (!stop.stop_requested()) {
+            if (details.model.id != id)
+                throw std::runtime_error{"Unexpected manifest identity"};
+            filterPackages(details, id);
+            result.details = std::move(details);
         }
-        result.details = std::move(details);
     } catch (const std::exception &) {
         if (!stop.stop_requested()) {
-            LFLOG_ERROR << "Model Hub preview failed for model " << qHash(id.entry);
+            LFLOG_DEBUG << "Model Hub could not retrieve sizes for " << qHash(id.entry);
+            result.error = tr("Could not retrieve variant sizes.");
         }
-        result.error = tr("Details unavailable · Open to retry");
     }
     --running_;
     if (!stop.stop_requested()) {
         inspecting_.remove(id.entry);
         previews_.insert(id.entry, std::move(result));
-        if (impossible)
-            unsuitable_entries_.insert(id.entry);
-        else
-            unsuitable_entries_.remove(id.entry);
-        QTimer::singleShot(0, this, [this] {
-            updateRows();
-            emit searchChanged();
-        });
     }
-    QTimer::singleShot(0, this, &ModelHubModel::pump);
+    QTimer::singleShot(0, this, [this, stop] {
+        if (!stop.stop_requested())
+            updateRows();
+        pump();
+        emit searchChanged();
+    });
 }
 
 QVariantMap ModelHubModel::packageAction(const ModelPackage &package) const
@@ -1654,37 +1748,67 @@ QVariantMap ModelHubModel::presentation(const RepositoryModel &row) const
             {"evidence", (metrics(row) + claims(row)).join(u'\n')}};
 }
 
+QString ModelHubModel::quickFit(const RepositoryModel &row, std::optional<quint64> package_size) const
+{
+    const auto *runtime = currentRuntime();
+    if (!runtime || !runtime->default_ram_budget_bytes || !runtime->ram_bytes)
+        return tr("RAM budget unavailable");
+    const auto override = fit_request_.workload.value("ram_budget_gib").toDouble();
+    constexpr double gib = 1024.0 * 1024 * 1024;
+    const auto budget = override > 0 ? std::min(override * gib, double(*runtime->ram_bytes))
+                                    : double(*runtime->default_ram_budget_bytes);
+    if (!package_size && !row.total_parameters)
+        return tr("Quick fit unknown · parameter count unavailable");
+    // Two bytes per total parameter is a screening assumption for the listing.
+    // Reserve half the budget for workload-dependent memory and estimation error.
+    const auto weights = package_size ? double(*package_size) : 2.0 * double(*row.total_parameters);
+    if (weights <= budget / 2 && budget > 0)
+        return tr("Quick estimate · likely fits in RAM");
+    if (package_size && weights > budget)
+        return tr("Quick estimate · package size exceeds RAM budget");
+    return tr("Quick estimate · verify memory fit");
+}
+
 QVariantMap ModelHubModel::card(const RepositoryModel &row) const
 {
     auto map = presentation(row);
     map.insert("browser", !page(row.id.entry).isEmpty());
+    map.insert("quickFit", quickFit(row));
     const auto cached = previews_.constFind(row.id.entry);
     auto description = row.description;
     if (description.isEmpty() && cached != previews_.cend() && cached->details)
         description = plain(cached->details->model.description);
     map.insert("description", description.simplified());
-    if (cached == previews_.cend())
+    if (cached == previews_.cend()) {
         return map;
+    }
     map.insert("reason", cached->error);
     if (!cached->details || cached->details->packages.empty())
         return map;
-    if (currentRuntime() && cached->fits.isEmpty()) {
-        map.insert("reason", tr("Assessing fit…"));
-        return map;
-    }
     const auto &details = *cached->details;
     QHash<QString, int> counts;
     for (const auto &package : details.packages)
         ++counts[package.layout.quantization];
     auto best = recommend(cached->details, cached->fits);
-    if (best.isEmpty())
+    if (best.isEmpty()) {
         best = details.packages.front().id.variant;
+        const auto fit = cached->fits.value(best);
+        if (cached->error.isEmpty() && cached->fits.contains(best)) {
+            auto reason = fit.compatibility_reason;
+            if (placement(fit) == 1 && !fit.memory_reason.isEmpty())
+                reason = fit.memory_reason;
+            if (reason.isEmpty() || (fit.out_of_scope && fit.compatibility != Support::Unsupported))
+                reason = plan(fit);
+            map.insert("reason", reason);
+        }
+    }
     QVariantList choices;
     for (const auto &package : details.packages) {
         const auto &variant = package.id.variant;
         const auto fit = cached->fits.value(variant);
+        const bool checked = cached->fits.contains(variant);
         const int rank = placement(fit);
-        if (!rank && !show_unsuitable_)
+        if (checked && rank == 0 && !show_unsuitable_)
             continue;
         auto choice = packageAction(package);
         const auto size = total(package.layout);
@@ -1705,8 +1829,11 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
         choice.insert("size", size_text(size));
         choice.insert("display", tr("%1 · %2").arg(choice.value("name").toString(), size_text(size)));
         choice.insert("recommended", variant == best && rank >= 2 && size.has_value());
-        choice.insert("possible", rank && size.has_value());
+        choice.insert("possible", checked && rank && size.has_value());
+        if (!checked)
+            choice.insert("quickFit", quickFit(row, size));
         choice.insert("plan", plan(fit));
+        choice.insert("risk", install_risk(fit));
         const auto &ram = rank == 3 ? fit.hybrid->ram : rank == 4 && fit.gpu_host_ram ? *fit.gpu_host_ram : fit.ram;
         const auto &gpu = rank == 3 ? fit.hybrid->vram : fit.vram;
         const auto indicator = [&](const ModelMemoryFit &usage, bool device) {
@@ -1735,8 +1862,6 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
             } else if (status == ModelFitStatus::Unknown) {
                 label = tr("? Unknown fit");
             }
-            if (preliminary(fit) && tone >= 0)
-                label = tr("≈ %1").arg(label);
             return QVariantMap{{"text", label}, {"tone", tone}, {"icon", device ? "vram" : "ram"}};
         };
         QVariantList indicators{indicator(ram, false)};
@@ -1745,7 +1870,8 @@ QVariantMap ModelHubModel::card(const RepositoryModel &row) const
             ? (fit_request_.device.isEmpty() ? runtime->default_device : fit_request_.device) : fit.device;
         if (device != u"cpu" && (!device.isEmpty() || fit.vram.budget_bytes || fit.hybrid || fit.gpu_host_ram))
             indicators << indicator(gpu, true);
-        choice.insert("indicators", indicators);
+        if (checked)
+            choice.insert("indicators", indicators);
         if (variant == best)
             choices.prepend(choice);
         else
@@ -1770,19 +1896,28 @@ QString ModelHubModel::recommendedVariant() const
 
 QString ModelHubModel::selectedVariant() const
 {
-    if (!chosen_variant_.isEmpty() && (show_unsuitable_ || !unsuitable(chosen_variant_)))
+    if (!chosen_variant_.isEmpty() && packageForKey(chosen_variant_))
         return chosen_variant_;
     const auto recommended = recommendedVariant();
     if (!recommended.isEmpty())
         return recommended;
-    return show_unsuitable_ && details_ && !details_->packages.empty() ? details_->packages.front().id.variant : QString{};
+    if (details_) {
+        const auto candidate = std::ranges::find_if(details_->packages, [this](const auto &package) {
+            return show_unsuitable_ || !unsuitable(package.id.variant);
+        });
+        if (candidate != details_->packages.end())
+            return candidate->id.variant;
+    }
+    return {};
 }
 
 void ModelHubModel::selectVariant(const QString &value)
 {
     LFLOG_DEBUG << "Model Hub selectVariant " << qHash(value);
-    if (!packageForKey(value) || (!show_unsuitable_ && unsuitable(value)))
+    if (!packageForKey(value) || value == chosen_variant_ || (!show_unsuitable_ && unsuitable(value)))
         return;
+    fit_stop_.request_stop();
+    fit_busy_ = false;
     chosen_variant_ = value;
     emit detailChanged();
 }
@@ -1794,6 +1929,7 @@ void ModelHubModel::setShowUnsuitable(bool show)
         return;
     show_unsuitable_ = show;
     updateRows();
+    QTimer::singleShot(0, this, &ModelHubModel::pump);
     emit visibilityChanged();
     emit searchChanged();
     emit detailChanged();
@@ -1812,7 +1948,7 @@ QVariantList ModelHubModel::variants() const
     sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
     for (const auto &package : details_->packages) {
         const auto &key = package.id.variant;
-        if (!show_unsuitable_ && unsuitable(key))
+        if (!show_unsuitable_ && unsuitable(key) && key != chosen_variant_)
             continue;
         const auto size = total(package.layout);
         QString tier;
@@ -1831,8 +1967,7 @@ QVariantList ModelHubModel::variants() const
             name = package.name.isEmpty() ? key : package.name;
         const auto label = tier.isEmpty() ? name : tr("%1 · %2").arg(tier, name);
         const auto position = fits_.constFind(key);
-        const auto summary = position == fits_.cend() ? (fit_busy_ ? tr("Assessing fit") : tr("Fit unknown"))
-                                                     : plan(*position);
+        const auto summary = position == fits_.cend() ? quickFit(details_->model, size) : plan(*position);
         list << QVariantMap{{"key", key}, {"label", label}, {"size", size_text(size)}, {"plan", summary}};
     }
     return list;
@@ -1864,17 +1999,28 @@ QVariantMap ModelHubModel::detail() const
         info.append(claims(model));
         result.insert("facts", info);
         QVariantList other;
-        for (const auto &file : details_->other_format_files)
+        for (const auto &file : details_->other_format_files) {
+            const auto *selected_package = packageForKey(selectedVariant());
+            if (selected_package && std::ranges::find(selected_package->layout.files, file.relative_path,
+                    &ModelPackageFile::relative_path) != selected_package->layout.files.end())
+                continue;
             other << QVariantMap{{"name", file.relative_path}, {"size", size_text(file.bytes)}, {"role", file.format}};
+        }
         result.insert("otherFiles", other);
         result.insert("hiddenVariants", int(details_->packages.size()) - int(variants().size()));
         if (const auto *package = packageForKey(selectedVariant())) {
             result.insert(packageAction(*package));
-            result.insert("possible", !unsuitable(package->id.variant) && total(package->layout).has_value());
+            result.insert("possible", fits_.contains(package->id.variant) && placement(fits_.value(package->id.variant)) > 0 && total(package->layout).has_value());
             result.insert("total", size_text(total(package->layout)));
             result.insert("files", files(package->layout));
             result.insert("format", package->layout.format);
-            result.insert("fit", fit_details(fits_.value(package->id.variant), currentRuntime()));
+            result.insert("canVerify", currentRuntime() != nullptr);
+            result.insert("checkedFit", fits_.contains(package->id.variant));
+            if (fits_.contains(package->id.variant))
+                result.insert("fit", fit_details(fits_.value(package->id.variant), currentRuntime()));
+            else
+                result.insert("quickFit", quickFit(model, total(package->layout)));
+            result.insert("risk", install_risk(fits_.value(package->id.variant)));
             const auto installed = std::ranges::any_of(installed_, [package](const auto &row) {
                 return row.available && row.source && *row.source == package->id;
             });
@@ -1917,7 +2063,8 @@ QVariantMap ModelHubModel::detail() const
     return result;
 }
 
-void ModelHubModel::install(const QString &entry, const QString &revision, const QString &variant)
+void ModelHubModel::install(const QString &entry, const QString &revision, const QString &variant,
+    bool riskAcknowledged)
 {
     LFLOG_DEBUG << "Model Hub install " << qHash(entry) << " variant=" << qHash(variant);
     if (!active_ || action_busy_ || tab_ != Discover)
@@ -1930,10 +2077,11 @@ void ModelHubModel::install(const QString &entry, const QString &revision, const
         const auto &fits = selected ? fits_ : cached->fits;
         for (const auto &package : source->packages) {
             if (package.id.variant == variant && total(package.layout) &&
-                (!currentRuntime() || fits.contains(variant)) && placement(fits.value(variant)) &&
+                fits.contains(variant) && placement(fits.value(variant)) &&
+                (riskAcknowledged || install_risk(fits.value(variant)).isEmpty()) &&
                 packageAction(package).isEmpty()) {
                 setError({});
-                track(enqueue(package.id));
+                track(enqueue(package.id, discoveryFitRequest(), riskAcknowledged));
                 return;
             }
         }
@@ -1941,14 +2089,14 @@ void ModelHubModel::install(const QString &entry, const QString &revision, const
     setError(tr("This variant is no longer available. Review its details and try again."));
 }
 
-QCoro::Task<void> ModelHubModel::enqueue(ModelPackageId package)
+QCoro::Task<void> ModelHubModel::enqueue(ModelPackageId package, ModelFitRequest request, bool riskAcknowledged)
 {
     LFLOG_DEBUG << "Model Hub enqueue, repository=" << key(package.model.repository.value).toStdString();
     auto status = showStatus(Status::Progress, tr("Queueing model download…"));
     action_busy_ = true;
     emit detailChanged();
     try {
-        const auto job = co_await hub_.enqueueDownload(std::move(package));
+        const auto job = co_await hub_.enqueueDiscoveryDownload(std::move(package), std::move(request), riskAcknowledged);
         status->update(Status::Success, tr("Model download queued."));
         invalidateSnapshots(true, true);
         if (active_ && tab_ == Discover) {

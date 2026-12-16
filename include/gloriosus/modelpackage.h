@@ -91,6 +91,9 @@ struct ModelPackageLayout {
     QString architecture;
     QString quantization;
     std::vector<ModelPackageFile> files;
+    enum class RuntimeRequirement { None, Unresolved, ExternalModification };
+    RuntimeRequirement runtime_requirement = RuntimeRequirement::None;
+    QString required_projector_type;
 };
 
 struct ModelPackage {

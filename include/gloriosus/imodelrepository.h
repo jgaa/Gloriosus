@@ -40,6 +40,8 @@ public:
      *  The returned policy must be safe to invoke on the download worker.
      */
     using DownloadPolicy = std::function<std::optional<QByteArray>(const QUrl &, const QUrl &)>;
+    virtual QCoro::Task<QByteArray> artifactPrefix(ModelPackageId, ModelPackageFile,
+        qsizetype, std::stop_token) { co_return QByteArray{}; }
     virtual DownloadPolicy downloadPolicy() const { return {}; }
 
     virtual QCoro::Task<ModelDownloadManifest> resolveDownload(ModelPackageId id,

@@ -266,9 +266,13 @@ binding and residency.
 An explicit search queries one repository. Its adapter exposes available
 sorts and filters, keeps credentials scoped to that source, and bounds
 metadata requests and continuations. Search results retain tentative publisher
-or name claims and flag partial coverage. Expanding a result describes files
-at an immutable revision. Hugging Face supplies complete GGUF variants and
-metadata about recognized files in other formats.
+or name claims and flag partial coverage. Discover scopes the repository query
+to an intended use offered by a functional runtime integration. Embedded
+llama.cpp contributes a GGUF purpose. Hugging Face maps it to its llama.cpp
+application filter while retaining compound capability matching locally.
+The query sends no hardware information or parameter bound. The parameter
+index does not establish missing-value coverage or the total memory needed
+by a specific variant.
 
 The profile owns download jobs and emits typed invalidations as their snapshots
 change. A job re-resolves its pinned manifest when it resumes and appends to a
@@ -293,11 +297,15 @@ settings. Loading another model leaves the Hub's fit results unchanged.
 The llama.cpp fit adapter reads installed tensor descriptors and uses the
 pinned loader's context, slot, and cache defaults. Provider defaults and
 per-model settings apply, with explicit fit workload settings taking priority.
-For Llama and supported Qwen architectures the adapter budgets weights, KV
-cache, scratch space and required projectors. For remote GGUF packages with
-only file sizes, the estimate reports a manifest subtotal and leaves overall
-fit unknown. Scratch and projector overhead are approximate. The estimate
-does not run llama.cpp's adaptive load fitting.
+For Llama and supported Qwen configurations the adapter budgets weights, KV
+cache, scratch space, loading overhead and required projectors. For remote
+GGUF packages it uses revision-pinned manifests, bounded model cards, and
+byte ranges for passive tensor and shard inspection. The adapter reports a
+manifest subtotal when tensor geometry is unavailable and can reject a
+package whose conservative lower bound exceeds all available pools. It
+derives projector names from the pinned runtime registry. Likely compatibility
+uses passive evidence, while verified compatibility requires actual validation
+for the relevant runtime build and purpose.
 
 The fit budget reserves 2 GiB of system RAM and 512 MiB of GPU memory. On a
 shared-memory device the GPU demand and the host portion must also fit within
@@ -309,13 +317,27 @@ host budget.
 The desktop Settings navigator lists Models Hub after Models. The Hub has
 Discover, Installed and Downloads. Its view model subscribes to inventory and job invalidations
 before reading snapshots. Leaving the Hub cancels its repository and fit
-requests. The profile keeps download jobs running. Discover groups variants
-by repository entry and assesses the open entry under the chosen runtime,
-device and workload. Unknown variants remain visible. Explicit installation
-queues the displayed revision and variant without loading a model or changing
-the chat selection. Installed packages and repository browsing also work
-without a local fit runtime. Native imports stay in Models and specialist
-downloads stay in Settings.
+requests. The profile keeps download jobs running. Discover shows a preliminary
+RAM estimate from the reported total parameter count or known variant size.
+Opening details loads the manifest. Explicit size filters also check manifests
+in bounded batches. Verify fit reads bounded GGUF ranges for the selected
+variant and assesses device placement under the configured workload. The
+default view includes unverified candidates and Show unsuitable reveals
+excluded candidates within the selected scope. The download confirmation
+requires acknowledgement for tight or unknown estimates. Before enqueue the
+backend resolves the displayed revision and variant again and checks runtime
+evidence and transfer admission. Installed packages and downloads remain
+available without a discovery integration. Native imports stay in Models and
+specialist downloads stay in Settings.
+
+The embedded load worker checks the actual registered files and current
+memory independently before substantial allocation. Existing residency
+eviction and reclaimable system memory inform the live check, and the worker
+serializes model loads so concurrent loading does not consume the same
+snapshot. Memory can still change after preflight. Other inference activity
+and backend allocations can change peak use, and an in-process backend
+failure can terminate the desktop app. A separate inference worker process
+with an enforced memory limit would provide stronger containment.
 
 ## 5. Private speech and media
 

@@ -4,7 +4,10 @@
 #include "local_profile.h"
 #include <gloriosus/model.h>
 
+#include <QByteArray>
 #include <QCoroTask>
+#include <stdexcept>
+#include <utility>
 
 namespace gloriosus::local_llama {
 
@@ -18,6 +21,8 @@ struct GgufMemoryInfo {
     struct Layer {
         quint64 weights = 0;
         quint64 experts = 0;
+        bool recurrent = false;
+        bool uses_cache = true;
     };
     QString architecture;
     quint64 context = 0;
@@ -33,13 +38,36 @@ struct GgufMemoryInfo {
     quint64 output_weights = 0;
     quint64 tied_output = 0;
     quint64 projector_bytes = 0;
+    quint64 recurrent_state = 0; ///< Float elements per slot and recurrent layer.
+    quint64 recurrent_channels = 0;
+    quint64 recurrent_heads = 0;
+    QStringList projector_types;
+    std::vector<Modality> projector_inputs;
     std::vector<Layer> layers;
     bool complete = false;
     bool incompatible = false;
 };
 
+bool supports_projector_type(const QString &name);
+
 // Blocking passive inspection, for callers already on a worker.
 GgufMemoryInfo inspect_memory(LocalModelConfig model, const ExecutionContext &context);
+
+struct GgufPrefix {
+    QString path;
+    QByteArray data;
+    quint64 size;
+};
+
+struct GgufPrefixTooShort : std::runtime_error {
+    explicit GgufPrefixTooShort(QString artifact)
+        : std::runtime_error{"The GGUF metadata extends beyond the inspected prefix."},
+          path{std::move(artifact)} {}
+    QString path;
+};
+
+GgufMemoryInfo inspect_memory(LocalModelConfig model, const std::vector<GgufPrefix> &prefixes,
+    const ExecutionContext &context);
 
 // Recheck registered files on the loading worker before llama.cpp builds its graph.
 void validate_model_for_load(const LocalModelConfig &model, const ExecutionContext &context);

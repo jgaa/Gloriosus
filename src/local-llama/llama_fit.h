@@ -1,6 +1,7 @@
 #pragma once
 
 #include <gloriosus/ilocalmodelruntime.h>
+#include "local_profile.h"
 
 #include <functional>
 #include <memory>
@@ -24,6 +25,8 @@ struct FitHardware {
 
 using FitDefaultsReader = std::function<QCoro::Task<FitLoadDefaults>(std::optional<InstalledPackageId>)>;
 using FitHardwareReader = std::function<FitHardware()>;
+
+void preflight_model_load(const LocalModelConfig &config, const LoadOptions &options, std::stop_token stop);
 
 std::unique_ptr<ILocalModelRuntime> make_fit_runtime(FitDefaultsReader defaults, FitHardwareReader hardware = {});
 

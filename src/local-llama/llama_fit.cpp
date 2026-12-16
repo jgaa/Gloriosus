@@ -9,6 +9,7 @@
 
 #include <QCoreApplication>
 #include <QFileInfo>
+#include <QFile>
 #include <QJsonArray>
 #include <QPromise>
 #include <QCoroFuture>
@@ -26,6 +27,7 @@
 #endif
 #include <windows.h>
 #elif defined(Q_OS_MACOS)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #elif defined(Q_OS_UNIX)
 #include <unistd.h>
@@ -137,10 +139,11 @@ QString label(const char *text)
 
 bool known_attention(QStringView architecture)
 {
-    // Standard decoder KV geometry validated against the pinned loader. Other
-    // GGUF architectures can require recurrent state, MLA or per-layer shapes.
+    // These are the standard decoder and hybrid cache layouts accounted
+    // for below. Architectures with other per-layer shapes remain unknown.
     return architecture == u"llama" || architecture == u"qwen2" || architecture == u"qwen2moe" ||
-        architecture == u"qwen3" || architecture == u"qwen3moe";
+        architecture == u"qwen3" || architecture == u"qwen3moe" ||
+        architecture == u"qwen35" || architecture == u"qwen35moe";
 }
 
 bool compatible_layout(const ModelPackageLayout &layout)
@@ -199,6 +202,7 @@ struct Placement {
 struct MemoryModel {
     const GgufMemoryInfo &model;
     quint64 layer_cache;
+    quint64 recurrent_cache;
     quint64 scratch;
     quint64 host_output;
 
@@ -209,7 +213,8 @@ struct MemoryModel {
         quint64 device = 0;
         for (size_t index = 0; index < model.layers.size(); ++index) {
             const auto &layer = model.layers[index];
-            const auto bytes = add(layer.weights, layer_cache);
+            const auto cache = layer.recurrent ? recurrent_cache : layer_cache;
+            const auto bytes = add(layer.weights, layer.uses_cache ? cache : 0);
             if (index + gpu_layers > model.layers.size()) {
                 const auto moved = cpu_experts ? layer.experts : 0;
                 host = add(host, moved);
@@ -235,7 +240,10 @@ struct MemoryModel {
             device = add(device, model.projector_bytes);
         const auto projector_workspace = model.projector_bytes ? 256 * mib : 0;
         const auto host_workspace = gpu && !cpu_experts && gpu_layers > model.layers.size() ? 128 * mib : scratch;
-        host = add(host, add(host_output, add(host_workspace, projector_workspace)));
+        // The loader may keep staging buffers alive while constructing the
+        // device graph. Reserve a bounded allowance in addition to steady state.
+        const auto staging = std::min(model.tensor_bytes, 64 * mib);
+        host = add(host, add(staging, add(host_output, add(host_workspace, projector_workspace))));
         if (gpu)
             device = add(device, add(scratch, projector_workspace));
         return {host, device, minimum_host, minimum_device};
@@ -257,18 +265,31 @@ std::optional<MemoryModel> memory_model(const GgufMemoryInfo &model, quint64 con
     const auto tokens = pad(pad(context) / slot_count) * slot_count;
     const auto width_k = multiply(model.kv_heads, model.key_length);
     const auto width_v = multiply(model.kv_heads, model.value_length);
-    const auto cache = multiply(tokens, add(multiply(width_k, ggml_type_size(params.cache_type_k)),
-                                            multiply(width_v, ggml_type_size(params.cache_type_v))));
+    const auto cache_row = [](quint64 width, ggml_type type) {
+        const auto block = quint64(ggml_blck_size(type));
+        return multiply(width / block + (width % block != 0), ggml_type_size(type));
+    };
+    const auto cache = multiply(tokens, add(cache_row(width_k, params.cache_type_k),
+                                            cache_row(width_v, params.cache_type_v)));
     // Bound ordinary activations, FFN intermediates and the non-flash score
     // matrices. Flash Auto can fall back to ordinary attention at runtime.
     const auto microbatch = std::min(tokens, quint64(params.n_ubatch));
     const auto activations = add(multiply(model.embedding, 96), multiply(model.feed_forward, 32));
     const auto scores = params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED ? 0
         : multiply(multiply(tokens, model.heads), 2 * sizeof(float));
-    const auto scratch = add(128 * mib, multiply(microbatch, add(activations, scores)));
+    auto scratch = add(128 * mib, multiply(microbatch, add(activations, scores)));
+    const auto recurrent_cache = multiply(multiply(model.recurrent_state, slot_count), sizeof(float));
+    if (recurrent_cache) {
+        // Cover copies of the live state, convolution and gated delta
+        // intermediates. Budget the recurrent workspace on top of attention.
+        const auto recurrent_activations = add(multiply(model.recurrent_channels, 16),
+            multiply(model.recurrent_heads, 8 * 64));
+        scratch = add(scratch, add(multiply(recurrent_cache, 4),
+            multiply(multiply(microbatch, recurrent_activations), sizeof(float))));
+    }
     const auto output = add(32 * mib, multiply(multiply(model.vocabulary,
         std::max(quint64(slot_count), microbatch)), sizeof(float)));
-    return MemoryModel{model, cache, scratch, output};
+    return MemoryModel{model, cache, recurrent_cache, scratch, output};
 }
 
 double utilization(quint64 bytes, Bytes limit)
@@ -281,50 +302,9 @@ bool over(quint64 bytes, Bytes limit)
     return limit && bytes > *limit;
 }
 
-// A manifest gives the resident weight scale, but no tensor geometry. Keep
-// compatibility unknown and never reject a package based on these allowances.
-void estimate_manifest(ModelFitEstimate &result, quint64 weights, QStringView architecture,
-    quint64 context, int slot_count, bool flash, Bytes ram, Bytes vram, bool gpu, bool shared)
-{
-    // Allow for alignment, graph buffers, output and a per-slot workspace.
-    // Approximate KV + attention scratch per token, with a larger allowance
-    // for unknown geometry. Context is shared, not multiplied by slot count.
-    const auto tokens = context ? context : 4096;
-    if (!context)
-        result.workload.insert("assumed_context", int(tokens));
-    const auto cache_kib = known_attention(architecture) ? 256 : 512;
-    const auto cache = multiply(tokens, (cache_kib + (flash ? 0 : 128)) * 1024);
-    const auto workspace = add(512 * mib, multiply(slot_count, 64 * mib));
-    const auto resident = add(weights, weights / 16);
-    const auto demand = add(resident, cache);
-    result.ram = classify(add(demand, workspace), ram, weights);
-    if (!gpu) {
-        result.vram.status = ModelFitStatus::Unavailable;
-        return;
-    }
-    const auto host = add(workspace, weights / 16);
-    result.gpu_host_ram = classify(host, ram);
-    result.vram = classify(add(demand, workspace), vram);
-    if (shared)
-        result.gpu_shared_memory = classify(add(host, *result.vram.required_bytes), ram);
-    if (!ram || !vram || *vram <= workspace || *ram <= workspace)
-        return;
-
-    // Estimate a split by usable capacity. Never discount inactive experts.
-    // Only inspected tensors can establish actual layer/expert boundaries.
-    const auto fraction = double(*vram - workspace) / (double(*vram - workspace) + (*ram - workspace));
-    const auto moved = std::min(*vram - workspace, multiply(demand / 1024, quint64(fraction * 1024)));
-    if (!moved || moved >= demand)
-        return;
-    const auto cpu_part = add(workspace, demand - moved);
-    const auto gpu_part = add(workspace, moved);
-    result.hybrid = ModelFitEstimate::Hybrid{classify(cpu_part, ram), classify(gpu_part, vram),
-        label("Approximate split, layer placement unverified"),
-        shared ? std::optional{classify(add(cpu_part, gpu_part), ram)} : std::nullopt, {}, false};
-}
-
 ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest request,
-    const FitLoadDefaults &defaults, const FitHardware &hardware, std::stop_token cancellation)
+    const FitLoadDefaults &defaults, const FitHardware &hardware, std::stop_token cancellation,
+    const std::vector<GgufPrefix> &prefixes, QString &short_prefix)
 {
     ModelFitEstimate result;
     result.device = request.device;
@@ -339,6 +319,28 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
     if ((!package.layout.format.isEmpty() && package.layout.format != u"gguf") ||
         !compatible_layout(package.layout))
         return unavailable(Support::Unsupported);
+
+    using Requirement = ModelPackageLayout::RuntimeRequirement;
+    if (package.layout.runtime_requirement == Requirement::ExternalModification ||
+        (!package.layout.required_projector_type.isEmpty() &&
+         !supports_projector_type(package.layout.required_projector_type))) {
+        LFLOG_DEBUG << "Fit assessment: mandatory runtime change unavailable in llama.cpp "
+                    << GLORIOSUS_LLAMA_REVISION;
+        result.compatibility_reason = label("This package requires unavailable runtime modifications.");
+        return unavailable(Support::Unsupported);
+    }
+    const bool needs_projector = std::ranges::any_of(request.required_inputs, [](Modality input) {
+        return input == Modality::Image || input == Modality::Audio;
+    });
+    if (needs_projector && std::ranges::none_of(package.layout.files, [](const auto &file) {
+            return file.role == u"projector";
+        })) {
+        result.compatibility_reason = label("This variant lacks a required multimodal component.");
+        return unavailable(Support::Unsupported);
+    }
+    const bool unresolved = package.layout.runtime_requirement == Requirement::Unresolved;
+    result.compatibility_reason = unresolved ? label("The repository’s runtime requirements could not be confirmed.")
+        : label("More GGUF metadata is needed to assess runtime compatibility.");
 
     // Fit-only options must never reach the model loader.
     const auto ram_override = request.workload.take("ram_budget_gib");
@@ -374,36 +376,85 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
     if (!vram_override.isUndefined() && vram_budget)
         result.workload.insert("vram_budget_gib", double(*vram_budget) / gib);
 
-    const auto metadata = inspect(package, cancellation);
+    const auto size = manifest_size(package.layout);
+    if (!package.installed && size && ram_budget && (!gpu_available || shared || vram_budget)) {
+        // The passive reader allows up to 32 MiB of non-tensor header per file.
+        // Leave that space unaccounted for when using the manifest as a lower bound.
+        const auto headers = multiply(package.layout.files.size(), 32 * mib);
+        const auto capacity = shared || !gpu_available ? *ram_budget : add(*ram_budget, *vram_budget);
+        if (*size > add(capacity, headers)) {
+            result.ram = classify(*size - headers, ram_budget, *size);
+            result.vram.status = gpu_available ? ModelFitStatus::Unknown : ModelFitStatus::Unavailable;
+            result.out_of_scope = true;
+            LFLOG_DEBUG << "Fit assessment: manifest lower bound exceeds memory budget, model bytes="
+                        << *size << ", usable memory bytes=" << capacity << ", GPU available=" << gpu_available;
+            return result;
+        }
+    }
+
+    auto metadata = inspect(package, cancellation);
+    if (!prefixes.empty()) {
+        LocalModelConfig model;
+        for (const auto &file : package.layout.files) {
+            if (file.role == u"weights")
+                model.files.append(file.relative_path);
+            else
+                model.projector = file.relative_path;
+        }
+        try {
+            metadata = inspect_memory(std::move(model), prefixes, {{}, cancellation});
+        } catch (const GgufPrefixTooShort &error) {
+            short_prefix = error.path;
+            result.memory_reason = label("The remote GGUF metadata exceeds the inspection limit. Cache and working memory could not be estimated.");
+        } catch (const std::invalid_argument &error) {
+            LFLOG_DEBUG << "Fit assessment: remote GGUF metadata rejected, parts=" << prefixes.size()
+                        << ", primary prefix bytes=" << prefixes.front().data.size() << ", reason=" << error.what();
+            result.memory_reason = label("The bundled GGUF reader rejected the metadata. Cache and working memory could not be estimated.");
+        }
+    }
     if (cancellation.stop_requested())
         throw std::runtime_error{"Model fit assessment was cancelled."};
     if (metadata && (metadata->incompatible ||
-        llm_arch_from_string(metadata->architecture.toStdString()) == LLM_ARCH_UNKNOWN))
+        llm_arch_from_string(metadata->architecture.toStdString()) == LLM_ARCH_UNKNOWN ||
+        std::ranges::any_of(metadata->projector_types, [](const auto &name) { return !supports_projector_type(name); }))) {
+        result.compatibility_reason = label("The inspected GGUF is not supported by the bundled runtime.");
         return unavailable(Support::Unsupported);
+    }
+    if (metadata) {
+        const bool input_evidence = std::ranges::all_of(request.required_inputs, [&](Modality input) {
+            return input == Modality::Text || std::ranges::find(metadata->projector_inputs, input) !=
+                metadata->projector_inputs.end();
+        });
+        if (!unresolved && input_evidence && (!metadata->projector_bytes || !metadata->projector_types.isEmpty())) {
+            result.compatibility = Support::Supported;
+            result.compatibility_reason = label("Likely compatible based on inspected GGUF metadata.");
+        } else if (metadata->projector_bytes && !unresolved) {
+            result.compatibility_reason = label("The projector configuration has not been validated for this runtime.");
+        }
+    }
     const auto context = params.n_ctx > 0 ? quint64(params.n_ctx) : metadata ? metadata->context : 0;
     if (context > 0 && context <= 1'048'576)
         result.workload.insert("context", int(context));
-    const auto architecture = metadata ? metadata->architecture : package.layout.architecture;
-    if (metadata && known_attention(architecture))
-        result.compatibility = Support::Supported;
     const auto memory = metadata && context <= 1'048'576
         ? memory_model(*metadata, context, slot_count, params) : std::nullopt;
     if (!memory) {
-        const auto known = metadata ? Bytes{add(metadata->tensor_bytes, metadata->projector_bytes)}
-            : package.installed ? std::nullopt : manifest_size(package.layout);
-        if (known && *known && !package.installed && context <= 1'048'576) {
-            estimate_manifest(result, *known, architecture, context, slot_count,
-                params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED, ram_budget, vram_budget,
-                gpu_available, shared);
-            return result;
-        }
+        const auto known = metadata ? Bytes{add(metadata->tensor_bytes, metadata->projector_bytes)} : size;
         result.ram = classify({}, ram_budget, known);
         result.vram = classify({}, vram_budget);
         if (!gpu_available)
             result.vram.status = ModelFitStatus::Unavailable;
         else if (shared)
             result.gpu_shared_memory = classify({}, ram_budget);
-        LFLOG_DEBUG << "Fit assessment: insufficient GGUF metadata for context and placement";
+        if (result.memory_reason.isEmpty()) {
+            if (!metadata)
+                result.memory_reason = label("GGUF metadata is needed to estimate cache and working memory.");
+            else if (!known_attention(metadata->architecture))
+                result.memory_reason = label("Memory use for this GGUF architecture cannot yet be estimated.");
+            else
+                result.memory_reason = label("The GGUF metadata and context settings do not give a complete memory estimate.");
+        }
+        LFLOG_TRACE << "Fit assessment: no complete memory estimate, parsed metadata=" << bool(metadata)
+                    << ", context=" << context << ", tensor accounting complete=" << (metadata && metadata->complete);
         return result;
     }
 
@@ -412,6 +463,9 @@ ModelFitEstimate estimate(const ModelFitPackage &package, ModelFitRequest reques
     if (!gpu_available) {
         result.vram.status = ModelFitStatus::Unavailable;
         result.out_of_scope = result.device == u"cpu" && over(cpu.minimum_ram, ram_budget);
+        LFLOG_TRACE << "Fit assessment: CPU placement, estimated peak RAM bytes=" << cpu.ram
+                    << ", RAM budget bytes=" << ram_budget.value_or(0)
+                    << ", minimum exceeds budget=" << result.out_of_scope;
         return result;
     }
 
@@ -480,12 +534,18 @@ public:
 
     QString key() const override { return QStringLiteral("local-llama"); }
 
+    std::vector<ModelDiscoveryPurpose> discoveryPurposes() const override
+    {
+        return {{key(), label("Run with embedded llama"), {QStringLiteral("gguf")}}};
+    }
+
     QCoro::Task<ModelFitRuntime> info() const override
     {
         const auto future = QtConcurrent::run(hardware_);
         const auto hardware = co_await future;
         ModelFitRuntime result{key(), label("Embedded llama"), {{QString::fromLatin1(cpu_key), label("CPU")}}, {}};
         result.ram_bytes = hardware.ram_bytes;
+        result.default_ram_budget_bytes = budget(hardware.ram_bytes, 2048 * mib, QJsonValue{QJsonValue::Undefined});
         result.default_device = hardware.gpus.empty() ? QString::fromLatin1(cpu_key) : hardware.gpus.front().device.key;
         for (const auto &entry : hardware.gpus) {
             result.devices.push_back(entry.device);
@@ -515,19 +575,87 @@ public:
         std::stop_token cancellation) override
     {
         const auto defaults = co_await defaults_(package.installed);
-        const auto future = QtConcurrent::run([hardware = hardware_, defaults, package = std::move(package),
-                                                  request = std::move(request), cancellation]
-                                                (QPromise<ModelFitEstimate> &promise) mutable {
-            try {
-                if (cancellation.stop_requested())
-                    throw std::runtime_error{"Model fit assessment was cancelled."};
-                promise.addResult(estimate(package, std::move(request), defaults,
-                    defaults.enabled ? hardware() : FitHardware{}, cancellation));
-            } catch (...) {
-                promise.setException(std::current_exception());
+        struct FitEvaluation {
+            ModelFitEstimate fit;
+            QString short_prefix;
+        };
+        const auto evaluate = [hardware = hardware_, defaults, request, cancellation]
+            (const ModelFitPackage &input, const std::vector<GgufPrefix> &prefixes = {}) {
+            return QtConcurrent::run([hardware, defaults, input, request, cancellation, prefixes]
+                                      (QPromise<FitEvaluation> &promise) {
+                try {
+                    if (cancellation.stop_requested())
+                        throw std::runtime_error{"Model fit assessment was cancelled."};
+                    FitEvaluation result;
+                    result.fit = estimate(input, request, defaults,
+                        defaults.enabled ? hardware() : FitHardware{}, cancellation, prefixes, result.short_prefix);
+                    promise.addResult(std::move(result));
+                } catch (...) {
+                    promise.setException(std::current_exception());
+                }
+            });
+        };
+        auto future = evaluate(package);
+        auto result = (co_await future).fit;
+        if (!request.inspect_remote || !package.read_prefix || result.out_of_scope || !defaults.enabled ||
+            package.layout.files.empty() || package.layout.files.size() > 8 || !manifest_size(package.layout))
+            co_return result;
+
+        std::vector<GgufPrefix> prefixes;
+        // Use the repository's architecture as a transfer-size hint only.
+        // Qwen 3.5 tokenizers commonly extend beyond the usual 8 MiB prefix.
+        const auto &architecture = package.layout.architecture;
+        const qsizetype first_weight_limit = architecture == u"qwen35" || architecture == u"qwen35moe"
+            ? 12 * mib : 8 * mib;
+        constexpr qsizetype first_pass_limit = 20 * mib;
+        constexpr qsizetype total_transfer_limit = 32 * mib;
+        qsizetype remaining = first_pass_limit;
+        for (const auto &file : package.layout.files) {
+            const auto component_limit = file.role == u"projector" ? 8 * mib
+                : prefixes.empty() ? first_weight_limit : 1 * mib;
+            const auto limit = std::min<qsizetype>(remaining, component_limit);
+            if (limit == 0)
+                co_return result;
+            auto data = co_await package.read_prefix(file, limit, cancellation);
+            if (data.isEmpty()) {
+                result.inspection_retryable = true;
+                result.memory_reason = label("GGUF metadata could not be retrieved. Retry or check repository access.");
+                co_return result;
             }
-        });
-        co_return co_await future;
+            remaining -= data.size();
+            prefixes.push_back({file.relative_path, std::move(data), *file.bytes});
+        }
+        remaining += total_transfer_limit - first_pass_limit;
+        future = evaluate(package, prefixes);
+        auto evaluation = co_await future;
+        while (!evaluation.short_prefix.isEmpty()) {
+            const auto part = std::ranges::find(prefixes, evaluation.short_prefix, &GgufPrefix::path);
+            const auto file = std::ranges::find(package.layout.files, evaluation.short_prefix,
+                &ModelPackageFile::relative_path);
+            if (part == prefixes.end() || file == package.layout.files.end())
+                break;
+            const auto cap = part == prefixes.begin() || file->role == u"projector" ? 16 * mib : 4 * mib;
+            const auto limit = std::min<qsizetype>({qsizetype(cap), remaining, qsizetype(std::min(part->size - 1, cap))});
+            if (limit <= part->data.size())
+                break;
+            LFLOG_DEBUG << "Fit assessment: extending GGUF metadata prefix from " << part->data.size()
+                        << " to " << limit << " bytes";
+            auto data = co_await package.read_prefix(*file, limit, cancellation);
+            if (data.isEmpty()) {
+                evaluation.fit.inspection_retryable = true;
+                evaluation.fit.memory_reason = label("The larger GGUF metadata range could not be retrieved. Retry to assess memory use.");
+                break;
+            }
+            if (data.size() <= part->data.size())
+                break;
+            remaining -= data.size();
+            part->data = std::move(data);
+            future = evaluate(package, prefixes);
+            evaluation = co_await future;
+        }
+        if (!evaluation.short_prefix.isEmpty())
+            LFLOG_DEBUG << "Fit assessment: GGUF metadata remains incomplete within bounded inspection";
+        co_return evaluation.fit;
     }
 
 private:
@@ -536,6 +664,81 @@ private:
 };
 
 } // namespace
+
+void preflight_model_load(const LocalModelConfig &config, const LoadOptions &options,
+    std::stop_token stop)
+{
+    const auto model = inspect_memory(config, {{}, stop});
+    if (model.incompatible || llm_arch_from_string(model.architecture.toStdString()) == LLM_ARCH_UNKNOWN ||
+        std::ranges::any_of(model.projector_types, [](const auto &name) { return !supports_projector_type(name); })) {
+        LFLOG_DEBUG << "Embedded load preflight rejected an unsupported GGUF configuration";
+        throw std::invalid_argument{"The embedded runtime cannot load this GGUF configuration."};
+    }
+
+    auto available = machine_memory();
+#if defined(Q_OS_LINUX)
+    QFile meminfo(QStringLiteral("/proc/meminfo"));
+    if (meminfo.open(QIODevice::ReadOnly)) {
+        for (const auto &line : meminfo.read(8192).split('\n')) {
+            if (!line.startsWith("MemAvailable:"))
+                continue;
+            bool valid = false;
+            const auto kib = line.mid(13).simplified().split(' ').value(0).toULongLong(&valid);
+            if (valid)
+                available = multiply(kib, 1024);
+            break;
+        }
+    }
+#elif defined(Q_OS_WIN)
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (GlobalMemoryStatusEx(&memory))
+        available = memory.ullAvailPhys;
+#elif defined(Q_OS_MACOS)
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) == KERN_SUCCESS &&
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS) {
+        const auto reclaimable = quint64(stats.free_count) + stats.inactive_count + stats.external_page_count;
+        const auto upper_bound = multiply(reclaimable, page_size);
+        available = available ? std::min(*available, upper_bound) : upper_bound;
+    }
+    mach_port_deallocate(mach_task_self(), host);
+#endif
+    const auto params = load_parameters(options);
+    if (params.n_gpu_layers != 0 && available) {
+        const auto hardware = read_hardware();
+        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+            const auto dev = ggml_backend_dev_get(i);
+            const auto backend = QByteArrayView(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)));
+            struct ggml_backend_dev_props props{};
+            ggml_backend_dev_get_props(dev, &props);
+            const auto key = QString::fromUtf8(backend) + u':' + QString::fromUtf8(props.name);
+            const auto gpu = std::ranges::find_if(hardware.gpus, [&key](const auto &gpu) {
+                return gpu.device.key == key;
+            });
+            if (gpu == hardware.gpus.end() || gpu->device.shared_memory)
+                continue;
+            if (!gpu->total_bytes) {
+                available.reset();
+                break;
+            }
+            *available = add(*available, props.memory_free);
+        }
+    }
+    const auto context = params.n_ctx > 0 ? quint64(params.n_ctx) : model.context;
+    const auto memory = context <= 1'048'576
+        ? memory_model(model, context, params.n_parallel, params) : std::nullopt;
+    const auto lower = add(memory ? memory->place(0, false).minimum_ram : model.tensor_bytes,
+        model.projector_bytes);
+    LFLOG_DEBUG << "Embedded load preflight: lower bound bytes=" << lower
+                << ", combined available bytes=" << available.value_or(0)
+                << ", budget known=" << available.has_value();
+    if (over(lower, available))
+        throw std::runtime_error{"The embedded model exceeds currently available inference memory."};
+}
 
 std::unique_ptr<ILocalModelRuntime> make_fit_runtime(FitDefaultsReader defaults, FitHardwareReader hardware)
 {

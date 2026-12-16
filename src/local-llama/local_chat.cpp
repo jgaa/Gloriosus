@@ -1,7 +1,8 @@
 #include "server-context.h"
 
 #include "local_chat.h"
-#include "gguf_discovery.h"
+#include "llama_fit.h"
+#include <gloriosus/logging.h>
 #include "llama_load_parameters.h"
 #include "llama_runtime.h"
 #include <QCoroFuture>
@@ -27,6 +28,7 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto chunk_capacity = 8192;
+std::timed_mutex load_memory;
 
 struct Channel {
     std::mutex mutex;
@@ -64,7 +66,13 @@ public:
         };
         params_.load_progress_callback_user_data = &stop;
         // A persisted registration may predate discovery checks or point to a replaced file.
-        validate_model_for_load(config, {{}, stop});
+        std::unique_lock load_lock(load_memory, std::defer_lock);
+        while (!load_lock.try_lock_for(20ms))
+            if (stop.stop_requested())
+                throw std::runtime_error{"Embedded model loading was cancelled."};
+        preflight_model_load(config, options, stop);
+        if (stop.stop_requested())
+            throw std::runtime_error{"Embedded model loading was cancelled."};
         if (!server_.load_model(params_) || stop.stop_requested())
             throw std::runtime_error{"Could not load the embedded GGUF model."};
         params_.load_progress_callback = nullptr;
@@ -427,7 +435,8 @@ QCoro::Task<std::unique_ptr<ChatLease>> ResidencyManager::acquire(LocalModelConf
                     [config, options, stop = joined->load_stop.get_token()]() -> std::shared_ptr<LoadedModel> {
                         try {
                             return std::make_shared<LoadedModel>(config, options, stop);
-                        } catch (...) {
+                        } catch (const std::exception &) {
+                            LFLOG_DEBUG << "Embedded inference load worker ended before publishing a resident model";
                             return {};
                         }
                     });

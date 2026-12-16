@@ -6,6 +6,7 @@
 #include <QCoroTask>
 #include <stop_token>
 #include <variant>
+#include <utility>
 
 namespace gloriosus {
 
@@ -49,6 +50,11 @@ public:
     virtual QCoro::Task<void> shutdownDownloads() { co_return; }
     /** @brief Enqueue a backend-resolved revision and return its durable job ID. */
     virtual QCoro::Task<ModelDownloadId> enqueueDownload(ModelPackageId package) = 0;
+    virtual QCoro::Task<ModelDownloadId> enqueueDiscoveryDownload(ModelPackageId package,
+        ModelFitRequest, bool)
+    {
+        co_return co_await enqueueDownload(std::move(package));
+    }
     /** Pause or cancel before filesystem promotion begins. */
     virtual QCoro::Task<void> pauseDownload(ModelDownloadId job) = 0;
     /** Continue a paused job or retry a failed job. */

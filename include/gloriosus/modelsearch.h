@@ -33,6 +33,8 @@ struct ModelSearchQuery {
     std::vector<ModelCapabilityFilter> capabilities;
     std::optional<quint64> minimum_downloads;
     QString cursor; ///< Opaque and scoped to the adapter and original query.
+    QString purpose; ///< Runtime integration purpose key.
+    QStringList discovery_formats; ///< Backend-supplied scope.
     bool operator==(const ModelSearchQuery &) const = default;
 };
 

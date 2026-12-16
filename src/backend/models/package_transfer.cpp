@@ -400,6 +400,25 @@ std::optional<PinnedTransfer> pinnedTransfer(const ModelPackageId &id)
         whisper ? QStringLiteral("whisper") : QStringLiteral("cleanup-models")};
 }
 
+void validateDownloadAdmission(const QString &profile, const ModelDownloadManifest &manifest,
+    const IModelRepository::DownloadPolicy &policy)
+{
+    std::vector<ArtifactDigests> digests;
+    for (const auto &source : manifest.sources) {
+        require(policy && policy(source.url, source.url).has_value(), "The artifact download destination is forbidden.");
+        digests.push_back({source.sha256, source.git_blob_sha1});
+    }
+    validate(manifest.package, digests, false);
+    quint64 total = 0;
+    for (const auto &file : manifest.package.layout.files) {
+        require(file.bytes.has_value(), "The model download size is unknown.");
+        total += *file.bytes; // validate() bounds the number and size of components.
+    }
+    const QStorageInfo storage(profile);
+    require(storage.isValid() && storage.isReady() && storage.bytesAvailable() >= disk_reserve &&
+        quint64(storage.bytesAvailable() - disk_reserve) >= total, "There is not enough free disk space for the package.");
+}
+
 QCoro::Task<VerifiedTransfer> stagePackage(TransferPaths paths, ModelDownloadManifest manifest,
     Policy policy, TransferProgress progress, std::stop_token stop, bool existing_only)
 {
