@@ -15,8 +15,14 @@ cloud service.
   history the model sees with configurable context policies.
 - **Dictate a message.** Whisper transcribes your speech locally and puts the
   result in your draft so you can edit it before sending.
+- **Dictate a document.** The app allows you to pause, stop, restart and add existing audio-files and the transcribe the combine audio-file to a document.
+- **Create an agentic workflow** and run it as many times you want against input (text, files, images - whatever your model supports).
+- **Translate** from text or images (if your model has vision)
 - **Give your assistant tools.** Enable web search and MCP tools for compatible
   models. Tool calls are subject to approval checks.
+
+## Project status
+Alpha release
 
 ## Get started
 
@@ -31,6 +37,9 @@ to learn how the Qt desktop app is put together and where the project is headed.
 ## The name
 
 *Gloriosus* is Latin for glorious, illustrious, but also boastful and vainglorious. In Plautus' Roman comedy *Miles Gloriosus* (The Braggart Soldier), the protagonist confidently tells stories about his imaginary accomplishments. More than 2,000 years later, this seems a remarkably appropriate name for an AI agent.
+
+### On the web
+- [Writig a desktop AI Agent from scratch](https://lastviking.eu/gloriosus_series/)
 
 ## License
 
